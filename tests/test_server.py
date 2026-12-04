@@ -7569,6 +7569,19 @@ class LandingServerTest(LiveServerTestCase):
         self.assertEqual(len(row["commits"]), 1)
         self.assertFalse(row["busy"])
 
+    def test_a_failed_landing_without_unlanded_commits_is_not_current(self):
+        """A terminal failure whose work branch is gone has nothing to land
+        or repair. Exposing it as the repo's current landing makes every
+        client invent a Needs You row (the orange dot) for dead work."""
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "branch", "-D", "foreman/work")
+        rec = landing.new_record("R", "main", "foreman/work", "abc", [])
+        landing.finish(rec, "infra_failed", "emulator: sanity failed")
+        row = self.pending()[0]
+        self.assertEqual(row["commits"], [])
+        self.assertIsNone(row["landing"])
+        self.assertFalse(row["repairable"])
+
     def test_the_repo_diff_names_the_commit(self):
         s, _, body = self.request("GET", "/api/repos/R/diff")
         self.assertEqual(s, 200)

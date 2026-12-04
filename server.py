@@ -534,7 +534,17 @@ def _pending_payload() -> dict:
         latest = landing.latest_for(repo)
         last_repair = repair.latest_for(repo)
         last_gate = _last_gate_for(repo)
-        if latest is not None and latest.status in ("failed", "exhausted") and latest.gate:
+        # A terminal failure with nothing left on the work branch is dead
+        # history, not current work. Keeping it as the repo's landing makes
+        # every client (rail dot, app header, Needs You card) advertise a
+        # retry that cannot happen.
+        stale_landing = bool(
+            latest is not None
+            and not commits
+            and latest.status in ("held", "failed", "exhausted",
+                                  "infra_failed"))
+        if (latest is not None and not stale_landing
+                and latest.status in ("failed", "exhausted") and latest.gate):
             # The chip must tell the truth about the failure the Fix button
             # exists for: a failed landing's own gate outranks the newest
             # batch gate, which may belong to an older, passing run.
@@ -554,7 +564,7 @@ def _pending_payload() -> dict:
             "busy": busy_reason is not None,
             "busy_reason": busy_reason or "",
             "auto_land": _registry().auto_land_for(repo),
-            "landing": None if latest is None else {
+            "landing": None if latest is None or stale_landing else {
                 "id": latest.id, "status": latest.status,
                 "note": latest.note, "post": latest.post,
                 "mode": latest.mode, "tier": latest.tier,
@@ -565,7 +575,7 @@ def _pending_payload() -> dict:
             "repair": None if last_repair is None else {
                 "id": last_repair.id, "status": last_repair.status,
                 "note": last_repair.note},
-            "repairable": (latest is not None
+            "repairable": (latest is not None and not stale_landing
                            and repair.repairable(latest)),
             "last_gate": last_gate,
             # The card chip, from the same annotations the summary's
