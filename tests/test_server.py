@@ -3030,6 +3030,15 @@ class StaticContentTest(LiveServerTestCase):
         self.assertIn('id="app-subnav"', text)
         self.assertIn('src="/static/js/workbench.js"', text)
 
+    def test_a_terminal_landing_needs_commits_to_count_as_needs_you(self):
+        """A stale infra_failed landing with nothing left on the work branch
+        is not waiting on the operator. The per-app summary must not invent a
+        Needs You row for it while the global card shows none."""
+        text = self.js("workbench")
+        self.assertIn(
+            'if (commits && (ls === "held" || ls === "exhausted" '
+            '|| ls === "infra_failed")) s.needs += 1;', text)
+
     def test_the_page_puts_the_token_clock_in_the_rail(self):
         """The token clock sits in the global telemetry topbar beside the brand."""
         text = self.index()

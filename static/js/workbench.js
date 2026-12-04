@@ -352,7 +352,10 @@ async function refreshAppStats(force) {
     if (commits) s.unlanded += commits;
     const ls = r.landing && r.landing.status;
     if (ls === "running") s.running += 1;
-    if (ls === "held" || ls === "exhausted" || ls === "infra_failed") s.needs += 1;
+    // A terminal failed landing only needs the operator while it still has
+    // unlanded commits on the work branch; otherwise the global Needs You
+    // card and the landing page correctly show nothing to do.
+    if (commits && (ls === "held" || ls === "exhausted" || ls === "infra_failed")) s.needs += 1;
     if (r.repair && (r.repair.status === "running" || r.repair.status === "parked"))
       s.running += 1;
   });
