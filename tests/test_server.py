@@ -7582,6 +7582,37 @@ class LandingServerTest(LiveServerTestCase):
         self.assertIsNone(row["landing"])
         self.assertFalse(row["repairable"])
 
+    def test_a_landing_for_old_commits_is_not_current_for_new_work(self):
+        """A failed landing from an unrelated, already-gone branch must not
+        become the current verdict when a new commit appears on foreman/work.
+        Otherwise an old emulator message looks like the new commit failed."""
+        sha = landing.pending_commits(self.repo)[0]["sha"]
+        old = landing.new_record(
+            "R", "main", "foreman/work", "abc",
+            [{"sha": "0" * 40, "subject": "fix(R): gone", "when": ""}])
+        landing.finish(old, "infra_failed", "emulator: old failure")
+        row = self.pending()[0]
+        self.assertEqual(row["commits"][0]["sha"], sha)
+        self.assertIsNone(row["landing"])
+
+        _, _, body = self.request("GET", "/api/overview")
+        ov = json.loads(body)
+        self.assertFalse(any(n["kind"] == "landing" and n["app"] == "R"
+                             for n in ov["needs_you"]))
+        self.assertEqual(ov["counts"]["landing_attention"], 0)
+
+    def test_a_landing_for_the_current_commit_is_still_current(self):
+        """The overlap check must not hide a real failure for the work that
+        is actually on the branch."""
+        sha = landing.pending_commits(self.repo)[0]["sha"]
+        rec = landing.new_record(
+            "R", "main", "foreman/work", "abc",
+            [{"sha": sha, "subject": "fix(R): t1", "when": ""}])
+        landing.finish(rec, "infra_failed", "emulator: current failure")
+        row = self.pending()[0]
+        self.assertIsNotNone(row["landing"])
+        self.assertEqual(row["landing"]["id"], rec.id)
+
     def test_the_repo_diff_names_the_commit(self):
         s, _, body = self.request("GET", "/api/repos/R/diff")
         self.assertEqual(s, 200)

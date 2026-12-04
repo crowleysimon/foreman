@@ -519,6 +519,25 @@ def _annotations() -> dict:
         return {}
 
 
+def _landing_is_current(record, commits) -> bool:
+    """Whether a landing verdict belongs to work still on the branch.
+
+    Landing records outlive their branch. Without this check, the newest
+    record is re-attached to whatever commit appears next, so an old
+    emulator failure reads as the new commit's failure and the operator is
+    asked to retry work that never failed.
+    """
+    current = {str(c.get("sha", "")) for c in (commits or ())
+               if isinstance(c, dict)}
+    current.discard("")
+    recorded = {str(c.get("sha", "")) for c in (record.commits or ())
+                if isinstance(c, dict)}
+    if record.work_tip:
+        recorded.add(str(record.work_tip))
+    recorded.discard("")
+    return bool(current & recorded)
+
+
 def _pending_payload() -> dict:
     """The To-land panel's per-repo view: what is on the work branch, whether
     the repo is busy, the latest landing, the last recorded gate, and whether
@@ -540,9 +559,9 @@ def _pending_payload() -> dict:
         # retry that cannot happen.
         stale_landing = bool(
             latest is not None
-            and not commits
             and latest.status in ("held", "failed", "exhausted",
-                                  "infra_failed"))
+                                  "infra_failed")
+            and not _landing_is_current(latest, commits))
         if (latest is not None and not stale_landing
                 and latest.status in ("failed", "exhausted") and latest.gate):
             # The chip must tell the truth about the failure the Fix button
@@ -612,7 +631,10 @@ def _landing_attention_items() -> list[landing.Landing]:
             root = app_root(repo)
             if not landing._has_branch(root, landing.WORK_BRANCH):
                 continue
-            if not landing.active_pending_commits(repo, root):
+            active = landing.active_pending_commits(repo, root)
+            if not active:
+                continue
+            if not _landing_is_current(latest, active):
                 continue
         except (Refusal, OSError, ValueError):
             continue
