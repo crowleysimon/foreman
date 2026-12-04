@@ -12,7 +12,7 @@ from batch import Entry, new_batch
 from dispatch import (_set_if, abort_entry, brief_for, poll_once, prove_entry,
                       reconcile, start_entry)
 from fake_opencode import FakeOpenCode
-from opencode_client import Client, ServiceInfo
+from opencode_client import Client, ServiceError, ServiceInfo
 from proof import Step
 from sweepbridge import RepoLock, Task, load_queue, save_queue
 
@@ -512,6 +512,37 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertIn("poll failed", e.note)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "",
                          "a dead session's partial edits must be restored")
+
+    def test_a_transient_missing_session_is_not_read_as_dead(self):
+        """The measured service window: /session and /message can both answer
+        404 SessionNotFound while the session lives. Failing the entry then
+        abandons a running agent -- which is how a parked question ended up
+        in the UI with nobody left to answer it."""
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        outer = self.client
+        misses = {"session": 2, "messages": 1}
+
+        class Flaky:
+            def __getattr__(self, name):
+                return getattr(outer, name)
+
+            def session(self, session_id):
+                if session_id == sid and misses["session"] > 0:
+                    misses["session"] -= 1
+                    return None
+                return outer.session(session_id)
+
+            def messages(self, session_id):
+                if session_id == sid and misses["messages"] > 0:
+                    misses["messages"] -= 1
+                    raise ServiceError(404, '{"_tag": "SessionNotFound"}')
+                return outer.messages(session_id)
+
+        b2 = poll_once(self.b.id, Flaky(), path_for=lambda repo: self.repo)
+        e = b2.entries[0]
+        self.assertEqual(e.status, "running")
+        self.assertNotIn("poll failed", e.note)
 
     def test_reconcile_restores_a_session_that_failed_while_down(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)

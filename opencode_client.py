@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -178,16 +179,24 @@ class Client:
             {"decision": decision})
 
 
-def session_alive(client, session_id: str) -> bool:
+def session_alive(client, session_id: str, attempts: int = 4,
+                  delay_s: float = 0.4) -> bool:
     """Whether the service still owns `session_id`.
 
-    A 404 on a sibling endpoint (messages, forms, ...) can be a transient
-    window while the session itself lives (measured 2026-10-05 and again
-    2026-10-16); this check is the tie-breaker. A genuinely vanished
-    session answers 404 here too. A failed check reports alive, because a
-    hiccup must not be read as "gone".
+    A 404 can be a transient window while the session itself lives
+    (measured 2026-10-05, 2026-10-16, and 2026-12-04 when /session and
+    /message both answered SessionNotFound for a live session that was
+    parked on a question). One look is not enough: re-check over a short
+    window before declaring it gone, or a live session is abandoned -- with
+    nobody left to answer the question it is waiting on. A failed check
+    reports alive, because a hiccup must not be read as "gone".
     """
-    try:
-        return client.session(session_id) is not None
-    except (ServiceUnavailable, ServiceError, OSError, ValueError):
-        return True
+    for attempt in range(attempts):
+        try:
+            if client.session(session_id) is not None:
+                return True
+        except (ServiceUnavailable, ServiceError, OSError, ValueError):
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(delay_s)
+    return False
