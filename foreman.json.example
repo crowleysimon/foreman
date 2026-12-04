@@ -1,0 +1,74 @@
+{
+  "apps": {
+    "Browser": {
+      "package": "com.crowleysimon.browser",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "Clock": {
+      "package": "com.crowleysimon.clock",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "Contacts": {
+      "package": "com.crowleysimon.contacts",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "Files": {
+      "package": "com.crowleysimon.files",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "Gallery": {
+      "package": "com.crowleysimon.gallery",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "Games": {
+      "path": "~/Development/games",
+      "package": "com.crowleysimon.games",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "Launcher": {
+      "package": "com.crowleysimon.launcher",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "Panel": {
+      "path": "~/Development/panel",
+      "package": "com.crowleysimon.panel",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "Weather": {
+      "package": "com.crowleysimon.weather",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "notes": {
+      "package": "com.crowleysimon.notes",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "podcasts": {
+      "package": "com.crowleysimon.podcasts",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
+    "rss": {
+      "package": "com.crowleysimon.rss",
+      "serial": "YOUR_DEVICE_SERIAL"
+    }
+  },
+  "autopilot": {
+    "auto_approve_reviewed": true,
+    "dispatch_bugs": true,
+    "enabled": false,
+    "free_peak_shift": true,
+    "hunt_enabled": true,
+    "hunt_interval_hours": 24,
+    "min_free_gb": 10.0,
+    "off_peak_only": false,
+    "schedule_budget": true,
+    "user_reserve_pct": 40.0
+  },
+  "max_concurrent": 2,
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "free_pool_mode": "auto",
+  "free_pool_providers": [
+    "opencode",
+    "opencode-go"
+  ],
+  "free_pool_exclude": []
+}

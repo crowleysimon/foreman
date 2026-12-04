@@ -1,0 +1,524 @@
+"""Run one fix task, under preconditions, and return its proof.
+
+This is the only module in foreman that executes commands or writes to a git
+repo. Everything else is pure or writes foreman's own state.
+
+Constraint 11 is the shape of the module: every precondition is a Refusal
+raised BEFORE the first command runs. A worker that fails a precondition has
+touched nothing.
+"""
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from proof import MutationCheck, Proof, Step
+from sweepbridge import RepoLock
+
+
+PROTECTED_BRANCHES = ("main", "master")
+WORK_BRANCH = "foreman/work"
+
+_REPO_SCOPE_MAP = {
+    "settings": "panel",
+    "sudoku": "games",
+}
+_PROPOSAL_PREFIX_RE = re.compile(
+    r"^(?:[A-Za-z0-9._-]+:)?proposal:[A-Za-z0-9._-]+(?:\s*[:\-—]\s*|\s+)?",
+    re.IGNORECASE,
+)
+
+
+def repo_scope(repo: str) -> str:
+    """Map an internal Foreman repo key to its clean public commit scope."""
+    key = " ".join(str(repo or "").split()).lower()
+    return _REPO_SCOPE_MAP.get(key, key or "app")
+
+
+def format_commit_message(repo: str, task_id: str, title: str = "") -> str:
+    """Build a Conventional Commit message with a `Foreman-Task:` body trailer."""
+    scope = repo_scope(repo)
+    tid = " ".join(str(task_id or "").split())
+
+    cleaned = " ".join(str(title or "").split())
+    if cleaned:
+        cleaned = _PROPOSAL_PREFIX_RE.sub("", cleaned).strip(" :-—")
+        cleaned = " ".join(cleaned.split())
+
+    if cleaned:
+        summary = cleaned
+    elif ":proposal:" in tid.lower() or tid.lower().startswith("proposal:"):
+        summary = "apply verified fix"
+    elif tid:
+        summary = tid
+    else:
+        summary = "apply verified fix"
+
+    prefix = f"fix({scope}): "
+    max_len = 72
+    if len(prefix) + len(summary) > max_len:
+        avail = max_len - len(prefix)
+        if avail <= 3:
+            summary = summary[:max(0, avail)]
+        else:
+            cut = summary[:avail - 3].rstrip()
+            if " " in cut and len(cut.rsplit(" ", 1)[0]) >= avail // 2:
+                cut = cut.rsplit(" ", 1)[0]
+            summary = cut.rstrip(" ,;:-.") + "..."
+            if len(prefix) + len(summary) > max_len:
+                summary = summary[:avail - 3] + "..."
+
+    subject = f"{prefix}{summary}"
+    if tid:
+        return f"{subject}\n\nForeman-Task: {tid}"
+    return subject
+
+# Every step the prover and the gate run gets a hard ceiling. The 12-hour
+# incident: `./gradlew :app:testDebugUnitTest` hung with an idle worker, the
+# gate had no timeout, and the prover thread blocked all night. Thirty minutes
+# is longer than any honest debug run and short enough that a hang reaches a
+# verdict, not an operator with `kill`. Env-overridable for tests and ops.
+STEP_TIMEOUT_S = 1800
+
+
+def step_timeout() -> int:
+    """The step ceiling in seconds: the constant, or FOREMAN_STEP_TIMEOUT.
+
+    A missing, non-numeric or non-positive value falls back to the default:
+    an operator typo must not silently remove the only guard against the hang
+    this exists to stop.
+    """
+    try:
+        seconds = int(os.environ.get("FOREMAN_STEP_TIMEOUT", ""))
+    except ValueError:
+        return STEP_TIMEOUT_S
+    return seconds if seconds > 0 else STEP_TIMEOUT_S
+
+
+class Refusal(Exception):
+    """A precondition said no. Nothing has been touched."""
+
+
+class AlreadyFixed(Exception):
+    """The agent reports the defect is already gone.
+
+    Distinct from a no-op: a no-op means the run failed to produce anything,
+    which is a failure. This means the task should never have been dispatched,
+    which is a rejection -- and the queue's vocabulary already has that word.
+    """
+
+
+@dataclass(frozen=True)
+class Preconditions:
+    clean_tree: bool
+    branch: str
+    repo_path: Path
+
+
+def ensure_branch(repo_path: Path, branch: str) -> str:
+    """Never commit to main or master. Branch off instead.
+
+    This was a refusal first, on the reasoning that making the branch is the
+    operator's call. That was wrong twice over: it put a manual step in front
+    of every fix, and refusing is strictly less safe than branching -- the
+    point is to keep commits off the trunk, and branching achieves that
+    rather than blocking on it.
+
+    `git checkout -b` carries uncommitted changes onto the new branch, so a
+    hand-driven prove with a dirty tree moves cleanly and main stays
+    untouched.
+    """
+    if branch not in PROTECTED_BRANCHES:
+        return branch
+    have = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--verify",
+                           "--quiet", WORK_BRANCH],
+                          capture_output=True, text=True).returncode == 0
+    if have:
+        subprocess.run(["git", "-C", str(repo_path), "checkout", "-q", WORK_BRANCH],
+                       check=True)
+    else:
+        subprocess.run(["git", "-C", str(repo_path), "checkout", "-q", "-b", WORK_BRANCH],
+                       check=True)
+    print(f"foreman: {repo_path.name} moved off {branch!r} onto {WORK_BRANCH!r}")
+    return WORK_BRANCH
+
+
+def check_preconditions(repo: str, repo_path: Path) -> Preconditions:
+    """Refuse a repo we should not touch.  Deliberately does NOT take the
+    lock: locking is the caller's job, held for the whole run.  A check that
+    acquires and hands back a lock either leaks it or invites a
+    time-of-check/time-of-use gap.
+    """
+    repo_path = Path(repo_path)
+    if not (repo_path / ".git").exists():
+        raise Refusal(f"{repo_path} is not a git repository")
+
+    st = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
+                        capture_output=True, text=True)
+    if st.returncode != 0:
+        raise Refusal(f"git status failed for {repo}: {st.stderr.strip()}")
+    if st.stdout.strip():
+        raise Refusal(
+            f"{repo}: working tree is not clean; commit or stash before a fix "
+            f"runs ({len(st.stdout.strip().splitlines())} change(s))"
+        )
+
+    br = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+                        capture_output=True, text=True)
+    if br.returncode != 0:
+        raise Refusal(f"git rev-parse failed for {repo}: {br.stderr.strip()}")
+    branch = ensure_branch(repo_path, br.stdout.strip() or "(detached)")
+    return Preconditions(clean_tree=True, branch=branch, repo_path=repo_path)
+
+
+def covering_test_command(repo_path: Path, test_name: str) -> list[str]:
+    return [str(Path(repo_path) / "gradlew"), ":app:testDebugUnitTest",
+            "--tests", test_name]
+
+
+def parse_junit_reports(results_dir: Path) -> tuple[int | None, int | None]:
+    """Parse JUnit XML reports and return (test_count, failures) summed.
+
+    Returns (None, None) when no reports are found, the directory does not
+    exist, or any report is malformed — "I could not measure at all", which
+    is different from "I measured and there were zero tests". A partial parse
+    is never silently returned: one bad file poisons the whole sum.
+    """
+    results_dir = Path(results_dir)
+    if not results_dir.is_dir():
+        return None, None
+    total_tests = 0
+    total_failures = 0
+    found = False
+    for xml_file in results_dir.glob("TEST-*.xml"):
+        found = True
+        try:
+            tree = ET.parse(xml_file)
+        except ET.ParseError:
+            return None, None
+        root = tree.getroot()
+        suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+        if not suites:
+            return None, None
+        for suite in suites:
+            tests = suite.get("tests")
+            failures = suite.get("failures")
+            if tests is None or failures is None:
+                return None, None
+            total_tests += int(tests)
+            total_failures += int(failures)
+    if not found:
+        return None, None
+    return total_tests, total_failures
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the step's whole process group, not just the wrapper.
+
+    `start_new_session=True` makes the child a group leader, so a Gradle
+    wrapper's children (the JVM, test workers) die with it. `proc.kill()` is
+    the fallback for the race where the process is already gone.
+    """
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
+def _reap_after_timeout(proc: subprocess.Popen) -> tuple[str, str]:
+    """Drain and reap a step killed after its timeout, bounded.
+
+    The direct child's whole process group was just SIGKILLed. A grandchild
+    that left the process group can still hold the pipes open, and a process
+    stuck in uninterruptible sleep will not reap at once -- so both waits are
+    bounded: close our pipe ends, reap what we can, and return instead of
+    blocking the prover thread forever. The returned stderr names the escape,
+    so the record is not silent about its truncated output.
+    """
+    try:
+        return proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        # A daemonized descendant dodged the group kill and still holds the
+        # pipes. There is no more output to read; name why the record may be
+        # truncated instead of returning a silent emptiness.
+        proc.kill()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        return "", "step escaped its process group; output may be incomplete"
+
+
+def _run_step(command: list[str], repo_path: Path) -> tuple[int, str, str, bool, int]:
+    """Run one step under its own process group and a hard timeout.
+
+    Returns (exit_code, stdout, stderr, timed_out, timeout_s). On timeout the
+    whole group is killed and the child reaped -- the function returns a
+    failure, never raises and never leaves a live child behind.
+    """
+    timeout = step_timeout()
+    proc = subprocess.Popen(command, cwd=str(repo_path),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    timed_out = False
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_group(proc)
+        out, err = _reap_after_timeout(proc)
+    if timed_out:
+        # Never trust the wrapper's observed exit code on the timeout path:
+        # the direct child can have exited 0 while a descendant held the
+        # pipes. Lint is judged on its exit code alone, so a 0 here would
+        # read as a passing lint step.
+        code = -9
+    else:
+        code = proc.returncode if proc.returncode is not None else -9
+    return code, out or "", err or "", timed_out, timeout
+
+
+def run_gradle(command: list[str], repo_path: Path) -> Step:
+    """Run a Gradle command and fill test counts from JUnit XML reports.
+
+    The real ``./gradlew :app:testDebugUnitTest`` prints no test count in
+    its log — the measurement is the JUnit XML report under
+    ``app/build/test-results/testDebugUnitTest/``.  This function shells
+    out, then parses those reports so that the returned ``Step`` has
+    ``test_count`` and ``failures`` filled from the machine-readable source
+    of truth, never synthesised from stdout.
+
+    A timed-out step is a failed step by name: exit code -9, the captured
+    output plus "timed out after Ns" in stdout, and no JUnit parse. Partial
+    reports written before the kill are not a measurement, and letting them
+    through would let a killed green run read as a passing one.
+    """
+    code, out, err, timed_out, timeout = _run_step(command, repo_path)
+    if timed_out:
+        marker = f"timed out after {timeout}s"
+        text = _tail(out)
+        stdout = f"{text}\n{marker}" if text else marker
+        return Step(command=" ".join(command), exit_code=code,
+                    stdout=stdout, stderr=_tail(err),
+                    test_count=None, failures=None)
+
+    results_dir = (Path(repo_path) / "app" / "build" / "test-results"
+                   / "testDebugUnitTest")
+    test_count, failures = parse_junit_reports(results_dir)
+    return Step(
+        command=" ".join(command),
+        exit_code=code,
+        stdout=_tail(out),
+        stderr=_tail(err),
+        test_count=test_count,
+        failures=failures,
+    )
+
+
+def prove_from_tree(repo, task_id, repo_path, run, test_name="", scope=(),
+                    commit_title="") -> Proof:
+    """Everything from "the change is in the working tree" to a Proof.
+
+    The session path arrives here from `prove_entry` after an agent turn; the
+    hand-driven path arrives from `prove_task`. The proof must not care which
+    -- it is the same revert-in-isolation either way.
+    """
+    # Consume the agent's scratch marker BEFORE measuring the tree. The marker
+    # is itself an untracked file, so leaving it in place makes the tree dirty
+    # and `landed` reads True for a run that changed nothing -- which is
+    # exactly the already-fixed case this exists to detect.
+    marker = repo_path / NAMED_TEST_FILE
+    already = bool(marker.is_file()) and _marker_says_already_fixed(repo_path)
+    typed = marker.read_text(encoding="utf-8") if marker.is_file() else ""
+    if marker.is_file():
+        marker.unlink()
+    named = test_name or (typed.strip().splitlines()[0].strip() if typed.strip() else "")
+
+    # Measure the working tree, not the index. Any porcelain output means an
+    # edit landed. git ls-files (index membership) would miss content edits to
+    # already-tracked files — the normal fix.
+    dirty = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
+                           capture_output=True, text=True).stdout.strip()
+    landed = bool(dirty)
+    count = 1 if landed else 0
+
+    if already and not landed:
+        subprocess.run(["git", "-C", str(repo_path), "clean", "-fd"],
+                       capture_output=True)
+        raise AlreadyFixed("the agent reports the defect is already fixed")
+
+    if landed:
+        subprocess.run(["git", "-C", str(repo_path), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo_path), "commit", "-qm",
+                        format_commit_message(repo, task_id, commit_title)],
+                       check=True)
+
+    changed = tuple(_changed_files(repo_path)) if landed else ()
+    production = tuple(f for f in changed if not _is_test_file(f))
+
+    if landed and production:
+        subprocess.run(["git", "-C", str(repo_path), "checkout", "HEAD~1", "--",
+                        *production], check=True)
+        red = run(covering_test_command(repo_path, named), repo_path)
+        subprocess.run(["git", "-C", str(repo_path), "checkout", "HEAD", "--",
+                        *production], check=True)
+        green = run(covering_test_command(repo_path, named), repo_path)
+    else:
+        # Nothing to revert: either a no-op, or a test-only change. One run,
+        # and `verify` will refuse the proof rather than let it pass.
+        red = green = run(covering_test_command(repo_path, named), repo_path)
+
+    status = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
+                            capture_output=True, text=True).stdout
+
+    added, removed = _test_churn(repo_path, changed)
+    return Proof(
+        task_id=task_id, repo=repo,
+        red=red, green=green,
+        mutation=MutationCheck(count=count, landed=landed),
+        files_changed=changed,
+        tests_added=added, tests_removed=removed,
+        out_of_scope=_out_of_scope(changed, scope),
+        commit=_short(repo_path) if landed else "",
+        clean_tree=not status.strip(),
+        attempts=1,
+    )
+
+
+def check_provable(repo: str, repo_path: Path) -> str:
+    """The precondition for a hand-driven prove.
+
+    A hand-driven prove needs a DIRTY tree, because the whole point is that
+    the change is already sitting there. Everything else -- the branch move,
+    the lock -- is the same for the same reason.
+    """
+    repo_path = Path(repo_path)
+    if not (repo_path / ".git").exists():
+        raise Refusal(f"{repo_path} is not a git repository")
+
+    br = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+                        capture_output=True, text=True).stdout.strip()
+    branch = ensure_branch(repo_path, br or "(detached)")
+
+    dirty = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
+                           capture_output=True, text=True).stdout.strip()
+    if not dirty:
+        raise Refusal(
+            f"{repo}: nothing to prove -- the working tree is clean. Make the "
+            f"change first, then prove it."
+        )
+    return branch
+
+
+def prove_task(repo: str, task_id: str, repo_path: Path,
+               run: Callable[[list[str], Path], Step], test_name: str = "",
+               scope: tuple[str, ...] = (), lock_held: bool = False,
+               commit_title: str = "") -> Proof:
+    """Prove a change a human drove. Same proof, no agent."""
+    repo_path = Path(repo_path)
+    if lock_held:
+        check_provable(repo, repo_path)
+        return prove_from_tree(repo, task_id, repo_path, run, test_name, scope,
+                               commit_title=commit_title)
+
+    lock = RepoLock(repo, blocking=False)
+    try:
+        lock.__enter__()
+    except BlockingIOError as exc:
+        raise Refusal(f"{repo}: another worker holds the lock") from exc
+    try:
+        check_provable(repo, repo_path)
+        return prove_from_tree(repo, task_id, repo_path, run, test_name, scope,
+                               commit_title=commit_title)
+    finally:
+        lock.__exit__(None, None, None)
+
+
+NAMED_TEST_FILE = ".foreman-test"
+
+# A Gradle log is tens of thousands of lines and the proof stores it. The
+# FIRST prove run wrote a 160 KB batch record, almost all of it Gradle noise.
+# What a reader needs is the tail, where the failure is; the verdict comes
+# from the parsed counts either way, never from this text.
+LOG_TAIL = 2000
+
+
+def _tail(text: str, limit: int = LOG_TAIL) -> str:
+    if len(text) <= limit:
+        return text
+    return "...[truncated]...\n" + text[-limit:]
+
+
+def _marker_says_already_fixed(repo_path: Path) -> bool:
+    marker = repo_path / NAMED_TEST_FILE
+    if not marker.is_file():
+        return False
+    first = marker.read_text(encoding="utf-8").strip().splitlines()
+    return bool(first) and first[0].strip().upper().startswith("ALREADY FIXED")
+
+
+def _named_test(repo_path: Path) -> str:
+    """The covering test the agent says it wrote, from a scratch file.
+
+    A fix that ADDS a test cannot be filtered by a name chosen in advance.
+    The agent writes the fully-qualified name here; the runner reads it and
+    deletes the file so it is never committed.
+    """
+    marker = repo_path / NAMED_TEST_FILE
+    if not marker.is_file():
+        return ""
+    return marker.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+
+
+def _is_test_file(path: str) -> bool:
+    return "/src/test/" in path or path.startswith("src/test/")
+
+
+def _test_churn(repo_path: Path, changed: tuple[str, ...]) -> tuple[int, int]:
+    """How many test files this fix added and removed.
+
+    signals() reports these, and Review Focus 4 depends on them being real:
+    hardcoded zeros made the headline warning unreachable in production.
+    """
+    added = sum(1 for f in changed if _is_test_file(f) and (repo_path / f).is_file())
+    removed = sum(1 for f in changed if _is_test_file(f) and not (repo_path / f).is_file())
+    return added, removed
+
+
+def _out_of_scope(changed: tuple[str, ...], scope: tuple[str, ...]) -> tuple[str, ...]:
+    """Withdrawn: always empty. Kept in the schema so records stay loadable.
+
+    The spec asked for out-of-scope edits to be flagged. Measuring it was tried
+    and abandoned on evidence: the first real dispatch moved seven strings from
+    `.../clock/data/Licenses.kt` into `res/values/strings.xml`, which is
+    precisely what the task asked for, and any path rule that compares the two
+    calls it out of scope. Sibling matching does not help -- they are not
+    siblings. The honest answer is that "did this fix touch something
+    surprising" is a judgement, not a path computation.
+
+    `files_changed` already tells the partner exactly what was touched, and the
+    wide-fix signal says when there are enough of them to look. Reporting a
+    number this cannot measure would be the confidently-wrong instrument the
+    whole project exists to avoid.
+    """
+    return ()
+
+
+def _changed_files(repo_path: Path) -> list[str]:
+    out = subprocess.run(["git", "-C", str(repo_path), "diff", "--name-only", "HEAD~1"],
+                         capture_output=True, text=True).stdout
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def _short(repo_path: Path) -> str:
+    return subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--short", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()

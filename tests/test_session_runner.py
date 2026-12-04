@@ -1,0 +1,170 @@
+"""Unit tests for session_runner.py."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import session_runner
+from fake_opencode import FakeOpenCode
+from opencode_client import Client, ServiceError, ServiceInfo, ServiceUnavailable
+
+
+class SessionRunnerPollTest(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeOpenCode()
+        self.url = self.fake.start()
+        self.client = Client(ServiceInfo(url=self.url, password="test-pw"))
+
+    def tearDown(self):
+        self.fake.stop()
+
+    def test_poll_session_park_wins_over_idle(self):
+        sid = self.client.create_session(Path("/tmp"), "t")
+        self.fake.turn(sid, "succeeded")
+        self.fake.ask(sid, "Need input?")
+        res = session_runner.poll_session(self.client, sid)
+        self.assertEqual(res.state, "parked")
+        self.assertEqual(res.park_snapshot["title"], "Need input?")
+
+    def test_poll_session_tolerates_transient_404_when_session_alive(self):
+        sid = self.client.create_session(Path("/tmp"), "t")
+        inner = self.client
+
+        class Flaky404:
+            def forms(self, s, ok404=False):
+                return []
+
+            def permissions(self, s, ok404=False):
+                return []
+
+            def messages(self, s):
+                raise ServiceError(404, "SessionNotFound")
+
+            def session(self, s):
+                return inner.session(s)
+
+        res = session_runner.poll_session(Flaky404(), sid)
+        self.assertEqual(res.state, "running")
+
+    def test_poll_session_pauses_on_service_unavailable(self):
+        dead = Client(ServiceInfo(url="http://127.0.0.1:1", password="x"), timeout=0.5)
+        res = session_runner.poll_session(dead, "ses_1")
+        self.assertEqual(res.state, "paused")
+
+    def test_poll_session_extracts_and_classifies_session_error(self):
+        sid = self.client.create_session(Path("/tmp"), "t")
+        self.fake.state.sessions[sid]["messages"].append({
+            "type": "assistant",
+            "error": {"type": "provider.no-route", "message": "Model unavailable: opencode-go/beam-free"},
+        })
+        self.fake.state.sessions[sid]["messages"].append({"type": "idle", "outcome": "failed"})
+        res = session_runner.poll_session(self.client, sid)
+        self.assertEqual(res.state, "failed")
+        self.assertEqual(res.error_kind, "model_unavailable")
+        self.assertIn("Model unavailable", res.error_text)
+
+
+class SessionRunnerBlockingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_blocking_returns_immediately_on_service_unavailable(self):
+        class DownClient:
+            def create_session(self, *a, **kw):
+                raise ServiceUnavailable("down")
+
+        res = session_runner.run_blocking_session(
+            DownClient(), directory=self.tmp, title="t", brief="hi",
+            permissions=[], model=None, timeout_s=60.0, poll_interval_s=0.01,
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.error_kind, "service_unavailable")
+
+    def test_blocking_interrupts_on_unexpected_park(self):
+        fake = FakeOpenCode()
+        url = fake.start()
+        try:
+            client = Client(ServiceInfo(url=url, password="test-pw"))
+            orig_prompt = client.prompt
+
+            def prompt_and_park(sid, text):
+                orig_prompt(sid, text)
+                fake.ask(sid, "Wait?")
+
+            client.prompt = prompt_and_park
+            res = session_runner.run_blocking_session(
+                client, directory=self.tmp, title="t", brief="hi",
+                permissions=[], model=None, timeout_s=5.0, poll_interval_s=0.01,
+            )
+            self.assertFalse(res.ok)
+            self.assertEqual(res.error_kind, "parked_unexpected")
+            self.assertTrue(fake.interrupted(res.session_id))
+        finally:
+            fake.stop()
+
+    def test_blocking_salvages_settled_json_without_idle(self):
+        fake = FakeOpenCode()
+        url = fake.start()
+        try:
+            client = Client(ServiceInfo(url=url, password="test-pw"))
+            out = self.tmp / "out.json"
+            orig_prompt = client.prompt
+
+            def prompt_write_only(sid, text):
+                orig_prompt(sid, text)
+                out.write_text(json.dumps({"ok": True}), encoding="utf-8")
+
+            client.prompt = prompt_write_only
+            finished = []
+            res = session_runner.run_blocking_session(
+                client, directory=self.tmp, title="t", brief="hi",
+                permissions=[], model=None, out_path=out,
+                parse_fn=lambda p: json.loads(p.read_text(encoding="utf-8")),
+                timeout_s=5.0, poll_interval_s=0.01,
+                on_session_finished=lambda sid, outcome: finished.append((sid, outcome)),
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(res.value, {"ok": True})
+            self.assertTrue(fake.interrupted(res.session_id))
+            self.assertEqual(finished[0][1], "settled")
+        finally:
+            fake.stop()
+
+    def test_blocking_retries_on_invalid_output_and_succeeds_second_attempt(self):
+        fake = FakeOpenCode()
+        url = fake.start()
+        try:
+            client = Client(ServiceInfo(url=url, password="test-pw"))
+            calls = {"n": 0}
+
+            def make_brief(attempt: int):
+                p = self.tmp / f"r{attempt}.json"
+                return f"write {p}", p
+
+            orig_prompt = client.prompt
+
+            def prompt_fn(sid, text):
+                orig_prompt(sid, text)
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    (self.tmp / "r2.json").write_text(json.dumps({"v": 2}), encoding="utf-8")
+                fake.turn(sid, "succeeded")
+
+            client.prompt = prompt_fn
+            res = session_runner.run_blocking_session(
+                client, directory=self.tmp, title="t", brief=make_brief,
+                permissions=[], model=None,
+                parse_fn=lambda p: json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None,
+                timeout_s=5.0, poll_interval_s=0.01, max_attempts=2,
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(res.value, {"v": 2})
+            self.assertEqual(res.attempts, 2)
+        finally:
+            fake.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

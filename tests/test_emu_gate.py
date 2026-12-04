@@ -1,0 +1,391 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import emulator
+from device import DeviceError, Refusal
+from proof import Step
+from tests.test_checker import _write_bundle
+
+import emu_gate
+
+
+class _FakeDevice:
+    def __init__(self, serial: str = "emulator-5554", installed_pkgs: set[str] | None = None):
+        self.serial = serial
+        self.installed_pkgs = set(installed_pkgs or ())
+        self.calls: list[tuple] = []
+        self.fail_install = False
+
+    def run(self, *args: str, timeout: int = 60) -> str:
+        self.calls.append(args)
+        if args and args[0] == "install" and self.fail_install:
+            raise DeviceError("adb install exited 1: INSTALL_FAILED")
+        return ""
+
+    def installed(self, pkg: str) -> bool:
+        self.calls.append(("installed", pkg))
+        return pkg in self.installed_pkgs
+
+    def install(self, apk: Path) -> None:
+        self.calls.append(("install_plain", str(apk)))
+        if self.fail_install:
+            raise DeviceError("adb install exited 1: INSTALL_FAILED")
+
+    def uninstall(self, pkg: str) -> None:
+        self.calls.append(("uninstall", pkg))
+        self.installed_pkgs.discard(pkg)
+
+
+class _FakeClient:
+    def __init__(self, on_prompt=None):
+        self.on_prompt = on_prompt
+        self.sessions: dict[str, dict] = {}
+        self.interrupted: list[str] = []
+        self._seq = 0
+
+    def create_session(self, repo_path, title, model=None, permissions=None):
+        self._seq += 1
+        sid = f"ses_{self._seq}"
+        self.sessions[sid] = {
+            "title": title,
+            "prompts": [],
+            "messages": [],
+            "outcome": "succeeded",
+        }
+        return sid
+
+    def prompt(self, sid, text):
+        s = self.sessions[sid]
+        s["prompts"].append(text)
+        s["messages"].append({"type": "user", "text": text})
+        if self.on_prompt:
+            self.on_prompt(sid, text, s)
+
+    def messages(self, sid):
+        return self.sessions[sid]["messages"]
+
+    def forms(self, sid, ok404=False):
+        return []
+
+    def permissions(self, sid, ok404=False):
+        return []
+
+    def interrupt(self, sid):
+        self.interrupted.append(sid)
+
+
+class EmuGateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.repo_path = self.tmp / "Files"
+        (self.repo_path / "app" / "src" / "main").mkdir(parents=True)
+        (self.repo_path / "app" / "src" / "main" / "AndroidManifest.xml").write_text(
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+            '<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />'
+            "</manifest>",
+            encoding="utf-8",
+        )
+        apk_dir = self.repo_path / "app" / "build" / "outputs" / "apk" / "debug"
+        apk_dir.mkdir(parents=True)
+        self.apk = apk_dir / "app-debug.apk"
+        self.apk.write_bytes(b"fake-apk")
+
+    def _ok_gradle(self, argv, cwd):
+        return Step(command=" ".join(argv), exit_code=0, stdout="BUILD SUCCESSFUL", stderr="")
+
+    def test_strictly_uses_emu_serial_boots_if_offline_and_retries_prepare_once(self):
+        serials_seen: list[str] = []
+        dev = _FakeDevice()
+        connect_attempts = {"n": 0}
+        boots: list[str] = []
+        prepares: list[str] = []
+        sanity_calls: list[bool] = []
+
+        def fake_connect(serial: str):
+            serials_seen.append(serial)
+            connect_attempts["n"] += 1
+            if connect_attempts["n"] == 1:
+                raise Refusal("no device attached for serial emulator-5554")
+            return dev
+
+        def fake_boot(serial: str):
+            boots.append(serial)
+
+        def fake_prepare(serial: str):
+            prepares.append(serial)
+            return dev
+
+        def fake_sanity(d, smoke: bool = False):
+            sanity_calls.append(smoke)
+            if smoke and len([x for x in sanity_calls if x]) == 1:
+                return [("ime-is-tt9", False, "default IME is gboard")]
+            return [("geometry", True, "640x960 @ 320 dpi"), ("ime-is-tt9", True, "tt9")]
+
+        def on_prompt(sid, text, s):
+            # Extract run dir written in brief and populate a passing bundle
+            for line in text.splitlines():
+                if "autoland-Files-" in line and "/shots/" in line:
+                    start = line.index(str(self.tmp))
+                    end = line.index("/shots/")
+                    bdir = Path(line[start:end])
+                    _write_bundle(
+                        bdir,
+                        app="Files",
+                        xmls={
+                            "0001-home.xml": (
+                                '<hierarchy><node text="Files" resource-id="screen-header" '
+                                'package="com.crowleysimon.files.debug" bounds="[0,48][640,116]" />'
+                                '<node text="" resource-id="hint-bar" '
+                                'package="com.crowleysimon.files.debug" bounds="[0,884][640,960]" />'
+                                "</hierarchy>"
+                            )
+                        },
+                    )
+                    break
+            s["messages"].append({"type": "idle", "outcome": "succeeded"})
+
+        out = emu_gate.run_emu_gate(
+            "Files",
+            self.repo_path,
+            "com.crowleysimon.files",
+            _FakeClient(on_prompt=on_prompt),
+            {"providerID": "deepseek", "id": "deepseek-v4-pro"},
+            self._ok_gradle,
+            commits=[{"sha": "a1b2c3d", "subject": "fix: list focus"}],
+            task_summaries=["Fix empty folder focus"],
+            files_changed=["app/src/main/java/com/crowleysimon/files/HomeScreen.kt"],
+            runs_dir=self.tmp,
+            connect_fn=fake_connect,
+            boot_fn=fake_boot,
+            prepare_fn=fake_prepare,
+            sanity_fn=fake_sanity,
+            poll_interval_s=0.01,
+        )
+        self.assertEqual(out.status, "passed", out.note)
+        self.assertTrue(all(s == emulator.EMU_SERIAL for s in serials_seen))
+        self.assertEqual(boots, [emulator.EMU_SERIAL])
+        self.assertEqual(len(prepares), 2)
+
+        # If sanity keeps failing even after prepare retry -> infra_failed
+        out_infra = emu_gate.run_emu_gate(
+            "Files",
+            self.repo_path,
+            "com.crowleysimon.files",
+            _FakeClient(),
+            None,
+            self._ok_gradle,
+            commits=[{"sha": "a1b2c3d", "subject": "fix"}],
+            task_summaries=[],
+            files_changed=[],
+            runs_dir=self.tmp,
+            connect_fn=lambda s: dev,
+            boot_fn=fake_boot,
+            prepare_fn=fake_prepare,
+            sanity_fn=lambda d, smoke=False: [("ime-is-tt9", False, "broken")],
+            poll_interval_s=0.01,
+        )
+        self.assertEqual(out_infra.status, "infra_failed")
+
+    def test_install_for_walk_grants_permissions_and_appops_unless_ungranted_requested(self):
+        dev_grant = _FakeDevice(installed_pkgs={"com.crowleysimon.files.debug"})
+        pf = emu_gate.install_for_walk(
+            self.repo_path, "com.crowleysimon.files.debug", dev_grant, self._ok_gradle, grant_permissions=True
+        )
+        self.assertTrue(pf.ok)
+        self.assertIn(("uninstall", "com.crowleysimon.files.debug"), dev_grant.calls)
+        self.assertTrue(any(c[:3] == ("install", "-r", "-g") for c in dev_grant.calls), dev_grant.calls)
+        self.assertIn(
+            ("shell", "appops", "set", "com.crowleysimon.files.debug", "MANAGE_EXTERNAL_STORAGE", "allow"),
+            dev_grant.calls,
+        )
+
+        dev_plain = _FakeDevice()
+        pf2 = emu_gate.install_for_walk(
+            self.repo_path, "com.crowleysimon.files.debug", dev_plain, self._ok_gradle, grant_permissions=False
+        )
+        self.assertTrue(pf2.ok)
+        self.assertTrue(any(c[0] == "install_plain" for c in dev_plain.calls), dev_plain.calls)
+        self.assertFalse(any("appops" in c for c in dev_plain.calls))
+
+    def test_build_failure_is_failed_while_device_error_is_infra_failed(self):
+        dev = _FakeDevice()
+        bad_build = lambda argv, cwd: Step(command="gradlew", exit_code=1, stdout="Compile error", stderr="")
+        out_code = emu_gate.run_emu_gate(
+            "Files",
+            self.repo_path,
+            "com.crowleysimon.files",
+            _FakeClient(),
+            None,
+            bad_build,
+            commits=[{"sha": "1111111", "subject": "feat"}],
+            task_summaries=[],
+            files_changed=["app/src/main/java/Home.kt"],
+            runs_dir=self.tmp,
+            connect_fn=lambda s: dev,
+            sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+            poll_interval_s=0.01,
+        )
+        self.assertEqual(out_code.status, "failed")
+
+        dev.fail_install = True
+        out_dev = emu_gate.run_emu_gate(
+            "Files",
+            self.repo_path,
+            "com.crowleysimon.files",
+            _FakeClient(),
+            None,
+            self._ok_gradle,
+            commits=[{"sha": "1111111", "subject": "feat"}],
+            task_summaries=[],
+            files_changed=["app/src/main/java/Home.kt"],
+            runs_dir=self.tmp,
+            connect_fn=lambda s: dev,
+            sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+            poll_interval_s=0.01,
+        )
+        self.assertEqual(out_dev.status, "infra_failed")
+
+    def test_walk_brief_is_blind_and_adapts_to_permission_flow_exception(self):
+        brief = emu_gate.walk_brief(
+            "Clock",
+            "emulator-5554",
+            self.tmp / "out",
+            self.repo_path,
+            "com.crowleysimon.clock.debug",
+            "deadbeef",
+            [{"sha": "deadbee", "subject": "fix: timer focus"}],
+            ["Ensure DirectionDown leaves timer field"],
+            ["app/src/main/java/TimerScreen.kt"],
+            ungranted_first=True,
+        )
+        self.assertIn("emulator-5554", brief)
+        self.assertIn("com.crowleysimon.clock.debug", brief)
+        self.assertIn("TimerScreen.kt", brief)
+        self.assertIn("/xml/", brief)
+        self.assertIn("ungranted", brief.lower())
+
+    def test_walk_timeout_interrupts_session_and_returns_infra_failed(self):
+        dev = _FakeDevice()
+        client = _FakeClient()  # never emits idle -> times out
+        out = emu_gate.run_emu_gate(
+            "Files",
+            self.repo_path,
+            "com.crowleysimon.files",
+            client,
+            None,
+            self._ok_gradle,
+            commits=[{"sha": "1111111", "subject": "feat"}],
+            task_summaries=[],
+            files_changed=["app/src/main/java/Home.kt"],
+            runs_dir=self.tmp,
+            connect_fn=lambda s: dev,
+            sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+            poll_interval_s=0.01,
+            timeout_s=0.03,
+        )
+        self.assertEqual(out.status, "infra_failed")
+        self.assertEqual(len(client.interrupted), 1)
+
+    def test_transient_404_when_session_alive_retries_and_fatal_error_interrupts(self):
+        from opencode_client import ServiceError
+        dev = _FakeDevice()
+
+        class _TransientClient(_FakeClient):
+            def __init__(self, on_prompt):
+                super().__init__(on_prompt=on_prompt)
+                self.msg_calls = 0
+
+            def session(self, sid):
+                return {"id": sid}
+
+            def messages(self, sid):
+                self.msg_calls += 1
+                if self.msg_calls == 1:
+                    raise ServiceError(404, "transient 404")
+                return super().messages(sid)
+
+        def on_prompt(sid, text, s):
+            for line in text.splitlines():
+                if "autoland-Files-" in line and "/shots/" in line:
+                    start = line.index(str(self.tmp))
+                    end = line.index("/shots/")
+                    bdir = Path(line[start:end])
+                    _write_bundle(
+                        bdir,
+                        app="Files",
+                        xmls={
+                            "0001-home.xml": (
+                                '<hierarchy><node text="Files" package="com.crowleysimon.files.debug" bounds="[0,0][640,960]" /></hierarchy>'
+                            )
+                        },
+                    )
+                    break
+            s["messages"].append({"type": "idle", "outcome": "succeeded"})
+
+        tc = _TransientClient(on_prompt)
+        out = emu_gate.run_emu_gate(
+            "Files", self.repo_path, "com.crowleysimon.files", tc, None, self._ok_gradle,
+            commits=[{"sha": "111", "subject": "fix"}], task_summaries=[], files_changed=["Home.kt"],
+            runs_dir=self.tmp, connect_fn=lambda s: dev, sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+            poll_interval_s=0.01,
+        )
+        self.assertEqual(out.status, "passed", out.note)
+        self.assertIn(("shell", "cmd", "uimode", "night", "no"), dev.calls)
+
+        class _DeadClient(_FakeClient):
+            def session(self, sid):
+                raise ServiceError(404, "gone")
+
+            def messages(self, sid):
+                raise ServiceError(500, "boom")
+
+        dc = _DeadClient()
+        out_err = emu_gate.run_emu_gate(
+            "Files", self.repo_path, "com.crowleysimon.files", dc, None, self._ok_gradle,
+            commits=[{"sha": "111", "subject": "fix"}], task_summaries=[], files_changed=["Home.kt"],
+            runs_dir=self.tmp, connect_fn=lambda s: dev, sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+            poll_interval_s=0.01,
+        )
+        self.assertEqual(out_err.status, "infra_failed")
+        self.assertEqual(len(dc.interrupted), 1)
+
+    def test_bundle_valid_only_and_post_emu_sanity_classify_as_infra_failed(self):
+        dev = _FakeDevice()
+
+        def on_prompt_bad_keys(sid, text, s):
+            for line in text.splitlines():
+                if "autoland-Files-" in line and "/shots/" in line:
+                    start = line.index(str(self.tmp))
+                    end = line.index("/shots/")
+                    bdir = Path(line[start:end])
+                    _write_bundle(
+                        bdir,
+                        app="Files",
+                        xmls={
+                            "0001-home.xml": (
+                                '<hierarchy><node text="Files" package="com.crowleysimon.files.debug" bounds="[0,0][640,960]" /></hierarchy>'
+                            )
+                        },
+                    )
+                    (bdir / "keys.ndjson").write_text(
+                        '{"t": 5.0, "keyCode": 20, "repeatCount": 0, "route": "Probe"}\n'
+                        '{"t": 0.0, "keyCode": 20, "repeatCount": 0, "route": "Probe"}\n',
+                        encoding="utf-8",
+                    )
+                    break
+            s["messages"].append({"type": "idle", "outcome": "succeeded"})
+
+        c1 = _FakeClient(on_prompt=on_prompt_bad_keys)
+        out1 = emu_gate.run_emu_gate(
+            "Files", self.repo_path, "com.crowleysimon.files", c1, None, self._ok_gradle,
+            commits=[{"sha": "111", "subject": "fix"}], task_summaries=[], files_changed=["Home.kt"],
+            runs_dir=self.tmp, connect_fn=lambda s: dev, sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+            poll_interval_s=0.01,
+        )
+        self.assertEqual(out1.status, "infra_failed", out1.note)
+        self.assertIn("bundle-valid", out1.note)
+
+
+if __name__ == "__main__":
+    unittest.main()

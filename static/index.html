@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Foreman</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2318181b'/%3E%3Cpath d='M4 4h8v2H6v2h5v2H6v4H4z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app" data-wb="attention" data-sub="overview">
+  <header id="topbar">
+    <div class="topbar-left">
+      <button class="btn ghost rail-toggle" id="rail-toggle" type="button" aria-label="Toggle app rail" aria-expanded="false">Apps</button>
+      <button class="brand" id="brand-home" type="button">FOREMAN</button>
+      <span class="topbar-sep" aria-hidden="true"></span>
+      <div class="pricing" id="pricing" hidden>
+        <span class="chip" id="pricing-state"></span>
+        <span class="pricing-until" id="pricing-until"></span>
+      </div>
+      <button class="topbar-strip-btn" id="rail-strip-btn" type="button" title="Jump to Attention">
+        <span id="rail-strip" class="rail-strip"></span>
+      </button>
+    </div>
+    <div class="topbar-right">
+      <button class="topbar-ap-btn" id="top-ap-summary" type="button" title="Open Autopilot &amp; Models">
+        <span class="dot idle" id="top-ap-dot" aria-hidden="true"></span>
+        <span id="top-ap-text">Autopilot</span>
+      </button>
+      <span id="rail-service" class="rail-service"></span>
+      <button class="btn ghost" id="theme-toggle" type="button"
+              title="Switch the dashboard between light and dark">Theme: light</button>
+    </div>
+  </header>
+
+  <div class="workbench">
+    <aside id="rail" aria-label="Workspace navigation">
+      <div class="rail-primary">
+        <button class="rail-item" id="wb-nav-attention" data-wb="attention" type="button" aria-current="page">
+          <span class="rail-item-label">
+            <span class="dot idle" id="attn-dot" aria-hidden="true"></span>
+            <span>Attention</span>
+          </span>
+          <span class="nav-count" id="count-attention"></span>
+        </button>
+      </div>
+
+      <div class="rail-section-head">
+        <span>Apps</span>
+        <span class="rail-section-count" id="rail-apps-count"></span>
+      </div>
+      <div class="rail-apps" id="rail-apps" role="navigation" aria-label="Registered apps"></div>
+
+      <div class="rail-foot">
+        <button class="rail-item" id="wb-nav-system" data-wb="system" type="button">
+          <span class="rail-item-label">
+            <span class="dot idle" id="sys-dot" aria-hidden="true"></span>
+            <span>Autopilot &amp; Models</span>
+          </span>
+          <span class="nav-count" id="count-budget"></span>
+        </button>
+        <button class="rail-item" id="wb-nav-usage" data-wb="usage" type="button">
+          <span class="rail-item-label">
+            <span class="dot idle" id="usage-dot" aria-hidden="true"></span>
+            <span>Usage</span>
+          </span>
+        </button>
+        <div class="rail-device">
+          <button class="btn primary" id="device-done" type="button" disabled
+                  title="no device">Done working</button>
+          <p id="device-note" class="rail-service"></p>
+        </div>
+      </div>
+    </aside>
+
+    <main id="pages">
+      <!-- Global Attention header (shown in Attention mode) -->
+      <header class="wb-head" id="wb-attention-head">
+        <div class="wb-head-row">
+          <div class="wb-head-text">
+            <h1>Attention</h1>
+            <p class="page-sub" id="attention-sub">Decisions, open proposals, and handset Field Notes across all registered apps.</p>
+          </div>
+          <div class="wb-head-actions">
+            <button class="btn secondary" id="attn-sync-proposals" type="button">Sync flags</button>
+            <button class="btn secondary" id="attn-probe-all" type="button">Probe all</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Per-app Workspace header (shown in App mode) -->
+      <header class="wb-head" id="wb-app-head" hidden>
+        <div class="wb-head-row">
+          <div class="wb-head-text">
+            <h1 id="app-title">App</h1>
+            <p class="page-sub" id="app-summary"></p>
+          </div>
+          <div class="wb-head-actions">
+            <button class="btn secondary" id="app-act-probe" type="button">Probe device</button>
+            <button class="btn secondary" id="app-act-critique" type="button" disabled>Start critique…</button>
+            <button class="btn primary" id="app-act-dispatch" type="button">Dispatch pending</button>
+          </div>
+        </div>
+        <nav class="subnav" id="app-subnav" aria-label="App views">
+          <button class="subtab" data-sub="overview" type="button" aria-current="page">Overview</button>
+          <button class="subtab" data-sub="work" type="button">Work<span class="nav-count" id="sub-count-work"></span></button>
+          <button class="subtab" data-sub="screenshots" type="button">Screenshots<span class="nav-count" id="sub-count-shots"></span></button>
+          <button class="subtab" data-sub="landings" type="button">Landings &amp; Notes<span class="nav-count" id="sub-count-landings"></span></button>
+        </nav>
+      </header>
+
+      <!-- Feature Factory bar (shown on Attention and App -> Overview) -->
+      <section class="card factory-bar" id="factory-bar">
+        <div class="factory-row">
+          <select class="select" id="factory-repo" aria-label="Target app"></select>
+          <input id="factory-prompt" type="text" placeholder="Describe a feature or milestone to plan and queue…">
+          <button class="btn primary" id="factory-plan-btn" type="button">Plan &amp; Queue</button>
+        </div>
+        <div class="factory-unreg" id="factory-unreg"></div>
+      </section>
+
+      <!-- Inline/Floating Needs You card (inline on Attention/Overview, floating elsewhere) -->
+      <section id="needs" class="snackbar" hidden aria-live="polite">
+        <header class="snack-h">
+          <span class="dot warn" aria-hidden="true"></span>
+          <b id="needs-count"></b>
+          <span class="spacer"></span>
+          <button class="btn ghost" id="needs-hide" type="button">Hide</button>
+        </header>
+        <div class="snack-list" id="needs-list"></div>
+      </section>
+
+      <!-- Live Active Work strip on Attention (only visible when batches are active) -->
+      <section class="card wb-active-strip" id="attention-active" hidden>
+        <header class="pane-h">
+          <span class="dot run" aria-hidden="true"></span>
+          <b>Active runs</b>
+          <span class="spacer"></span>
+          <span class="muted" id="attention-active-meta"></span>
+        </header>
+        <div class="wb-active-list" id="attention-active-list"></div>
+      </section>
+
+      <!-- LANDING & FIELD NOTES -->
+      <section class="page" id="page-landing" hidden>
+        <header class="page-head">
+          <div class="ctx">
+            <h2>Landings &amp; Field Notes</h2>
+            <span class="muted" id="landing-ctx"></span>
+            <span class="spacer"></span>
+            <span class="hint" id="landing-keys">j/k cards · Enter review · b close</span>
+          </div>
+        </header>
+        <div class="page-body">
+          <p id="land-status" class="status-line" role="status"></p>
+          <div id="to-land"></div>
+          <div id="field-notes"></div>
+          <div class="landed" id="landed"></div>
+        </div>
+      </section>
+
+      <!-- PROPOSALS -->
+      <section class="page" id="page-proposals" hidden>
+        <header class="page-head">
+          <div class="ctx" id="proposals-ctx">
+            <h2>Proposals</h2>
+            <div class="apps legacy-apps" id="proposal-apps"></div>
+            <span class="spacer"></span>
+            <span class="hint" id="proposals-keys">j/k cards · a approve · d deny · s sync</span>
+            <span class="chip dim" id="critique-status" hidden></span>
+            <button class="btn primary" id="critique-start" type="button" disabled>Start critique…</button>
+            <button class="btn secondary" id="proposal-sync" type="button">Sync flags</button>
+            <button class="btn secondary" id="proposals-active" type="button" aria-pressed="false" title="Show all proposals, including decided">Show all</button>
+            <button class="btn secondary" id="proposals-finished" type="button" hidden>Show all</button>
+            <button class="btn secondary" id="proposals-decided" type="button" hidden>Show all</button>
+            <button class="btn secondary" id="proposals-show-all" type="button" hidden>Show all</button>
+            <button class="btn secondary" id="proposal-show-all" type="button" hidden>Show all</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <p id="proposal-status" class="status-line" role="status"></p>
+          <div id="proposal-cards" class="cards"></div>
+        </div>
+      </section>
+
+      <!-- RUNS -->
+      <section class="page" id="page-runs" hidden>
+        <header class="page-head">
+          <div class="ctx" id="runs-ctx">
+            <h2>Runs</h2>
+            <div class="apps legacy-apps" id="runs-apps"></div>
+            <button class="btn secondary" id="runs-active" type="button" aria-pressed="false" title="show all runs, including finished">Show all</button>
+            <span class="spacer"></span>
+            <span class="hint" id="runs-keys">j/k rows · Enter proof · d diff · t live · b close</span>
+          </div>
+        </header>
+        <div class="page-body">
+          <p id="runs-status" class="status-line" role="status"></p>
+          <div id="batch-list" class="list"></div>
+          <section class="pane" id="runs-pane" hidden>
+            <header class="pane-h">
+              <b id="runs-pane-title"></b>
+              <span class="spacer"></span>
+              <button class="btn secondary" id="runs-pane-close" type="button">Close (b)</button>
+            </header>
+            <div class="pane-b" id="runs-pane-body"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- QUEUE -->
+      <section class="page" id="page-queue" hidden>
+        <header class="page-head">
+          <div class="ctx" id="queue-ctx">
+            <h2>Queue</h2>
+            <div class="apps legacy-apps" id="queue-apps"></div>
+            <span class="spacer"></span>
+            <button class="btn primary" id="queue-dispatch" type="button">Dispatch pending</button>
+            <button class="btn secondary" id="queue-dispatch-all" type="button">Dispatch all apps</button>
+            <button class="btn secondary" id="queue-sync" type="button">Sync findings</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <p id="queue-status" class="status-line" role="status"></p>
+          <div class="card table-wrap">
+            <table id="queue-rows">
+              <thead><tr><th>Task</th><th>Severity</th><th>Source</th><th>State</th><th>Actions</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p class="toggle-line"><button class="btn link" id="queue-finished" type="button"></button>
+            <span class="hint" id="queue-keys">j/k move rows · Enter runs the selected one</span></p>
+        </div>
+      </section>
+
+      <!-- PLANS -->
+      <section class="page" id="page-plans" hidden>
+        <header class="page-head">
+          <div class="ctx" id="plans-ctx">
+            <h2>Plans &amp; Leftovers</h2>
+            <div class="apps plans-chips legacy-apps" id="plans-apps"></div>
+            <span class="spacer"></span>
+            <span class="hint" id="plans-keys">j/k select · Enter act · o open · d done</span>
+            <button class="btn secondary" id="plans-show-done" type="button"
+                    aria-pressed="false">Show done</button>
+            <button class="btn secondary" id="plans-refresh" type="button">Refresh</button>
+          </div>
+        </header>
+        <div class="page-body">
+          <p id="plans-status" class="status-line plans-status" role="status"></p>
+          <div class="plans-grid">
+            <div id="plans-list" class="list plans-list"></div>
+            <aside class="pane plans-pane" id="plans-pane" hidden>
+              <header class="pane-h">
+                <b id="plans-pane-title"></b>
+              </header>
+              <div class="pane-b">
+                <div id="plans-pane-meta" class="plans-meta muted"></div>
+                <pre id="plans-pane-detail" class="plans-detail"></pre>
+                <div id="plans-pane-actions" class="plans-actions"></div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- REVIEW (SCREENSHOTS) -->
+      <section class="page" id="page-review" hidden>
+        <header class="page-head">
+          <div class="ctx" id="review-ctx">
+            <div class="apps legacy-apps" id="review-apps"></div>
+            <span class="spacer"></span>
+            <button class="btn secondary" id="review-probe" type="button">Probe device</button>
+            <button class="btn secondary" id="review-probe-all" type="button">Probe all</button>
+            <span class="chip dim" id="review-probe-status" hidden></span>
+            <button class="btn secondary" id="mode-toggle" type="button">Mode: light</button>
+            <label class="toggle"><input type="checkbox" id="show-unchanged"> show unchanged</label>
+            <label class="toggle"><input type="checkbox" id="screens-only" checked> one per screen</label>
+            <button class="btn secondary" id="review-latest" type="button" hidden>Latest</button>
+            <button class="btn secondary" id="rev-prev" type="button">‹ Prev</button>
+            <span id="progress" class="mono muted">0 / 0</span>
+            <button class="btn secondary" id="rev-next" type="button">Next ›</button>
+            <details class="earlier" id="review-earlier" hidden>
+              <summary id="review-earlier-head">Earlier captures (0)</summary>
+              <div class="cap-list" id="review-earlier-list"></div>
+            </details>
+          </div>
+        </header>
+        <div class="page-body">
+          <p id="review-status" class="status-line" role="status"></p>
+          <p id="review-empty" class="empty" hidden></p>
+          <div class="review-grid" id="review-grid">
+            <section class="card review-shots">
+              <div class="gallery" id="gallery"></div>
+            </section>
+            <section class="card panel review-detail" id="panel">
+              <div class="shot-controls">
+                <button class="btn secondary" id="shot-mode-toggle" type="button">Light/Dark</button>
+                <button class="btn secondary" id="panel-mode-toggle" type="button">Mode: light</button>
+                <button class="btn secondary" id="side-by-side" type="button">Side by side</button>
+              </div>
+              <img id="img" alt="screenshot">
+              <p id="cap" class="cap"></p>
+              <p id="route" class="route"></p>
+              <p id="shot-note" class="obs" hidden></p>
+              <p id="status" class="status-line" role="status"></p>
+              <p id="panel-empty" class="empty" hidden></p>
+              <label class="field" for="note">Note</label>
+              <textarea id="note" placeholder="Reason (required for dismiss, confirm, suggestion)"></textarea>
+              <div class="decide">
+                <button class="btn primary" data-kind="confirm" type="button">Confirm defect (x)</button>
+                <button class="btn danger" data-kind="dismiss" type="button">Not a defect (d)</button>
+                <button class="btn secondary" data-kind="feature" type="button">Suggestion (f)</button>
+                <button class="btn secondary" data-kind="clean" type="button">Nothing wrong (g)</button>
+              </div>
+              <p class="hint" id="review-keys">Confirm adds a task to the app's queue after you sync; Suggestion appears in Proposals for approval. j/k prev/next; x/d/f/g decide; p probes the selected app.</p>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- SYSTEM: AUTOPILOT, MODELS, PATTERNS & DIGESTS -->
+      <section class="page" id="page-budget" hidden>
+        <header class="wb-head">
+          <div class="wb-head-row">
+            <div class="wb-head-text">
+              <h1>Autopilot &amp; Models</h1>
+              <p class="page-sub">Dynamic OpenCode Go quota pacing, scheduling, free-model pool, and cross-app propagation.</p>
+            </div>
+            <div class="wb-head-actions">
+              <span class="chip dim" id="ap-state">disabled</span>
+              <button class="btn secondary" id="sys-dispatch-all" type="button">Dispatch all apps</button>
+              <button class="btn secondary" id="sys-probe-all" type="button">Probe all</button>
+              <button class="btn primary" id="budget-run" type="button">Run budget now</button>
+            </div>
+          </div>
+        </header>
+        <div class="page-body system-body">
+          <p id="budget-status" class="status-line" role="status"></p>
+          <div id="ap-quota-banner" class="quota-banner" hidden></div>
+
+          <!-- Visual safety meters -->
+          <div class="meters-grid" id="ap-meters">
+            <div class="card meter-card">
+              <div class="meter-label">5-hour rolling</div>
+              <div class="meter-val" id="ap-val-rolling">—</div>
+              <progress class="meter" id="ap-bar-rolling" max="100" value="0"></progress>
+              <div class="meter-sub muted" id="ap-sub-rolling"></div>
+            </div>
+            <div class="card meter-card">
+              <div class="meter-label">Weekly quota</div>
+              <div class="meter-val" id="ap-val-weekly">—</div>
+              <progress class="meter" id="ap-bar-weekly" max="100" value="0"></progress>
+              <div class="meter-sub muted" id="ap-sub-weekly"></div>
+            </div>
+            <div class="card meter-card">
+              <div class="meter-label">Monthly quota</div>
+              <div class="meter-val" id="ap-val-monthly">—</div>
+              <progress class="meter" id="ap-bar-monthly" max="100" value="0"></progress>
+              <div class="meter-sub muted" id="ap-sub-monthly"></div>
+            </div>
+            <div class="card meter-card">
+              <div class="meter-label">Free disk</div>
+              <div class="meter-val" id="ap-val-disk">—</div>
+              <progress class="meter meter-ok" id="ap-bar-disk" max="100" value="0"></progress>
+              <div class="meter-sub muted" id="ap-sub-disk"></div>
+            </div>
+          </div>
+          <div class="ap-readout-line">
+            <span class="muted" id="ap-usage"></span>
+            <span class="muted" id="ap-disk"></span>
+          </div>
+
+          <!-- 2-column Autopilot switches + Models -->
+          <div class="system-grid">
+            <section class="card ap-panel" id="autopilot-panel">
+              <div class="panel-title">Autopilot controls</div>
+              <div class="ap-switches">
+                <label class="ap-switch">
+                  <span>
+                    <b>Autopilot enabled</b>
+                    <span class="ap-switch-desc">Dispatch bugs, approved proposals, and idle hunts automatically</span>
+                  </span>
+                  <input type="checkbox" id="ap-enabled">
+                </label>
+                <label class="ap-switch">
+                  <span>
+                    <b>Off-peak only</b>
+                    <span class="ap-switch-desc">Pause autonomous work during peak token pricing hours</span>
+                  </span>
+                  <input type="checkbox" id="ap-off-peak">
+                </label>
+                <label class="ap-switch">
+                  <span>
+                    <b>Auto-dispatch bugs</b>
+                    <span class="ap-switch-desc">Pick highest severity pending S1 to S3 bug tasks</span>
+                  </span>
+                  <input type="checkbox" id="ap-bugs">
+                </label>
+                <label class="ap-switch">
+                  <span>
+                    <b>Auto-approve reviewed bugs</b>
+                    <span class="ap-switch-desc">Skip manual proposal approval for peer-reviewed bugs</span>
+                  </span>
+                  <input type="checkbox" id="ap-auto-approve">
+                </label>
+                <label class="ap-switch">
+                  <span>
+                    <b>Idle emulator hunt</b>
+                    <span class="ap-switch-desc">Walk stale apps on emulator-5554 when queues are idle</span>
+                  </span>
+                  <input type="checkbox" id="ap-hunt">
+                </label>
+                <label class="ap-switch ap-reserve-row" for="ap-reserve-pct">
+                  <span>
+                    <b>User reserve (%)</b>
+                    <span class="ap-switch-desc">Reserves this share for your interactive OpenCode use, tapering to 0% as the week/month ends (flat on 5h)</span>
+                  </span>
+                  <input type="number" id="ap-reserve-pct" class="ap-num-input" min="0" max="95" step="5" value="40">
+                </label>
+              </div>
+              <p class="muted ap-meta" id="ap-note"></p>
+            </section>
+
+            <section class="card model-pick" id="model-pick">
+              <div class="panel-title">Models</div>
+              <div class="model-group">
+                <label for="model-select" title="Executor model for coding, probe, and critique sessions">Executor model</label>
+                <select class="select" id="model-select" disabled
+                        title="The model executor sessions use"></select>
+                <select class="select" id="model-variant" aria-label="Executor model variant"
+                        title="The executor reasoning variant" hidden></select>
+              </div>
+              <div class="model-group">
+                <label for="reviewer-model-select">Reviewer model</label>
+                <select class="select" id="reviewer-model-select" disabled
+                        title="The model peer-reviewers use (defaults to Executor)"></select>
+                <select class="select" id="reviewer-model-variant" aria-label="Reviewer model variant"
+                        title="The reviewer reasoning variant" hidden></select>
+              </div>
+              <p class="rail-service" id="model-note" role="status">Applies to new sessions</p>
+              <div class="free-pool-box" id="free-pool-box">
+                <div class="free-pool-head">
+                  <span class="free-pool-title">Free model pool</span>
+                  <span class="muted" id="free-pool-summary"></span>
+                  <span class="spacer"></span>
+                  <button class="btn secondary btn-xs" id="free-pool-refresh" type="button">Refresh</button>
+                  <button class="btn secondary btn-xs" id="free-pool-clear" type="button">Clear cooldowns</button>
+                </div>
+                <div class="free-pool-list" id="free-pool-list"></div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Cross-app patterns -->
+          <details class="patterns-box" id="patterns-box" open>
+            <summary>Cross-app patterns (<span id="patterns-count">0</span>)</summary>
+            <div id="patterns-list" class="patterns-list"></div>
+          </details>
+
+          <!-- Structured Budget Digests -->
+          <section class="card digests-card">
+            <header class="pane-h">
+              <b>Recent budget digests</b>
+            </header>
+            <div class="pane-b">
+              <div id="budget-digests-list" class="digests-list"></div>
+              <pre id="budget-digests" class="muted" hidden></pre>
+            </div>
+          </section>
+
+          <!-- Token and cost telemetry -->
+          <section class="card usage-card">
+            <header class="pane-h">
+              <b>Token &amp; cost usage</b>
+              <span class="muted" id="usage-window">last 30 days</span>
+              <span class="spacer"></span>
+              <button class="btn secondary" id="budget-usage-open" type="button">Open usage…</button>
+            </header>
+            <div class="pane-b">
+              <p id="usage-totals" class="muted">Loading…</p>
+              <div id="usage-roles" class="digests-list"></div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- USAGE: TOKEN & COST TELEMETRY -->
+      <section class="page usage-body" id="page-usage" hidden>
+        <header class="wb-head">
+          <div class="wb-head-row">
+            <div class="wb-head-text">
+              <h1>Token &amp; Cost Usage</h1>
+              <p class="page-sub">Where orchestration spend goes: by stage, model, repo, and tier.</p>
+            </div>
+            <div class="wb-head-actions">
+              <label class="usage-window" for="usage-page-days">Window</label>
+              <select class="select" id="usage-page-days">
+                <option value="7">7 days</option>
+                <option value="30" selected>30 days</option>
+                <option value="90">90 days</option>
+                <option value="0">All time</option>
+              </select>
+              <button class="btn secondary" id="usage-page-refresh" type="button">Refresh</button>
+            </div>
+          </div>
+        </header>
+        <div class="page-body usage-body">
+          <p id="usage-page-status" class="status-line" role="status"></p>
+
+          <div class="meters-grid" id="usage-page-stats"></div>
+
+          <section class="card usage-table-card">
+            <header class="pane-h">
+              <b>Breakdown</b>
+              <span class="spacer"></span>
+              <nav class="usage-tabs" id="usage-page-tabs" aria-label="Usage breakdown">
+                <button class="subtab" data-by="role" aria-current="page" type="button">Stage</button>
+                <button class="subtab" data-by="model" type="button">Model</button>
+                <button class="subtab" data-by="repo" type="button">Repo</button>
+                <button class="subtab" data-by="tier" type="button">Tier</button>
+                <button class="subtab" data-by="source" type="button">Source</button>
+              </nav>
+            </header>
+            <div class="pane-b table-wrap">
+              <table class="usage-table">
+                <thead>
+                  <tr>
+                    <th id="usage-page-keyhead">Stage</th>
+                    <th class="num">Sessions</th>
+                    <th class="num">Cost</th>
+                    <th>Share</th>
+                    <th class="num">Input (cached)</th>
+                    <th class="num">Output</th>
+                    <th class="num">Reasoning</th>
+                  </tr>
+                </thead>
+                <tbody id="usage-page-rows"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card usage-sessions-card">
+            <header class="pane-h">
+              <b>Most expensive sessions</b>
+              <span class="spacer"></span>
+              <span class="muted" id="usage-page-caption"></span>
+            </header>
+            <div class="pane-b">
+              <div id="usage-page-top" class="digests-list"></div>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script src="/static/js/core.js"></script>
+<script src="/static/js/rail.js"></script>
+<script src="/static/js/needs.js"></script>
+<script src="/static/js/review.js"></script>
+<script src="/static/js/queue.js"></script>
+<script src="/static/js/runs.js"></script>
+<script src="/static/js/landing.js"></script>
+<script src="/static/js/proposals.js"></script>
+<script src="/static/js/plans.js"></script>
+<script src="/static/js/budget.js"></script>
+<script src="/static/js/usage.js"></script>
+<script src="/static/js/workbench.js"></script>
+</body>
+</html>

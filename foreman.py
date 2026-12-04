@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""foreman CLI. Exposes `review`, `bundle`, `assemble`, `serve`, `roam`,
+`emu-prepare` (agent-ready TT9 emulator) and `emu-sanity` (prove it)."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import appstate  # noqa: E402
+from bundle import read_bundle  # noqa: E402
+from explore import MAX_S, MAX_STEPS  # noqa: E402
+
+# The emulator rig's one shared identity: same serial and same vendored APK
+# whichever command touches it, so "prepare" and "sanity" can never point at
+# two different rooms. Values live in emulator.py; here only as references to
+# avoid importing the module on every CLI invocation for tab-completion speed.
+EMULATOR_SERIAL = "emulator-5554"
+
+
+def emulator_vendor_apk() -> str:
+    from emulator import VENDOR_APK
+    return str(VENDOR_APK)
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    """Print a text triage view. The browser UI is Task 7."""
+    b = read_bundle(Path(args.run))
+    print(f"{b.meta.app}  {b.meta.source}  {b.meta.build_sha}  {len(b.shots)} shots")
+    for s in b.shots:
+        print(f"  [{s.index:04d}] {s.route:<20} {s.name}")
+    return 0
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    """Validate an already-assembled bundle directory."""
+    b = read_bundle(Path(args.run))
+    print(json.dumps({
+        "app": b.meta.app, "source": b.meta.source, "shots": len(b.shots),
+        "keys": len(b.keys), "routes": list(b.routes),
+    }, indent=2))
+    return 0
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    """Print the brief for one queued task, ready to paste into opencode.
+
+    Shares brief_for with the dispatcher, so the unattended and hand-driven
+    paths cannot drift apart.
+    """
+    from dispatch import brief_for
+    from registry import load as load_registry
+    from sweepbridge import load_queue
+
+    task = next((t for t in load_queue(args.repo) if t.id == args.task), None)
+    if task is None:
+        print(f"{args.repo}: no queued task {args.task!r}", file=sys.stderr)
+        return 1
+    try:
+        root = load_registry().path(args.repo)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(brief_for(task, root))
+    return 0
+
+
+def cmd_prove(args: argparse.Namespace) -> int:
+    """Prove the change already in the working tree, then gate it.
+
+    Shares prove_and_record with the UI's Prove button, so the two cannot
+    disagree about what a proof is.
+    """
+    from dispatch import prove_and_record
+
+    b = prove_and_record(args.repo, args.task, Path(args.app_root),
+                         test_name=args.test_name)
+    e = b.entries[0]
+    print(f"batch {b.id}: {e.task_id}")
+    print(f"  prove: {e.status}" + (f" - {e.note}" if e.note else ""))
+    if b.gate:
+        print(f"  gate:  {'passed' if b.gate['passed'] else 'FAILED'} - {b.gate['reason']}")
+    return 0 if e.status == "done" and (b.gate or {}).get("passed") else 1
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import server
+
+    server.serve(host=args.host, port=args.port,
+                 probe_serial=args.probe_serial)
+    return 0
+
+
+def cmd_assemble(args: argparse.Namespace) -> int:
+    """Assemble raw recorded artifacts into a validated run bundle."""
+    from capture import Recorder, load_keymap
+
+    src = Path(args.source)
+    out = Path(args.out)
+
+    rec = Recorder(
+        app=args.app,
+        device=args.device,
+        source="human",
+        out=out,
+    )
+
+    # Screenshots
+    shots_dir = src / "shots"
+    if not shots_dir.is_dir():
+        print(f"error: {shots_dir} not found", file=sys.stderr)
+        return 1
+    for p in sorted(shots_dir.iterdir()):
+        if p.suffix.lower() != ".png":
+            continue
+        label = p.stem  # e.g. "0001-home"
+        rec.add_shot_file(label, p, args.route)
+
+    # Key events
+    keys_raw = src / "keys.raw"
+    if keys_raw.is_file():
+        km = load_keymap(Path(args.keymap))
+        lines = keys_raw.read_text(encoding="utf-8").splitlines()
+        n = rec.add_getevent(lines, km)
+        print(f"  {n} key events from {keys_raw}")
+
+    # Logcat
+    logcat_path = src / "logcat.txt"
+    if logcat_path.is_file():
+        rec.add_logcat(logcat_path.read_text(encoding="utf-8"))
+
+    path = rec.finish(
+        build_sha=args.build_sha,
+        started=args.started,
+        duration_s=float(args.duration),
+    )
+    print(f"bundle written to {path}")
+    return 0
+
+
+def cmd_roam(args: argparse.Namespace) -> int:
+    """Drive one app and report what the walk measured -- and did not."""
+    from device import DeviceError, Refusal
+    from roam import report, roam
+
+    try:
+        out, gap = roam(
+            app=args.app, app_root=Path(args.app_root), pkg=args.pkg,
+            activity=args.activity, out=Path(args.out), adb=Path(args.adb),
+            serial=args.serial,
+            keymap_path=Path(args.keymap) if args.keymap else None,
+            max_steps=args.max_steps, max_s=args.max_s,
+        )
+    except Refusal as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    except DeviceError as exc:
+        # adb died before a partial walk could exist (the first capture, a
+        # precondition probe): named, never a raw traceback out of an
+        # instrument that could not see the app.
+        print(f"device error: {exc}", file=sys.stderr)
+        return 1
+    print(f"bundle: {out}")
+    print(report(gap))
+    return 0
+
+
+def cmd_emu_prepare(args: argparse.Namespace) -> int:
+    """Make the F25 AVD agent-ready: boot if absent, geometry, vendored TT9,
+    IME selection, device-parity prefs (see emulator.py's module docstring
+    for the why of each). Idempotent; run after every fresh boot."""
+    from pathlib import Path as _P
+    from device import DeviceError, Refusal, connect
+    import emulator
+    try:
+        connect(_P(args.adb), args.serial)
+    except (Refusal, DeviceError) as exc:
+        if args.no_boot:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
+        print(f"booting AVD {emulator.EMU_AVD} ...", file=sys.stderr)
+        try:
+            emulator.boot_emulator(
+                emu_bin=_P(args.emulator_bin or emulator.EMU_BIN),
+                adb_path=args.adb, serial=args.serial)
+        except (Refusal, DeviceError) as exc2:
+            print(f"refused: {exc2}", file=sys.stderr)
+            return 1
+    try:
+        emulator.prepare(adb_path=args.adb, apk=_P(args.apk), serial=args.serial)
+    except (Refusal, DeviceError) as exc:
+        print(f"{type(exc).__name__.lower()}: {exc}", file=sys.stderr)
+        return 1
+    print(f"emu ready: {args.serial} -- TT9 selected with device parity")
+    return 0
+
+
+def cmd_emu_sanity(args: argparse.Namespace) -> int:
+    """Prove the rig still is agent-ready, as named checks; exit 1 on any
+    failed check so scripts and agents gate on it."""
+    from emulator import sanity
+    from device import connect, DeviceError, Refusal
+    try:
+        dev = connect(Path(args.adb), args.serial)
+        results = sanity(dev, smoke=args.smoke)
+    except (Refusal, DeviceError) as exc:
+        print(f"{type(exc).__name__.lower()}: {exc}", file=sys.stderr)
+        return 1
+    failed = 0
+    for name, ok, detail in results:
+        print(f"{'ok  ' if ok else 'FAIL'}  {name:<22} {detail}")
+        failed += 0 if ok else 1
+    if failed:
+        print(f"\n{failed} check(s) failed -- the rig is not agent-ready;"
+              " run foreman.py emu-prepare", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    """Print recorded token and cost usage, grouped for optimization work."""
+    import usage as usage_mod
+    print(usage_mod.format_report(usage_mod.report(args.days), args.by))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="foreman")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("review", help="text triage view of one run")
+    r.add_argument("run", help="path to a run-bundle directory")
+    r.set_defaults(fn=cmd_review)
+
+    b = sub.add_parser("bundle", help="validate a run bundle")
+    b.add_argument("run", help="path to a run-bundle directory")
+    b.set_defaults(fn=cmd_bundle)
+
+    a = sub.add_parser("assemble", help="assemble raw artifacts into a run bundle")
+    a.add_argument("source", help="directory with raw artifacts (shots/, keys.raw, logcat.txt)")
+    a.add_argument("out", help="output run-bundle directory")
+    a.add_argument("--app", required=True, help="app name")
+    a.add_argument("--build-sha", required=True, help="build SHA")
+    a.add_argument("--device", required=True, help="device identifier")
+    a.add_argument("--started", required=True, help="ISO 8601 start time")
+    a.add_argument("--duration", required=True, help="duration in seconds")
+    a.add_argument("--keymap", default="keymap.json", help="path to keymap.json")
+    a.add_argument("--route", default="Home", help="route label for screenshots (default: Home)")
+    a.set_defaults(fn=cmd_assemble)
+
+    s = sub.add_parser("serve", help="run the review UI")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8766)
+    s.add_argument("--probe-serial", default="",
+                   help="send every probe to this device (e.g. emulator-5554) "
+                        "instead of the registry's handset")
+    s.set_defaults(fn=cmd_serve)
+
+    br = sub.add_parser("brief", help="print a task's brief, ready to paste")
+    br.add_argument("--repo", required=True)
+    br.add_argument("--task", required=True)
+    br.set_defaults(fn=cmd_brief)
+
+    pv = sub.add_parser("prove", help="prove the change in the tree, then gate")
+    pv.add_argument("--repo", required=True)
+    pv.add_argument("--app-root", required=True)
+    pv.add_argument("--task", required=True)
+    pv.add_argument("--test-name", default="")
+    pv.add_argument("--quiet", action="store_true")
+    pv.set_defaults(fn=cmd_prove)
+
+    r = sub.add_parser("roam", help="drive one app and report what the walk measured")
+    r.add_argument("--app", required=True)
+    r.add_argument("--app-root", required=True)
+    r.add_argument("--pkg", required=True)
+    r.add_argument("--activity", required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--adb", default=appstate.ADB_DEFAULT)
+    r.add_argument("--serial", default=None)
+    r.add_argument("--keymap", default=None)
+    r.add_argument("--max-s", type=float, default=MAX_S,
+                   help="walk time bound in seconds (default: %(default)s)")
+    r.add_argument("--max-steps", type=int, default=MAX_STEPS,
+                   help="walk key-event bound, replays included "
+                        "(default: %(default)s)")
+    r.set_defaults(fn=cmd_roam)
+
+    ep = sub.add_parser("emu-prepare",
+                        help="make the F25 AVD agent-ready (TT9 + parity)")
+    ep.add_argument("--adb", default=appstate.ADB_DEFAULT)
+    ep.add_argument("--emulator", dest="emulator_bin",
+                    default=None, help="path to the emulator binary")
+    ep.add_argument("--apk", default=str(emulator_vendor_apk()),
+                    help="TT9 apk to install (default: vendored, pinned)")
+    ep.add_argument("--serial", default=EMULATOR_SERIAL,
+                    help="emulator serial (default: %(default)s)")
+    ep.add_argument("--no-boot", action="store_true",
+                    help="refuse instead of booting when detached")
+    ep.set_defaults(fn=cmd_emu_prepare)
+
+    es = sub.add_parser("emu-sanity",
+                        help="prove the emulator rig is still agent-ready")
+    es.add_argument("--adb", default=appstate.ADB_DEFAULT)
+    es.add_argument("--serial", default=EMULATOR_SERIAL)
+    es.add_argument("--smoke", action="store_true",
+                    help="drive one keystroke inside TT9 TestInput")
+    es.set_defaults(fn=cmd_emu_sanity)
+
+    u = sub.add_parser("usage", help="print token and cost usage by stage")
+    u.add_argument("--days", type=int, default=30,
+                   help="window in days, 0 for all time (default: %(default)s)")
+    u.add_argument("--by", default="role",
+                   choices=("role", "model", "repo", "tier", "source"),
+                   help="breakdown to show (default: %(default)s)")
+    u.set_defaults(fn=cmd_usage)
+
+    args = p.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

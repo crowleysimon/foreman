@@ -1,0 +1,24 @@
+name: Feature request
+description: Propose an improvement to Foreman's QA, verification, or orchestration workflow
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the feature or workflow improvement you would like to add or refine.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem & motivation
+      description: Explain what gap or manual step this solves in the QA/landing loop.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed design & verification
+      description: Outline affected modules, safety invariants, and how it can be verified by tests.

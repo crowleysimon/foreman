@@ -1,0 +1,325 @@
+"""Tier 3 blind targeted TT9 emulator gate for auto-landing.
+
+Strictly binds to `emulator.EMU_SERIAL` ("emulator-5554") under `EMU_LOCK` --
+never touching a physical handset serial from `foreman.json`. Separates
+infrastructure faults (`infra_failed`: emulator boot/sanity, adb disconnect,
+OpenCode outage/timeout) from app/code defects (`failed`: debug assemble error
+or `checker.py` contract violations) so an AVD hiccup never burns a branch's
+self-repair budget.
+"""
+from __future__ import annotations
+
+import re
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Sequence
+
+import appstate
+import checker
+import emulator
+import install
+import registry
+import significance
+from checker import CheckReport
+from device import DeviceError, Refusal, connect
+from opencode_client import ServiceError, ServiceUnavailable, idle_state
+from probe import PROBE_PERMISSIONS
+import usage
+
+EMU_LOCK = threading.Lock()
+AUTOLAND_WALK_TIMEOUT_S = 600.0
+_XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class EmuOutcome:
+    status: str                  # "passed" | "failed" | "infra_failed"
+    bundle: str
+    report: CheckReport | None
+    note: str
+
+
+def _uid() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def _manifest_declares_manage_storage(repo_path: Path) -> bool:
+    main_dir = Path(repo_path) / "app" / "src" / "main"
+    if not main_dir.is_dir():
+        return False
+    for mf in main_dir.rglob("*AndroidManifest.xml"):
+        try:
+            raw = mf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        cleaned = _XML_COMMENT_RE.sub("", raw)
+        if "android.permission.MANAGE_EXTERNAL_STORAGE" in cleaned:
+            return True
+    return False
+
+
+def install_for_walk(
+    repo_path: Path,
+    debug_pkg: str,
+    dev,
+    run,
+    *,
+    grant_permissions: bool,
+) -> install.Preflight:
+    """Build `:app:assembleDebug` and install onto `emulator-5554`.
+
+    Notes starting with `build failed:` or `no APK at` denote code/build
+    failures; notes starting with `device error:` denote infrastructure loss.
+    """
+    repo_path = Path(repo_path)
+    step = install.build(repo_path, "debug", run)
+    if step.exit_code != 0:
+        return install.Preflight(False, "", f"build failed: {(step.stdout or '')[-300:]}")
+    apk = install.apk_path(repo_path, "debug")
+    if not apk.is_file():
+        return install.Preflight(False, "", f"no APK at {apk}")
+    sha = install.git_head(repo_path)
+    try:
+        if dev.installed(debug_pkg):
+            dev.uninstall(debug_pkg)
+        if grant_permissions:
+            dev.run("install", "-r", "-g", str(apk), timeout=300)
+            if _manifest_declares_manage_storage(repo_path):
+                dev.run("shell", "appops", "set", debug_pkg, "MANAGE_EXTERNAL_STORAGE", "allow")
+        else:
+            dev.install(apk)
+    except (DeviceError, Refusal) as exc:
+        return install.Preflight(False, "", f"device error: {exc}")
+    return install.Preflight(True, sha, "")
+
+
+def walk_brief(
+    app: str,
+    serial: str,
+    out_dir: Path,
+    app_path: Path,
+    debug_pkg: str,
+    build_sha: str,
+    commits: Sequence[dict],
+    task_summaries: Sequence[str],
+    files_changed: Sequence[str],
+    *,
+    ungranted_first: bool = False,
+) -> str:
+    """Blind explorer brief: carries intent and changed paths, never builder prose."""
+    adb = appstate.ADB_DEFAULT
+    out = str(out_dir)
+    subject_lines = "\n".join(f"  - {c.get('sha', '')}: {c.get('subject', '')}" for c in commits) or "  - (none)"
+    task_lines = "\n".join(f"  - {s}" for s in task_summaries) or "  - (derive from commit subjects and files)"
+    file_lines = "\n".join(f"  - {f}" for f in files_changed) or "  - (app entry screen)"
+    keycode_line = ", ".join(f"{k}={v}" for k, v in sorted(emulator.KEYCODES.items()))
+
+    perm_section = ""
+    if ungranted_first:
+        perm_section = f"""
+Permission-flow requirement (this branch touched permission/manifest files):
+* The app was installed UNGRANTED on purpose so you can verify its initial
+  permission prompt or in-app permission gate first.
+* Capture `0001-<label>` in that initial ungranted state (`xml/` + `shots/`).
+* Afterwards, you MAY grant permissions ONLY to `{debug_pkg}` via
+  `{adb} -s {serial} shell pm grant {debug_pkg} <permission>` or
+  `{adb} -s {serial} shell appops set {debug_pkg} MANAGE_EXTERNAL_STORAGE allow`
+  so you can enter and verify the main app screens on `0002-...` onward.
+"""
+
+    walkctl = Path(__file__).resolve().parent / "walkctl.py"
+    return f"""You are running an independent Tier 3 keypad verification walk on the {app}
+Android app (debug package `{debug_pkg}`) on emulator `{serial}` (640x960 @ 320 dpi,
+Traditional-T9 IME active).
+
+Foreman just built and installed `{debug_pkg}` at commit `{build_sha}`.
+You have NOT been shown the builder's claims. Verify the actual running app.
+
+Commits under verification:
+{subject_lines}
+
+Intended task / feature behaviour:
+{task_lines}
+
+Files changed on this branch:
+{file_lines}
+{perm_section}
+Use Foreman's keypad-only walk driver (`python3 {walkctl}`) — it sends hardware
+keycodes, prints a compact ~15-line screen summary (avoiding huge XML dumps),
+and writes `{out}/shots/`, `{out}/xml/`, `keys.ndjson`, `notes.json`, `meta.json`,
+and `logcat.txt` automatically:
+
+1. Start and launch the app:
+   `python3 {walkctl} init --out {out} --app {app} --pkg {debug_pkg} --sha {build_sha} --serial {serial} --adb {adb}`
+2. Drive the app with hardware keys ONLY (`up`, `down`, `left`, `right`, `ok`, `back`, `call`, `star`, `hash`, `0`..`9`, `space`, `del`):
+   `python3 {walkctl} press --out {out} down ok`
+   (Or inspect without pressing: `python3 {walkctl} read --out {out}`)
+3. Capture 6 to 12 focused states covering the launch screen and changed flows (add `--dark` only if theme/colour files changed):
+   `python3 {walkctl} capture --out {out} <short-label> --note "<one concise sentence>"`
+4. Finalise the bundle and stop (target < 4 minutes; hard timeout is 10 minutes):
+   `python3 {walkctl} finish --out {out}`
+
+Rules, all binding:
+* Target ONLY `{serial}`. Never use touch/tap/swipe, never edit any repository
+  file in `{app_path}`, never change IME or display geometry, and never uninstall packages.
+* App source at `{app_path}` is read-only for checking routes or key maps.
+* If any touched screen has a text field, focus it, type digits via `walkctl press`,
+  verify `down` leaves the field cleanly and `back` behaves per contract.
+* Do NOT manually edit `keys.ndjson`, `routes.json`, `route-map.json`, or `meta.json` —
+  `walkctl` writes them deterministically.
+* Do not ask questions; nobody can answer during automated verification. Stop once `walkctl finish` succeeds.
+"""
+
+
+def _default_connect(serial: str):
+    return connect(Path(appstate.ADB_DEFAULT), serial)
+
+
+def _default_boot(serial: str) -> None:
+    emulator.boot_emulator(adb_path=appstate.ADB_DEFAULT, serial=serial)
+
+
+def _default_prepare(serial: str):
+    return emulator.prepare(adb_path=appstate.ADB_DEFAULT, serial=serial)
+
+
+def run_emu_gate(
+    repo: str,
+    repo_path: Path,
+    release_pkg: str,
+    client,
+    model: dict | None,
+    run,
+    *,
+    commits: Sequence[dict],
+    task_summaries: Sequence[str],
+    files_changed: Sequence[str],
+    runs_dir: Path | None = None,
+    connect_fn: Callable | None = None,
+    boot_fn: Callable | None = None,
+    prepare_fn: Callable | None = None,
+    sanity_fn: Callable | None = None,
+    poll_interval_s: float = 2.0,
+    timeout_s: float = AUTOLAND_WALK_TIMEOUT_S,
+) -> EmuOutcome:
+    """Execute Tier 3 verification on `emulator-5554` under `EMU_LOCK`."""
+    if not release_pkg:
+        return EmuOutcome("infra_failed", "", None, f"{repo}: no package configured in registry")
+
+    serial = emulator.EMU_SERIAL
+    debug_pkg = registry.debug_package(release_pkg)
+    if client is None:
+        return EmuOutcome("infra_failed", "", None, "OpenCode service unavailable")
+
+    connect_cb = connect_fn or _default_connect
+    boot_cb = boot_fn or _default_boot
+    prepare_cb = prepare_fn or _default_prepare
+    sanity_cb = sanity_fn or emulator.sanity
+
+    with EMU_LOCK:
+        try:
+            try:
+                dev = connect_cb(serial)
+            except (Refusal, DeviceError):
+                boot_cb(serial)
+                prepare_cb(serial)
+                dev = connect_cb(serial)
+
+            pre_checks = sanity_cb(dev, smoke=True)
+            if not all(ok for _, ok, _ in pre_checks):
+                prepare_cb(serial)
+                dev = connect_cb(serial)
+                pre_checks = sanity_cb(dev, smoke=True)
+            if not all(ok for _, ok, _ in pre_checks):
+                bad = ", ".join(f"{n} ({d})" for n, ok, d in pre_checks if not ok)
+                return EmuOutcome("infra_failed", "", None, f"emulator sanity failed: {bad}"[:300])
+
+            dev.run("logcat", "-c")
+            try:
+                dev.run("shell", "cmd", "uimode", "night", "no")
+            except (DeviceError, OSError):
+                pass
+        except (Refusal, DeviceError, OSError) as exc:
+            return EmuOutcome("infra_failed", "", None, f"emulator setup failed: {exc}"[:300])
+
+        ungranted_first = significance.needs_ungranted_permission_walk(files_changed)
+        pf = install_for_walk(
+            repo_path, debug_pkg, dev, run, grant_permissions=not ungranted_first
+        )
+        if not pf.ok:
+            if pf.note.startswith("device error:"):
+                return EmuOutcome("infra_failed", "", None, pf.note[:300])
+            return EmuOutcome("failed", "", None, pf.note[:300])
+
+        base_runs = Path(runs_dir) if runs_dir is not None else appstate.RUNS_DIR
+        out_dir = base_runs / f"autoland-{repo}-{_uid()}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        brief = walk_brief(
+            repo,
+            serial,
+            out_dir,
+            Path(repo_path),
+            debug_pkg,
+            pf.build_sha,
+            commits,
+            task_summaries,
+            files_changed,
+            ungranted_first=ungranted_first,
+        )
+
+        import session_runner
+
+        def _record(sid: str, outcome: str) -> None:
+            usage.record_from_client(
+                client, sid, role="emu_walk", repo=repo,
+                extra={"outcome": "infra_failed" if outcome == "parked" else outcome,
+                       "tasks": list(task_summaries)[:5]},
+            )
+
+        res = session_runner.run_blocking_session(
+            client,
+            directory=appstate.FOREMAN_ROOT,
+            title=f"foreman: autoland-walk {repo}",
+            brief=brief,
+            permissions=PROBE_PERMISSIONS(Path(repo_path)),
+            model=model,
+            parse_fn=None,
+            timeout_s=timeout_s,
+            poll_interval_s=poll_interval_s,
+            max_attempts=1,
+            on_session_finished=_record,
+        )
+        if not res.ok:
+            return EmuOutcome("infra_failed", out_dir.name, None, res.error_note[:300])
+
+        try:
+            post_checks = sanity_cb(dev, smoke=False)
+        except (Refusal, DeviceError, OSError) as exc:
+            return EmuOutcome("infra_failed", out_dir.name, None, f"post-walk sanity error: {exc}"[:300])
+
+        report = checker.check_bundle(
+            out_dir,
+            debug_pkg,
+            release_pkg,
+            post_checks,
+            allow_permission_dialog_first=ungranted_first,
+        )
+        if not report.passed:
+            summary = "; ".join(f"{f.rule_id}@{f.shot}: {f.measured}" for f in report.findings[:4])
+            has_emu_sanity = any(f.rule_id == "post-emu-sanity" for f in report.findings)
+            harness_only = bool(report.findings) and all(
+                f.rule_id == "bundle-valid"
+                or (f.rule_id == "xml-app-present" and f.measured == "missing or unparseable XML")
+                for f in report.findings
+            )
+            status = "infra_failed" if (has_emu_sanity or harness_only) else "failed"
+            return EmuOutcome(status, out_dir.name, report, f"contract check failed: {summary}"[:300])
+        return EmuOutcome(
+            "passed",
+            out_dir.name,
+            report,
+            f"{report.screens_checked} screen(s) verified on {serial}",
+        )
