@@ -84,6 +84,13 @@ MODE_123 = 2
 MODE_NAMES = {MODE_PREDICTIVE: "predictive", MODE_ABC: "abc",
               MODE_123: "123"}
 
+# How long to wait for the focused field to be served by TT9's input view.
+# `ime set` and `settings` can report TT9 while the field is still bound to
+# the previous IME (or to nothing) for a moment; typing in that window sends
+# the key straight to the EditText, which looks exactly like a Gboard digit.
+IME_BIND_TIMEOUT_S = 5.0
+
+
 def _default_emu_bin() -> Path:
     """Resolve Android `emulator` binary from SDK env vars or standard SDK path."""
     for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
@@ -499,31 +506,80 @@ def sanity(dev: Device, smoke: bool = False) -> list[tuple[str, bool, str]]:
 SMOKE_LABEL = "Text (unspecified)"
 
 
+def _ime_label(method: str) -> str:
+    """A bound-method id with the one package agents actually recognise
+    named, so a report says "Gboard" and not only a LatinIME class path."""
+    return f"{method} (Gboard)" if "inputmethod.latin" in method else method
+
+
+def _ime_state(dev: Device) -> tuple[str, bool | None]:
+    """The input method actually serving the focused field, and whether its
+    input view is up. This is `dumpsys input_method`, not
+    `settings get secure default_input_method`: selection and binding are
+    different, and the smoke's key goes to the bound one."""
+    out = dev.run("shell", "dumpsys", "input_method")
+    method = re.search(r"mCurMethodId=(\S+)", out)
+    shown = re.search(r"mInputShown=(true|false)", out)
+    bound = method.group(1) if method else ""
+    if bound == "null":
+        bound = ""
+    return (bound, None if shown is None else shown.group(1) == "true")
+
+
+def _wait_for_tt9_input(dev: Device) -> str:
+    """Wait until TT9 is bound to the focused field and its view is up.
+    Returns '' when ready, else a detail naming what is bound instead."""
+    deadline = time.monotonic() + IME_BIND_TIMEOUT_S
+    while True:
+        method, shown = _ime_state(dev)
+        if method == TT9_IME_ID and shown is not False:
+            return ""
+        if time.monotonic() >= deadline:
+            state = "unknown" if shown is None else str(shown).lower()
+            return (f"TT9's input view did not come up within "
+                    f"{IME_BIND_TIMEOUT_S:g}s (bound method "
+                    f"{_ime_label(method) or 'unknown'}, shown={state})")
+        time.sleep(0.25)
+
+
 def _smoke_why(dev: Device) -> str:
-    """Name the state that made key 2 produce a digit. Gboard and TT9-in-123
-    insert the same character, so the active IME and the persisted mode are
-    the only evidence that separates them; guessing Gboard from the digit
-    alone is how this rig blamed a healthy emulator for a walk's leftover
-    mode."""
+    """Name the state that made key 2 produce a digit. Gboard, a stale
+    binding, and TT9-in-123 all insert the same character, so the bound IME
+    and the persisted mode are the only evidence that separates them;
+    guessing Gboard from the digit alone is how this rig blamed a healthy
+    emulator for a walk's leftover mode."""
     try:
-        ime = current_ime(dev)
+        bound, shown = _ime_state(dev)
     except DeviceError:
-        ime = ""
+        bound, shown = "", None
+    try:
+        selected = current_ime(dev)
+    except DeviceError:
+        selected = ""
     try:
         mode = _int_pref(dev, PREF_INPUT_MODE)
     except DeviceError:
         mode = None
+    mode_detail = (f"{PREF_INPUT_MODE} is "
+                   f"{mode if mode is not None else 'unset'}")
 
-    if ime and ime != TT9_IME_ID:
-        return f"the live IME is {ime}, not TT9 (Gboard takeover)"
+    if bound and bound != TT9_IME_ID:
+        return (f"the system is bound to {_ime_label(bound)}, not TT9"
+                " (IME takeover)")
+    if selected and selected != TT9_IME_ID:
+        return (f"the default IME is {_ime_label(selected)}, not TT9"
+                " (IME takeover)")
     if mode == MODE_123:
         return ("TT9 is in 123 (numeric) mode, not a letter mode; press # to"
                 " cycle back, emu-prepare pins ABC")
-    if ime == TT9_IME_ID:
-        return (f"TT9 is the live IME and {PREF_INPUT_MODE} is "
-                f"{mode if mode is not None else 'unset'}, so this is not a"
-                " Gboard takeover -- read logcat")
-    return "the live IME could not be read; not enough evidence to blame Gboard"
+    if bound == TT9_IME_ID:
+        if shown is False:
+            return (f"TT9 is selected but its input view is not shown "
+                    f"({mode_detail}) -- read logcat")
+        return (f"TT9 is bound and {mode_detail}, a letter mode, yet key 2"
+                " did not compose -- read logcat")
+    return ("neither the selected nor the bound IME could be read; not"
+            " enough evidence to blame Gboard")
 
 
 def _smoke_typing(dev: Device) -> tuple[str, bool, str]:
@@ -548,10 +604,19 @@ def _smoke_typing(dev: Device) -> tuple[str, bool, str]:
         time.sleep(1.5)
         bounds = _smoke_field_bounds(dev)
 
-        def type_once() -> str:
+        def type_once() -> tuple[str, str]:
+            """(field text, problem). A problem means the attempt is not
+            evidence about key 2: no TT9 input view took the tap."""
             cx, cy = _center(bounds)
-            dev.run("shell", "input", "tap", str(cx), str(cy))
-            time.sleep(0.5)
+            problem = ""
+            for _ in range(2):
+                dev.run("shell", "input", "tap", str(cx), str(cy))
+                time.sleep(0.5)
+                problem = _wait_for_tt9_input(dev)
+                if not problem:
+                    break
+            else:
+                return "", problem
             # The field may hold a composing word from an earlier probe;
             # erase it until the smoke's own keystroke is the only text.
             for _ in range(12):
@@ -559,15 +624,35 @@ def _smoke_typing(dev: Device) -> tuple[str, bool, str]:
             time.sleep(0.5)
             dev.keyevent(KEYCODES["2"])
             time.sleep(1.0)
-            return _field_text_at_bounds(dev, bounds)
+            return _field_text_at_bounds(dev, bounds), ""
 
-        text1 = type_once()
-        if not text1:
+        def attempt() -> tuple[str, str]:
+            text, problem = type_once()
+            if problem or text:
+                return text, problem
             # A waking screen can still eat the first tap; one retry keeps a
             # power-state race from reading as an IME failure.
             time.sleep(1.0)
-            text1 = type_once()
-        if not text1 or text1.lstrip(" ").isdigit():
+            return type_once()
+
+        text1, problem = attempt()
+        if not problem and text1.lstrip(" ").isdigit():
+            # TT9 is bound and in a letter mode, so a single literal digit
+            # is not a diagnosis: a concurrent restart can drop one
+            # keystroke before the IME rebinds. One clean attempt separates
+            # that transient from a persistent wrong behaviour.
+            try:
+                letter_mode = _int_pref(dev, PREF_INPUT_MODE) != MODE_123
+            except DeviceError:
+                letter_mode = False
+            if letter_mode:
+                time.sleep(1.0)
+                text1, problem = type_once()
+
+        if problem:
+            outcome = ("smoke-2-types-letters", False,
+                       f"could not type into TT9: {problem}")
+        elif not text1 or text1.lstrip(" ").isdigit():
             outcome = ("smoke-2-types-letters", False,
                        f"key 2 produced {text1!r}: {_smoke_why(dev)}")
         else:

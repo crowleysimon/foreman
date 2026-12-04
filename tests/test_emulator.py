@@ -141,6 +141,15 @@ elif args[:2] == ["shell", "test"] and args[2] == "-f":
 elif args[:2] == ["shell", "dumpsys"]:
     if "power" in args:
         print("  mWakefulness=Awake")
+    elif "input_method" in args:
+        # What the system is actually bound to, as distinct from the
+        # `settings get secure default_input_method` selection.
+        print("  mCurMethodId=" + STATE["bound_ime"])
+        print("  mCurId=" + STATE["bound_ime"] +
+              " mHaveConnection=true mBoundToMethod=true")
+        print("  mInputShown=" + ("true" if STATE["input_shown"] else "false"))
+        print("  mIsInputViewShown=" +
+              ("true" if STATE["input_shown"] else "false"))
     else:
         print('  topResumedActivity=ActivityRecord{abc u0 ' +
               STATE["resumed"] + ' t1}')
@@ -192,6 +201,8 @@ BASE_STATE = {
     "size": "640x960",
     "density": 320,
     "ime": GBOARD,
+    "bound_ime": None,         # None = follows the selected IME
+    "input_shown": True,       # a focused field has TT9's view up
     "tt9_installed": False,
     "prefs": None,             # None = no prefs file yet
     "prefs_fail": None,        # a named failure mode the test sets
@@ -216,6 +227,8 @@ class FakeAdbWorld:
         state = dict(BASE_STATE)
         if over:
             state.update(over)
+        if not state.get("bound_ime"):
+            state["bound_ime"] = state["ime"]
         self.state_path.write_text(json.dumps(state))
         self.adb.write_text(self._fake_text(label))
         self.adb.chmod(self.adb.stat().st_mode | stat.S_IEXEC)
@@ -422,6 +435,48 @@ class EmulatorSanityTest(unittest.TestCase):
         rows = emulator.sanity(dev, smoke=True)
         self.assertFalse(rows[-1][1])
         self.assertIn("Gboard", rows[-1][2])
+
+    def test_sanity_smoke_names_the_bound_ime_not_the_selection(self):
+        """`settings` can say TT9 while the field is still served by Gboard.
+        The behavioural smoke must name the IME that actually handled the
+        key, and must not type into a field no TT9 input view is serving."""
+        world = FakeAdbWorld({"tt9_installed": True, "prefs": PREFS_PREPARED,
+                              "ime": IME_ID, "bound_ime": GBOARD,
+                              "dump_texts": ["", "2", ""]})
+        dev, _ = self._connect(world)
+        rows = emulator.sanity(dev, smoke=True)
+        smoke = rows[-1]
+        self.assertFalse(smoke[1], smoke)
+        self.assertIn("bound", smoke[2])
+        self.assertIn("Gboard", smoke[2])
+        self.assertNotIn(
+            "input keyevent 9", "\n".join(world.log()),
+            "the smoke must not type into a field no TT9 input view serves")
+
+    def test_sanity_smoke_retries_a_transient_literal_digit(self):
+        """A concurrent restart can land one keystroke as a literal digit
+        even though TT9 is bound and in ABC. One clean second attempt must
+        separate that transient from a persistent wrong behaviour."""
+        world = FakeAdbWorld({"tt9_installed": True, "prefs": PREFS_PREPARED,
+                              "ime": IME_ID,
+                              "dump_texts": ["", "2", "A", ""]})
+        dev, _ = self._connect(world)
+        rows = emulator.sanity(dev, smoke=True)
+        self.assertTrue(rows[-1][1], rows[-1])
+        self.assertIn("composed 'A'", rows[-1][2])
+
+    def test_sanity_smoke_names_persistent_digit_without_blaming_gboard(self):
+        """TT9 bound, ABC, and key 2 still inserts a digit twice: report the
+        evidence (bound IME + mode), not a guess about Gboard."""
+        world = FakeAdbWorld({"tt9_installed": True, "prefs": PREFS_PREPARED,
+                              "ime": IME_ID,
+                              "dump_texts": ["", "2", "2", ""]})
+        dev, _ = self._connect(world)
+        rows = emulator.sanity(dev, smoke=True)
+        smoke = rows[-1]
+        self.assertFalse(smoke[1], smoke)
+        self.assertIn("TT9 is bound", smoke[2])
+        self.assertNotIn("Gboard", smoke[2])
 
     def test_sanity_names_tt9_numeric_mode_instead_of_gboard(self):
         """TT9's 123 mode inserts the same literal digit Gboard does. The
