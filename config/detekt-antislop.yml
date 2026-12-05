@@ -1,0 +1,103 @@
+# Curated Detekt anti-slop AST ruleset for Foreman Tier 2a.
+# Focused on structural maintainability, swallowed exceptions, dead code,
+# and unsafe casts — deliberately excludes formatting/style nitpicks.
+
+build:
+  maxIssues: 0
+  excludeCorrectable: false
+
+config:
+  validation: false
+  warningsAsErrors: false
+
+complexity:
+  active: true
+  CyclomaticComplexMethod:
+    active: true
+    threshold: 16
+  LongMethod:
+    active: true
+    threshold: 120
+    ignoreAnnotated: ['Composable']
+  NestedBlockDepth:
+    active: true
+    threshold: 5
+  TooManyFunctions:
+    active: false
+  LargeClass:
+    active: false
+  LongParameterList:
+    active: false
+
+empty-blocks:
+  active: true
+  EmptyCatchBlock:
+    active: true
+    allowedExceptionNameRegex: '_|(ignore|expected).*'
+  EmptyFunctionBlock:
+    active: true
+    ignoreOverridden: true
+
+exceptions:
+  active: true
+  SwallowedException:
+    active: true
+    ignoredExceptionTypes:
+      - 'InterruptedException'
+      - 'MalformedURLException'
+      - 'NumberFormatException'
+      - 'ParseException'
+  TooGenericExceptionCaught:
+    active: true
+    exceptionNames:
+      - 'Throwable'
+      - 'Error'
+      - 'RuntimeException'
+  TooGenericExceptionThrown:
+    active: true
+
+potential-bugs:
+  active: true
+  UnsafeCallOnNullableType:
+    active: true
+  UnsafeCast:
+    active: true
+  UnreachableCode:
+    active: true
+  CastToNullableType:
+    active: false
+
+style:
+  active: true
+  UnusedPrivateMember:
+    active: true
+    ignoreAnnotated: ['Preview']
+  UnusedPrivateProperty:
+    active: true
+  ForbiddenComment:
+    active: false
+  MagicNumber:
+    active: false
+  MaxLineLength:
+    active: false
+  WildcardImport:
+    active: false
+  ReturnCount:
+    active: false
+  ThrowsCount:
+    active: false
+  LoopWithTooManyJumpStatements:
+    active: false
+  NewLineAtEndOfFile:
+    active: false
+  UtilityClassWithPublicConstructor:
+    active: false
+  VarCouldBeVal:
+    active: true
+  UnnecessaryAbstractClass:
+    active: false
+
+performance:
+  active: true
+  SpreadOperator:
+    active: false

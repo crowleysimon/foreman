@@ -18,3 +18,14 @@ sha256sum vendor/tt9-v64.0.apk
 ```
 
 Once placed there, `python3 foreman.py emu-prepare` and Tier 3 auto-landing will automatically install and configure it on `emulator-5554`.
+
+## Optional: Installing `detekt-cli.jar` for full Kotlin AST linting
+
+Foreman's Tier 2a anti-slop gate automatically runs **Detekt** on changed production `.kt` files using `config/detekt-antislop.yml` when `vendor/detekt-cli.jar` (or `detekt` on `PATH`, or `FOREMAN_DETEKT_JAR`) is present:
+
+```bash
+curl -fL "https://github.com/detekt/detekt/releases/download/v1.23.8/detekt-cli-1.23.8-all.jar" \
+  -o vendor/detekt-cli.jar
+```
+
+`vendor/*.jar` is gitignored and never modifies target app Gradle builds.

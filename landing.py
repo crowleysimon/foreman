@@ -23,6 +23,7 @@ import emulator
 import fieldnotes
 import registry
 import significance
+import kotlin_ast_lint
 import slop_lint
 from device import DeviceError, Refusal as DeviceRefusal, connect
 from gate import run_gate
@@ -685,12 +686,19 @@ def autoland(
                 if reasons:
                     return finish(record, "held", "; ".join(reasons), tier="significance")
 
-            # Tier 2a: deterministic anti-slop static diff check (fast fail before Gradle)
+            # Tier 2a: deterministic anti-slop static diff + Kotlin AST check (fast fail before Gradle)
             slop_report = slop_lint.check_diff(diff_text, files_changed)
-            if not slop_report.passed:
-                slop_dicts = tuple(dataclasses.asdict(f) for f in slop_report.blockers)
+            ast_report = kotlin_ast_lint.check_files(path, files_changed)
+            combined_blockers = slop_report.blockers + ast_report.blockers
+            combined_warnings = slop_report.warnings + ast_report.warnings
+            if combined_blockers:
+                slop_dicts = tuple(dataclasses.asdict(f) for f in combined_blockers)
+                parts = [p for p in (
+                    slop_report.summary if not slop_report.passed else "",
+                    ast_report.summary if not ast_report.passed else "",
+                ) if p]
                 return fail_or_exhaust(
-                    f"slop: {slop_report.summary}",
+                    f"slop: {'; '.join(parts)}",
                     tier="slop",
                     findings=slop_dicts,
                 )
@@ -743,10 +751,10 @@ def autoland(
                 appstate.RUNS_DIR / emu_out.bundle if emu_out.bundle else path
             )
             review_check_summary = emu_out.note
-            if slop_report.warnings:
+            if combined_warnings:
                 warn_lines = "; ".join(
                     f"[{w.rule_id}] {w.file}:{w.line} {w.summary}"
-                    for w in slop_report.warnings[:5]
+                    for w in combined_warnings[:5]
                 )
                 review_check_summary = f"{review_check_summary} | static maintainability warnings: {warn_lines}"
             rev_out = rev_cb(
