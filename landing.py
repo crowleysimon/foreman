@@ -23,6 +23,7 @@ import emulator
 import fieldnotes
 import registry
 import significance
+import slop_lint
 from device import DeviceError, Refusal as DeviceRefusal, connect
 from gate import run_gate
 from runner import Refusal
@@ -684,7 +685,17 @@ def autoland(
                 if reasons:
                     return finish(record, "held", "; ".join(reasons), tier="significance")
 
-            # Tier 2: two-step JVM + Lint gate on foreman/work
+            # Tier 2a: deterministic anti-slop static diff check (fast fail before Gradle)
+            slop_report = slop_lint.check_diff(diff_text, files_changed)
+            if not slop_report.passed:
+                slop_dicts = tuple(dataclasses.asdict(f) for f in slop_report.blockers)
+                return fail_or_exhaust(
+                    f"slop: {slop_report.summary}",
+                    tier="slop",
+                    findings=slop_dicts,
+                )
+
+            # Tier 2b: two-step JVM + Lint gate on foreman/work
             gate = run_gate(path, srun)
             if not gate.passed:
                 return fail_or_exhaust(f"gate: {gate.reason}", tier="gate", gate=gate)
@@ -731,6 +742,13 @@ def autoland(
             bundle_root = (
                 appstate.RUNS_DIR / emu_out.bundle if emu_out.bundle else path
             )
+            review_check_summary = emu_out.note
+            if slop_report.warnings:
+                warn_lines = "; ".join(
+                    f"[{w.rule_id}] {w.file}:{w.line} {w.summary}"
+                    for w in slop_report.warnings[:5]
+                )
+                review_check_summary = f"{review_check_summary} | static maintainability warnings: {warn_lines}"
             rev_out = rev_cb(
                 landing_id=record.id,
                 repo=repo,
@@ -741,7 +759,7 @@ def autoland(
                 commits=active,
                 task_specs=task_specs,
                 bundle_root=bundle_root,
-                check_summary=emu_out.note,
+                check_summary=review_check_summary,
                 approve_significant=approved,
             )
             if rev_out.status == "infra_failed":

@@ -86,6 +86,20 @@ def save_reviewer_model(value: str | None, path: Path | None = None) -> dict | N
     return ref
 
 
+def save_classifier_model(value: str | None, path: Path | None = None) -> dict | None:
+    """Persist an optional fast classifier/triage model ref (empty/None clears)."""
+    path = path or CONFIG_PATH
+    raw = appstate.read_json(path, {}, want=dict)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raw.pop("classifier_model", None)
+        appstate.write_json(path, raw)
+        return None
+    ref = parse_model(value)
+    raw["classifier_model"] = value
+    appstate.write_json(path, raw)
+    return ref
+
+
 def save_free_pool(values: list[str] | tuple[str, ...] | None,
                    path: Path | None = None) -> tuple[dict, ...]:
     """Persist an ordered list of free model refs (empty/None clears the pool)."""
@@ -176,6 +190,7 @@ class Registry:
     max_concurrent: int = 2
     model: dict | None = None
     reviewer_model: dict | None = None
+    classifier_model: dict | None = None
     summary_model: str = DEFAULT_SUMMARY_MODEL
     auto_land: bool = True
     auto_answer: bool = True
@@ -187,6 +202,10 @@ class Registry:
     def effective_reviewer_model(self) -> dict | None:
         """Reviewer model if configured, else fall back to executor `model`."""
         return self.reviewer_model if self.reviewer_model is not None else self.model
+
+    def effective_classifier_model(self) -> dict | None:
+        """Fast classifier/triage model if explicitly configured, else None."""
+        return self.classifier_model
 
     def has_free_pool(self) -> bool:
         import model_pool
@@ -281,6 +300,12 @@ def load(path: Path | None = None) -> Registry:
             f"{path}: reviewer_model must be a string, found "
             f"{type(reviewer_raw).__name__}")
     reviewer_model = _model_ref(reviewer_raw) if reviewer_raw else None
+    classifier_raw = raw.get("classifier_model")
+    if classifier_raw is not None and not isinstance(classifier_raw, str):
+        raise ValueError(
+            f"{path}: classifier_model must be a string, found "
+            f"{type(classifier_raw).__name__}")
+    classifier_model = _model_ref(classifier_raw) if classifier_raw else None
     summary_raw = raw.get("summary_model", DEFAULT_SUMMARY_MODEL)
     if summary_raw is None:
         summary_raw = DEFAULT_SUMMARY_MODEL
@@ -355,6 +380,7 @@ def load(path: Path | None = None) -> Registry:
 
     return Registry(apps=apps, max_concurrent=int(cap), model=model,
                     reviewer_model=reviewer_model,
+                    classifier_model=classifier_model,
                     summary_model=summary_model, auto_land=auto_land_raw,
                     auto_answer=auto_answer_raw, free_pool=free_pool,
                     free_pool_mode=free_pool_mode,

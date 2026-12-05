@@ -112,9 +112,10 @@ def repairable(record) -> bool:
     if record.status != "failed":
         return False
     tier = getattr(record, "tier", "")
-    if tier in ("gate", "emulator", "review", "merge"):
+    if tier in ("gate", "slop", "emulator", "review", "merge"):
         return True
     return (record.note.startswith("gate:")
+            or record.note.startswith("slop:")
             or record.note.startswith("merge conflict"))
 
 
@@ -145,6 +146,17 @@ def repair_brief(repo: str, app_path: Path, record) -> str:
                   f"Resolve it by merging {record.base} into {WORK}, "
                   f"resolving the\n"
                   f"conflicts, and committing the merge. Then stop.\n")
+    elif tier == "slop":
+        lines = [
+            f"  - [{f.get('rule_id', 'slop')}] {f.get('file', '(repo)')}"
+            + (f":{f.get('line')}" if f.get("line") else "")
+            + f": {f.get('summary', '')}"
+            for f in findings if isinstance(f, dict)
+        ]
+        findings_block = "\n".join(lines) or f"  - {record.note}"
+        detail = (
+            f"Tier 2 Deterministic Anti-Slop Static Check failed:\n{findings_block}\n"
+        )
     elif tier == "emulator":
         lines = [
             f"  - [{f.get('rule_id', '?')}] {f.get('shot', '')}: measured={f.get('measured', '')} (expected: {f.get('expected', '')})"

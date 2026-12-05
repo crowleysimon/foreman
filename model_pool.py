@@ -32,6 +32,12 @@ PROVIDER_FREE_LIMIT_WINDOW_S: float = 600.0
 MAX_FREE_FAILOVERS: int = 3
 _LOCK = threading.Lock()
 
+CLASSIFIER_ROLES = frozenset({
+    "triage",
+    "critique_triage",
+    "auto_answer_proposer",
+})
+
 FREE_ELIGIBLE_ROLES = frozenset({
     "summary",
     "critique",
@@ -569,6 +575,10 @@ def resolve_for_role(
     """Return `(model_ref, tier)` for a Foreman session role."""
     if role in PAID_REVIEW_ROLES:
         return reg.effective_reviewer_model(), "paid"
+    if role in CLASSIFIER_ROLES:
+        clf = reg.effective_classifier_model()
+        if clf is not None:
+            return clf, "classifier"
     if role in FREE_ELIGIBLE_ROLES:
         pool = effective_free_pool(reg)
         free = pick_free(pool, exclude=exclude, now=now)

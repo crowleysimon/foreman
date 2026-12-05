@@ -118,8 +118,12 @@ Branch diff:
 
 Audit the diff and screenshots against the task specification and `family/guidelines.md`:
 1. Flag `"severity": "blocker"` ONLY for genuine bugs, regressions, missing spec
-   requirements, broken keypad/IME/focus contracts, weakened/vacuous tests, or
-   hardcoded user-facing strings.
+   requirements, broken keypad/IME/focus contracts, weakened/vacuous tests,
+   hardcoded user-facing strings, or severe structural slop (swallowed
+   exceptions, copy-pasted duplicate abstractions, shotgun-surgery hacks across
+   unrelated files, unsafe casts, or dead code added only to appease tests).
+   Also check any static maintainability warnings reported in the Tier 3
+   checker summary above.
 2. Set `"verdict": "significant"` ONLY if the branch cuts or contradicts explicit
    user-visible scope from the specification, changes global hardware key roles
    (`Call`, `*`, `#`), or introduces unexpected external network/privacy behaviour.
@@ -292,6 +296,7 @@ def run_review(
         on_session_finished=lambda sid, _out: usage.record_from_client(
             client, sid, role="autoland_review", repo=repo,
         ),
+        state_path=REVIEWS_DIR / f"{landing_id}-session.json",
     )
     if res.ok and isinstance(res.value, ReviewOutcome):
         return res.value

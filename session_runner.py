@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+import appstate
 import model_pool
 from opencode_client import ServiceError, ServiceUnavailable, idle_state, session_alive
 
@@ -132,6 +133,46 @@ def _notify_finished(cb: Callable[[str, str], None] | None, sid: str, outcome: s
         pass
 
 
+def _save_checkpoint(state_path: Path | None, sid: str, attempt: int, title: str, status: str) -> None:
+    if state_path is None:
+        return
+    try:
+        appstate.write_json(state_path, {
+            "session_id": sid,
+            "attempt": attempt,
+            "title": title,
+            "status": status,
+        })
+    except OSError:
+        pass
+
+
+def _clear_checkpoint(state_path: Path | None) -> None:
+    if state_path is None:
+        return
+    try:
+        state_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _resumable_session_id(client, state_path: Path | None) -> str:
+    if state_path is None or not state_path.is_file():
+        return ""
+    raw = appstate.read_json(state_path, None, want=dict)
+    if not isinstance(raw, dict):
+        return ""
+    sid = str(raw.get("session_id") or "").strip()
+    status = str(raw.get("status") or "").strip()
+    if sid and status in ("running", "suspended"):
+        try:
+            if session_alive(client, sid):
+                return sid
+        except Exception:  # noqa: BLE001
+            return ""
+    return ""
+
+
 def run_blocking_session(
     client,
     *,
@@ -148,13 +189,23 @@ def run_blocking_session(
     wrapup_ratio: float | None = None,
     wrapup_prompt: Callable[[Path], str] | str | None = None,
     on_session_finished: Callable[[str, str], None] | None = None,
+    state_path: Path | None = None,
+    unavailable_grace_s: float = 0.0,
 ) -> BlockingResult:
-    """Run a bounded non-interactive OpenCode session with optional output-file validation."""
+    """Run a bounded non-interactive OpenCode session with optional output-file validation.
+
+    When `state_path` is provided, active session metadata is checkpointed so a
+    restarted caller can reattach to a still-alive OpenCode session instead of
+    spawning duplicate work. When `unavailable_grace_s > 0`, transient
+    `ServiceUnavailable` errors suspend polling and shift the deadline forward
+    rather than aborting immediately.
+    """
     last_err = "session output missing or malformed"
     last_kind = "invalid_output"
     last_sid = ""
     total_attempts = max(1, int(max_attempts))
     settle_s = min(5.0, max(0.05, poll_interval_s * 3))
+    grace_s = max(0.0, float(unavailable_grace_s or 0.0))
 
     for attempt in range(1, total_attempts + 1):
         if callable(brief):
@@ -162,7 +213,8 @@ def run_blocking_session(
         else:
             brief_text, attempt_out = brief, out_path
 
-        if attempt_out is not None:
+        resumed_sid = _resumable_session_id(client, state_path) if attempt == 1 else ""
+        if not resumed_sid and attempt_out is not None:
             try:
                 attempt_out.unlink(missing_ok=True)
             except OSError:
@@ -170,14 +222,20 @@ def run_blocking_session(
 
         sid = ""
         try:
-            sid = client.create_session(
-                Path(directory),
-                title,
-                model=model,
-                permissions=permissions,
-            )
-            last_sid = sid
-            client.prompt(sid, brief_text)
+            if resumed_sid:
+                sid = resumed_sid
+                last_sid = sid
+                _save_checkpoint(state_path, sid, attempt, title, "running")
+            else:
+                sid = client.create_session(
+                    Path(directory),
+                    title,
+                    model=model,
+                    permissions=permissions,
+                )
+                last_sid = sid
+                _save_checkpoint(state_path, sid, attempt, title, "running")
+                client.prompt(sid, brief_text)
             started_mono = time.monotonic()
             deadline = started_mono + timeout_s
             wrapup_at = (started_mono + timeout_s * wrapup_ratio) if wrapup_ratio is not None else None
@@ -186,24 +244,46 @@ def run_blocking_session(
             msgs: list[dict] = []
             last_mtime = -1.0
             ready_since: float | None = None
+            suspended_since: float | None = None
 
             while time.monotonic() < deadline:
-                if client.forms(sid, ok404=True) or client.permissions(sid, ok404=True):
-                    _interrupt_quietly(client, sid)
-                    _notify_finished(on_session_finished, sid, "parked")
-                    return BlockingResult(
-                        ok=False, session_id=sid,
-                        error_kind="parked_unexpected",
-                        error_note="session parked unexpectedly",
-                        attempts=attempt,
-                    )
                 try:
-                    msgs = client.messages(sid)
-                except ServiceError as exc:
-                    if exc.status == 404 and session_alive(client, sid):
-                        time.sleep(poll_interval_s)
-                        continue
-                    raise
+                    if client.forms(sid, ok404=True) or client.permissions(sid, ok404=True):
+                        _interrupt_quietly(client, sid)
+                        _clear_checkpoint(state_path)
+                        _notify_finished(on_session_finished, sid, "parked")
+                        return BlockingResult(
+                            ok=False, session_id=sid,
+                            error_kind="parked_unexpected",
+                            error_note="session parked unexpectedly",
+                            attempts=attempt,
+                        )
+                    try:
+                        msgs = client.messages(sid)
+                    except ServiceError as exc:
+                        if exc.status == 404 and session_alive(client, sid):
+                            time.sleep(poll_interval_s)
+                            continue
+                        raise
+                    if suspended_since is not None:
+                        paused_for = max(0.0, time.monotonic() - suspended_since)
+                        deadline += paused_for
+                        if wrapup_at is not None:
+                            wrapup_at += paused_for
+                        suspended_since = None
+                        _save_checkpoint(state_path, sid, attempt, title, "running")
+                except ServiceUnavailable:
+                    if grace_s <= 0.0:
+                        raise
+                    now_m = time.monotonic()
+                    if suspended_since is None:
+                        suspended_since = now_m
+                        _save_checkpoint(state_path, sid, attempt, title, "suspended")
+                    if (now_m - suspended_since) >= grace_s:
+                        raise
+                    time.sleep(poll_interval_s)
+                    continue
+
                 idle = idle_state(msgs)
                 if idle is not None:
                     break
@@ -219,6 +299,7 @@ def run_blocking_session(
                         early = _safe_parse(parse_fn, attempt_out)
                         if early is not None:
                             _interrupt_quietly(client, sid)
+                            _clear_checkpoint(state_path)
                             _notify_finished(on_session_finished, sid, "settled")
                             return BlockingResult(
                                 ok=True, value=early, session_id=sid, attempts=attempt,
@@ -239,6 +320,7 @@ def run_blocking_session(
 
             if idle is None:
                 _interrupt_quietly(client, sid)
+                _clear_checkpoint(state_path)
                 salvaged = _safe_parse(parse_fn, attempt_out)
                 if salvaged is not None:
                     _notify_finished(on_session_finished, sid, "timeout_salvaged")
@@ -253,6 +335,7 @@ def run_blocking_session(
                     attempts=attempt,
                 )
 
+            _clear_checkpoint(state_path)
             _notify_finished(on_session_finished, sid, idle.outcome)
             if idle.outcome != "succeeded":
                 err_text = model_pool.extract_session_error(msgs)
@@ -266,6 +349,7 @@ def run_blocking_session(
                 )
         except ServiceUnavailable as exc:
             _interrupt_quietly(client, sid)
+            _clear_checkpoint(state_path)
             _notify_finished(on_session_finished, sid, "service_unavailable")
             return BlockingResult(
                 ok=False, session_id=sid or last_sid,
@@ -275,6 +359,7 @@ def run_blocking_session(
             )
         except (ServiceError, OSError) as exc:
             _interrupt_quietly(client, sid)
+            _clear_checkpoint(state_path)
             _notify_finished(on_session_finished, sid, "service_error")
             return BlockingResult(
                 ok=False, session_id=sid or last_sid,
