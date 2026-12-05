@@ -511,3 +511,20 @@ def pick_critique_candidate(
             continue
         return repo, rid, bundle
     return None
+
+
+def prune_due(
+    state: dict,
+    *,
+    interval_hours: int = 24,
+    now: datetime | None = None,
+) -> bool:
+    """True when automated artifact pruning has not run within `interval_hours`."""
+    last_iso = str((state or {}).get("last_prune") or "").strip()
+    if not last_iso:
+        return True
+    last_dt = _parse_iso(last_iso)
+    if last_dt is None:
+        return True
+    when = (now or _now_utc()).astimezone(timezone.utc)
+    return (when - last_dt).total_seconds() >= max(1, int(interval_hours)) * 3600.0

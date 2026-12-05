@@ -1134,6 +1134,15 @@ def _autopilot_tick(c) -> int:
     st = autopilot.load_state()
     done = 0
 
+    # Stage 0: Daily artifact retention pruning (non-blocking, never touches target repos)
+    if autopilot.prune_due(st):
+        try:
+            import pruning
+            pruning.prune_artifacts()
+            st = autopilot.update_state(lambda s: s.__setitem__("last_prune", autopilot._stamp()))
+        except OSError:
+            pass
+
     # Stage 1: Scheduled budget proposal triage (full shift only)
     if mode == "full" and cfg.schedule_budget and not budget.is_running() and _probe_count() == 0:
         bcfg = budget.load_config()

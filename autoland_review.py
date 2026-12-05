@@ -23,6 +23,7 @@ GUIDELINES_PATH: Path = appstate.guidelines_path()
 _INITIAL_GUIDELINES_PATH = GUIDELINES_PATH
 MAX_INLINE_DIFF_CHARS = 24_000
 REVIEW_TIMEOUT_S = 600.0
+UNAVAILABLE_GRACE_S = 60.0
 
 
 def _guidelines_path() -> Path:
@@ -297,6 +298,7 @@ def run_review(
             client, sid, role="autoland_review", repo=repo,
         ),
         state_path=REVIEWS_DIR / f"{landing_id}-session.json",
+        unavailable_grace_s=min(UNAVAILABLE_GRACE_S, timeout_s * 0.25),
     )
     if res.ok and isinstance(res.value, ReviewOutcome):
         return res.value

@@ -126,7 +126,7 @@ if (THEME_BTN)
    catalog is read once from /api/models; a change is written straight back
    to foreman.json. Running sessions keep the model they started with. */
 const MODEL = {
-  current: "", reviewerCurrent: "", providers: [], ready: false, saving: false,
+  current: "", reviewerCurrent: "", classifierCurrent: "", providers: [], ready: false, saving: false,
   freePoolMode: "auto", freePoolDiscovered: [], freePoolExclude: [], freePoolStatus: [],
 };
 
@@ -265,6 +265,65 @@ MODEL.repaintReviewer = (current) => {
   MODEL.paintReviewerVariants(picked.variant);
 };
 
+MODEL.paintClassifierVariants = (wanted) => {
+  const sel = $("classifier-model-variant");
+  const msel = $("classifier-model-select");
+  if (!sel || !msel) return;
+  if (!msel.value) {
+    sel.innerHTML = "";
+    sel.hidden = true;
+    sel.disabled = true;
+    return;
+  }
+  const m = MODEL.find(msel.value);
+  const values = m ? (m.variants || []).slice() : [];
+  if (wanted && !values.includes(wanted)) values.unshift(wanted);
+  sel.innerHTML = "";
+  const auto = el("option", "", "default");
+  auto.value = "";
+  sel.append(auto);
+  values.forEach((v) => {
+    const opt = el("option", "", v);
+    opt.value = v;
+    sel.append(opt);
+  });
+  sel.value = values.includes(wanted) ? wanted : "";
+  sel.hidden = values.length === 0;
+  sel.disabled = !MODEL.ready || MODEL.saving;
+};
+
+MODEL.repaintClassifier = (current) => {
+  const sel = $("classifier-model-select");
+  if (!sel) return;
+  const picked = MODEL.split(current);
+  MODEL.classifierCurrent = current || "";
+  sel.innerHTML = "";
+  const same = el("option", "", "Auto (free pool / executor)");
+  same.value = "";
+  sel.append(same);
+  let found = !picked.base;
+  MODEL.providers.forEach((p) => {
+    const group = document.createElement("optgroup");
+    group.label = p.id;
+    (p.models || []).forEach((m) => {
+      const opt = el("option", "", m.name || m.id);
+      opt.value = p.id + "/" + m.id;
+      if (opt.value === picked.base) found = true;
+      group.append(opt);
+    });
+    if (group.children.length) sel.append(group);
+  });
+  if (!found && picked.base) {
+    const opt = el("option", "", picked.base + " (current)");
+    opt.value = picked.base;
+    sel.append(opt);
+  }
+  sel.value = picked.base;
+  sel.title = MODEL.classifierCurrent || "Auto (free pool / executor)";
+  sel.disabled = !MODEL.ready || MODEL.saving;
+  MODEL.paintClassifierVariants(picked.variant);
+};
+
 MODEL.paintFreePool = () => {
   const box = $("free-pool-list");
   const sum = $("free-pool-summary");
@@ -367,12 +426,15 @@ MODEL.paint = (data) => {
   MODEL.current = data.current || MODEL.current || "";
   if (Object.prototype.hasOwnProperty.call(data, "reviewer_current"))
     MODEL.reviewerCurrent = data.reviewer_current || "";
+  if (Object.prototype.hasOwnProperty.call(data, "classifier_current"))
+    MODEL.classifierCurrent = data.classifier_current || "";
   if (data.free_pool_mode) MODEL.freePoolMode = data.free_pool_mode;
   if (Array.isArray(data.free_pool_discovered)) MODEL.freePoolDiscovered = data.free_pool_discovered;
   if (Array.isArray(data.free_pool_exclude)) MODEL.freePoolExclude = data.free_pool_exclude;
   if (Array.isArray(data.free_pool_status)) MODEL.freePoolStatus = data.free_pool_status;
   MODEL.repaint(MODEL.current);
   MODEL.repaintReviewer(MODEL.reviewerCurrent);
+  MODEL.repaintClassifier(MODEL.classifierCurrent);
   MODEL.paintFreePool();
   if (data.error) MODEL.note(data.error, true);
   else MODEL.note("applies to new sessions");
@@ -389,6 +451,8 @@ MODEL.save = async () => {
   vsel.disabled = true;
   if ($("reviewer-model-select")) $("reviewer-model-select").disabled = true;
   if ($("reviewer-model-variant")) $("reviewer-model-variant").disabled = true;
+  if ($("classifier-model-select")) $("classifier-model-select").disabled = true;
+  if ($("classifier-model-variant")) $("classifier-model-variant").disabled = true;
   MODEL.note("saving…");
   try {
     const d = await fetchJSON("/api/models", {
@@ -433,6 +497,39 @@ MODEL.saveReviewer = async () => {
     MODEL.saving = false;
     MODEL.repaint(MODEL.current);
     MODEL.repaintReviewer(MODEL.reviewerCurrent);
+    MODEL.repaintClassifier(MODEL.classifierCurrent);
+  }
+};
+
+MODEL.saveClassifier = async () => {
+  const sel = $("classifier-model-select");
+  const vsel = $("classifier-model-variant");
+  if (!sel || !vsel || !MODEL.ready || MODEL.saving) return;
+  const variant = (!sel.value || vsel.hidden) ? "" : vsel.value;
+  const ref = sel.value ? (sel.value + (variant ? "#" + variant : "")) : "";
+  MODEL.saving = true;
+  sel.disabled = true;
+  vsel.disabled = true;
+  if ($("model-select")) $("model-select").disabled = true;
+  if ($("model-variant")) $("model-variant").disabled = true;
+  if ($("reviewer-model-select")) $("reviewer-model-select").disabled = true;
+  if ($("reviewer-model-variant")) $("reviewer-model-variant").disabled = true;
+  MODEL.note("saving classifier…");
+  try {
+    const d = await fetchJSON("/api/models", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({classifier_model: ref}),
+    });
+    MODEL.classifierCurrent = d.classifier_model || "";
+    MODEL.note("saved · applies to new sessions");
+  } catch (e) {
+    MODEL.note(String(e.message || e), true);
+  } finally {
+    MODEL.saving = false;
+    MODEL.repaint(MODEL.current);
+    MODEL.repaintReviewer(MODEL.reviewerCurrent);
+    MODEL.repaintClassifier(MODEL.classifierCurrent);
   }
 };
 
@@ -443,6 +540,7 @@ MODEL.load = async () => {
     MODEL.note(String(e.message || e), true);
     MODEL.repaint(MODEL.current);
     MODEL.repaintReviewer(MODEL.reviewerCurrent);
+    MODEL.repaintClassifier(MODEL.classifierCurrent);
   }
 };
 
@@ -464,6 +562,15 @@ if (REV_MODEL_SEL && REV_MODEL_VARIANT_SEL) {
     MODEL.saveReviewer();
   });
   REV_MODEL_VARIANT_SEL.addEventListener("change", () => MODEL.saveReviewer());
+}
+const CLF_MODEL_SEL = $("classifier-model-select");
+const CLF_MODEL_VARIANT_SEL = $("classifier-model-variant");
+if (CLF_MODEL_SEL && CLF_MODEL_VARIANT_SEL) {
+  CLF_MODEL_SEL.addEventListener("change", () => {
+    MODEL.paintClassifierVariants("");
+    MODEL.saveClassifier();
+  });
+  CLF_MODEL_VARIANT_SEL.addEventListener("change", () => MODEL.saveClassifier());
 }
 const FP_REFRESH = $("free-pool-refresh");
 if (FP_REFRESH) FP_REFRESH.addEventListener("click", () => MODEL.load());

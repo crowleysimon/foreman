@@ -65,6 +65,7 @@
   },
   "max_concurrent": 2,
   "model": "opencode-go/deepseek-v4.1-flash",
+  "classifier_model": "",
   "free_pool_mode": "auto",
   "free_pool_providers": [
     "opencode",

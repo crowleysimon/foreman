@@ -23,6 +23,7 @@ import usage
 
 CRITIQUE_REVIEWS_DIR: Path = appstate.FOREMAN_ROOT / "critique_reviews"
 REVIEW_TIMEOUT_S = 480.0
+UNAVAILABLE_GRACE_S = 60.0
 MAX_REVIEW_ATTEMPTS = 2
 RETRY_BACKOFF_S = 60.0
 
@@ -245,6 +246,7 @@ def _run_reviewer_json(
     *,
     poll_interval_s: float,
     timeout_s: float,
+    state_path: Path | None = None,
 ) -> tuple[dict | None, str, str]:
     import session_runner
 
@@ -264,9 +266,15 @@ def _run_reviewer_json(
         timeout_s=timeout_s,
         poll_interval_s=poll_interval_s,
         max_attempts=2,
+        wrapup_ratio=0.8,
+        wrapup_prompt=lambda p: (
+            f"Time is nearly up. Stop exploring and immediately write the strict JSON verdicts to {p}, then stop."
+        ),
         on_session_finished=lambda sid, _out: usage.record_from_client(
             client, sid, role="critique_review", repo=repo,
         ),
+        state_path=state_path,
+        unavailable_grace_s=min(UNAVAILABLE_GRACE_S, timeout_s * 0.25),
     )
     if res.ok and isinstance(res.value, dict):
         return res.value, "", ""
@@ -315,6 +323,7 @@ def review_inbox(
     data, err, err_kind = _run_reviewer_json(
         client, c.repo, Path(app_path), brief, out_path, model,
         poll_interval_s=poll_interval_s, timeout_s=timeout_s,
+        state_path=CRITIQUE_REVIEWS_DIR / f"{c.id}-session.json",
     )
     if data is None:
         return _finish("failed", error_kind=err_kind, note=err[:300])

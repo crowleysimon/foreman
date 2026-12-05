@@ -34,6 +34,7 @@ FACTORY_DIR: Path = appstate.FOREMAN_ROOT / "factory_runs"
 GUIDELINES_PATH: Path = appstate.guidelines_path()
 _INITIAL_GUIDELINES_PATH = GUIDELINES_PATH
 PLAN_TIMEOUT_S = 240.0
+UNAVAILABLE_GRACE_S = 60.0
 _APP_ID_RE = re.compile(r'applicationId\s*=\s*"([^"]+)"')
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -365,6 +366,7 @@ def _run_planner_json(
         ),
         on_session_finished=_on_finished,
         state_path=state_path,
+        unavailable_grace_s=min(UNAVAILABLE_GRACE_S, timeout_s * 0.25),
     )
     if res.ok and isinstance(res.value, dict):
         return res.value, ""

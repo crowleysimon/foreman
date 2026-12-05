@@ -1514,6 +1514,7 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
             reg = _registry()
             current = registry.format_model(reg.model)
             reviewer_current = registry.format_model(reg.reviewer_model)
+            classifier_current = registry.format_model(reg.classifier_model)
             try:
                 models = client().models()
             except (opencode_client.ServiceUnavailable,
@@ -1524,6 +1525,7 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
                 return self._json(200, {
                     "current": current,
                     "reviewer_current": reviewer_current,
+                    "classifier_current": classifier_current,
                     "free_pool": [registry.format_model(m) for m in eff],
                     "free_pool_mode": reg.free_pool_mode,
                     "free_pool_providers": list(reg.free_pool_providers),
@@ -1540,6 +1542,7 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
             status_pool = disc if (reg.free_pool_mode == "auto" and disc) else eff
             return self._json(200, {"current": current,
                                     "reviewer_current": reviewer_current,
+                                    "classifier_current": classifier_current,
                                     "free_pool": [registry.format_model(m) for m in eff],
                                     "free_pool_mode": reg.free_pool_mode,
                                     "free_pool_providers": list(reg.free_pool_providers),
@@ -2172,22 +2175,24 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
                 return self._send(*refusal, "text/plain")
             has_model = "model" in payload
             has_reviewer = "reviewer_model" in payload
+            has_classifier = "classifier_model" in payload
             has_free_pool = "free_pool" in payload
             has_fp_mode = "free_pool_mode" in payload
             has_fp_exclude = "free_pool_exclude" in payload
             has_fp_providers = "free_pool_providers" in payload
             has_clear_cd = "clear_cooldowns" in payload
-            if not any((has_model, has_reviewer, has_free_pool,
+            if not any((has_model, has_reviewer, has_classifier, has_free_pool,
                         has_fp_mode, has_fp_exclude, has_fp_providers, has_clear_cd)):
                 return self._send(
                     400,
-                    b"model, reviewer_model, free_pool, or free_pool settings required",
+                    b"model, reviewer_model, classifier_model, free_pool, or free_pool settings required",
                     "text/plain",
                 )
 
             to_validate: list[tuple[str, dict]] = []
             model_val = ""
             reviewer_val: str | None = None
+            classifier_val: str | None = None
             free_pool_vals: list[str] = []
             try:
                 if has_model:
@@ -2202,6 +2207,14 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
                         r_ref = registry.parse_model(raw_rev)
                         reviewer_val = registry.format_model(r_ref)
                         to_validate.append((reviewer_val, r_ref))
+                if has_classifier:
+                    raw_clf = payload.get("classifier_model")
+                    if raw_clf is None or (isinstance(raw_clf, str) and not raw_clf.strip()):
+                        classifier_val = ""
+                    else:
+                        c_ref = registry.parse_model(raw_clf)
+                        classifier_val = registry.format_model(c_ref)
+                        to_validate.append((classifier_val, c_ref))
                 if has_free_pool:
                     raw_pool = payload.get("free_pool")
                     if raw_pool is None:
@@ -2254,6 +2267,8 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
                         registry.save_model(model_val)
                     if has_reviewer:
                         registry.save_reviewer_model(reviewer_val)
+                    if has_classifier:
+                        registry.save_classifier_model(classifier_val)
                     if has_free_pool:
                         registry.save_free_pool(free_pool_vals)
                     if has_fp_mode or has_fp_providers or has_fp_exclude:
@@ -2287,6 +2302,7 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
             return self._json(200, {
                 "model": registry.format_model(fresh.model),
                 "reviewer_model": registry.format_model(fresh.reviewer_model),
+                "classifier_model": registry.format_model(fresh.classifier_model),
                 "free_pool": [registry.format_model(m) for m in eff],
                 "free_pool_mode": fresh.free_pool_mode,
                 "free_pool_providers": list(fresh.free_pool_providers),
