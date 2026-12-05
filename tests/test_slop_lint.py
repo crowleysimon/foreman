@@ -164,6 +164,38 @@ class SlopLintTest(unittest.TestCase):
         self.assertFalse(rep_block.passed)
         self.assertEqual(rep_block.blockers[0].rule_id, "god-function")
 
+    def test_footgun_bans_and_layer_boundaries(self):
+        diff = (
+            _make_diff(
+                "app/src/main/java/com/example/ui/HomeScreen.kt",
+                [
+                    "import androidx.room.RoomDatabase",
+                    "// HACK: wait for focus",
+                    "fun Home() {",
+                    "    GlobalScope.launch { Thread.sleep(50) }",
+                    "    Box(Modifier.clickable { })",
+                    "}",
+                ],
+            )
+            + _make_diff(
+                "app/src/main/java/com/example/HomeViewModel.kt",
+                [
+                    "import androidx.compose.ui.graphics.Color",
+                    "class HomeViewModel",
+                ],
+            )
+        )
+        rep = slop_lint.check_diff(diff)
+        self.assertFalse(rep.passed)
+        blocker_rules = {f.rule_id for f in rep.blockers}
+        warning_rules = {f.rule_id for f in rep.warnings}
+        self.assertIn("layer-boundary-ui-db", blocker_rules)
+        self.assertIn("layer-boundary-vm-ui", blocker_rules)
+        self.assertIn("global-scope-or-run-blocking", blocker_rules)
+        self.assertIn("ui-timing-hack", blocker_rules)
+        self.assertIn("workaround-comment", warning_rules)
+        self.assertIn("touch-only-clickable", warning_rules)
+
 
 if __name__ == "__main__":
     unittest.main()

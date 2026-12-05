@@ -20,6 +20,7 @@ from typing import Callable, Sequence
 import appstate
 import checker
 import emulator
+import feature_map
 import install
 import registry
 import significance
@@ -130,6 +131,8 @@ Permission-flow requirement (this branch touched permission/manifest files):
   so you can enter and verify the main app screens on `0002-...` onward.
 """
 
+    fmap = feature_map.context_for(app, Path(app_path))
+    fmap_section = f"\nApp Feature Map (known screens & keys):\n{fmap}\n" if fmap else ""
     walkctl = Path(__file__).resolve().parent / "walkctl.py"
     return f"""You are running an independent Tier 3 keypad verification walk on the {app}
 Android app (debug package `{debug_pkg}`) on emulator `{serial}` (640x960 @ 320 dpi,
@@ -146,7 +149,7 @@ Intended task / feature behaviour:
 
 Files changed on this branch:
 {file_lines}
-{perm_section}
+{fmap_section}{perm_section}
 Use Foreman's keypad-only walk driver (`python3 {walkctl}`) — it sends hardware
 keycodes, prints a compact ~15-line screen summary (avoiding huge XML dumps),
 and writes `{out}/shots/`, `{out}/xml/`, `keys.ndjson`, `notes.json`, `meta.json`,

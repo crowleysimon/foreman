@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import appstate
+import feature_map
 import proposals
 from bundle import read_bundle
 from opencode_client import ServiceError, ServiceUnavailable, idle_state
@@ -184,6 +185,8 @@ def critique_brief(repo: str, app_path: Path, bundle_id: str, shots: list[str],
         since_block = (
             f"\nCommits landed since this bundle's build ({build_sha}) -- screenshots may be stale:\n"
             f"{lines}\n")
+    fmap = feature_map.context_for(repo, Path(app_path))
+    fmap_block = f"\nApp Feature Map (known screens & keys):\n{fmap}\n" if fmap else ""
     return f"""You are reviewing the {repo} Android app for high-signal improvements.
 
 You may read:
@@ -196,7 +199,7 @@ Screenshots in run {bundle_id}:
 
 Routes seen:
 {route_lines}
-{since_block}{rejected}{already_open}{already_approved}
+{fmap_block}{since_block}{rejected}{already_open}{already_approved}
 The family's hardware constraints, binding: D-pad + T9 keypad only; no touch,
 no swipe, no long-press, no pinch; the reference handset is the Qin F25 at
 640x960 / 320dpi, and layouts must survive 200dp width. A suggestion that

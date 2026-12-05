@@ -1555,6 +1555,15 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/overview":
             return self._json(200, _overview_payload())
 
+        if path == "/api/metrics":
+            import metrics as metrics_mod
+            raw_days = (qs.get("days") or ["30"])[0]
+            try:
+                days = max(0, int(raw_days))
+            except ValueError:
+                days = 30
+            return self._json(200, metrics_mod.compute(days=days))
+
         if path == "/api/plans":
             try:
                 scan = _plans_scan()

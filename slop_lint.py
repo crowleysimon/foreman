@@ -40,6 +40,15 @@ _STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
 _LINE_COMMENT_RE = re.compile(r"//.*$")
 
+# Android / Compose / Keypad footgun & layer-boundary rules (Lauren Tan / Dune pattern)
+_GLOBAL_SCOPE_OR_RUN_BLOCKING_RE = re.compile(r"\b(?:GlobalScope\s*\.\s*(?:launch|async)|runBlocking)\b")
+_UI_TIMING_HACK_RE = re.compile(r"\b(?:Thread\.sleep|postDelayed)\s*\(")
+_WORKAROUND_COMMENT_RE = re.compile(r"//\s*(?:HACK|WORKAROUND|QUICK\s*FIX|TEMP(?:ORARY)?\s*FIX)\b", re.IGNORECASE)
+_RAW_CLICKABLE_RE = re.compile(r"\.(?:combined)?clickable\s*(?:\(|\{)")
+_KEYPAD_FOCUS_HINT_RE = re.compile(r"\b(?:focusable|onKeyEvent|onPreviewKeyEvent|focusRequester|Family[A-Z]\w*)\b")
+_UI_DB_IMPORT_RE = re.compile(r"^\s*import\s+(?:androidx\.room\.|android\.database\.|[\w.]+\.data\.db\.|[\w.]*Dao\b)")
+_VM_UI_IMPORT_RE = re.compile(r"^\s*import\s+(?:androidx\.compose\.ui\.|androidx\.compose\.material|android\.app\.Activity\b|android\.view\.View\b)")
+
 FORCE_UNWRAP_BLOCKER_THRESHOLD = 4
 GOD_FUNC_WARN_LINES = 120
 GOD_FUNC_BLOCKER_LINES = 180
@@ -352,6 +361,16 @@ def check_diff(diff_text: str, files_changed: Sequence[str] = ()) -> SlopReport:
 
         unwrap_count = 0
         first_unwrap_line = 0
+        norm_path = path.replace("\\", "/")
+        low_path = norm_path.lower()
+        is_ui_file = "/ui/" in low_path or low_path.endswith("screen.kt")
+        is_vm_file = low_path.endswith("viewmodel.kt")
+        first_clickable_line = 0
+        has_keypad_focus_hint = any(
+            _KEYPAD_FOCUS_HINT_RE.search(_strip_comments_and_strings(ln))
+            for _, ln in fd.added
+        )
+
         for lineno, line in fd.added:
             if _BROAD_SUPPRESS_RE.search(line):
                 findings.append(SlopFinding(
@@ -361,13 +380,64 @@ def check_diff(diff_text: str, files_changed: Sequence[str] = ()) -> SlopReport:
                     line=lineno,
                     summary=f"Broad compiler suppression added in production code: `{line.strip()[:80]}`",
                 ))
-            if path.lower().endswith(".kt"):
-                cleaned = _strip_comments_and_strings(line)
+            if _WORKAROUND_COMMENT_RE.search(line):
+                findings.append(SlopFinding(
+                    rule_id="workaround-comment",
+                    severity="warning",
+                    file=path,
+                    line=lineno,
+                    summary="Workaround/hack comment added; fix the root cause instead of justifying a symptom patch",
+                ))
+            cleaned = _strip_comments_and_strings(line)
+            if _UI_TIMING_HACK_RE.search(cleaned):
+                findings.append(SlopFinding(
+                    rule_id="ui-timing-hack",
+                    severity="blocker",
+                    file=path,
+                    line=lineno,
+                    summary="Do not patch timing/focus races with `Thread.sleep`/`postDelayed`; fix the underlying state transition or `LaunchedEffect` key",
+                ))
+            if low_path.endswith(".kt"):
+                if _GLOBAL_SCOPE_OR_RUN_BLOCKING_RE.search(cleaned):
+                    findings.append(SlopFinding(
+                        rule_id="global-scope-or-run-blocking",
+                        severity="blocker",
+                        file=path,
+                        line=lineno,
+                        summary="Avoid `GlobalScope`/`runBlocking` in production code; use `viewModelScope`, `lifecycleScope`, or `rememberCoroutineScope()`",
+                    ))
+                if "/ui/" in low_path and _UI_DB_IMPORT_RE.search(cleaned):
+                    findings.append(SlopFinding(
+                        rule_id="layer-boundary-ui-db",
+                        severity="blocker",
+                        file=path,
+                        line=lineno,
+                        summary="UI layer must not import Room/SQLite/DAO directly; expose state through a ViewModel/Repository boundary",
+                    ))
+                if is_vm_file and _VM_UI_IMPORT_RE.search(cleaned):
+                    findings.append(SlopFinding(
+                        rule_id="layer-boundary-vm-ui",
+                        severity="blocker",
+                        file=path,
+                        line=lineno,
+                        summary="ViewModel must not import Compose UI or Activity/View types; keep ViewModels pure Kotlin and JVM-testable",
+                    ))
+                if is_ui_file and not first_clickable_line and _RAW_CLICKABLE_RE.search(cleaned):
+                    first_clickable_line = lineno
                 c = cleaned.count("!!")
                 if c:
                     if not first_unwrap_line:
                         first_unwrap_line = lineno
                     unwrap_count += c
+
+        if first_clickable_line and not has_keypad_focus_hint:
+            findings.append(SlopFinding(
+                rule_id="touch-only-clickable",
+                severity="warning",
+                file=path,
+                line=first_clickable_line,
+                summary="Raw `.clickable()` added without D-pad focus/key handling; use `family-ui` focusable components or pair with `.focusable()` + `onKeyEvent`",
+            ))
 
         if unwrap_count >= FORCE_UNWRAP_BLOCKER_THRESHOLD:
             findings.append(SlopFinding(

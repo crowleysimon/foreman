@@ -22,6 +22,7 @@ from pathlib import Path
 
 import appstate
 import dispatch
+import feature_map
 import fixqueue
 import plans
 import registry as registry_mod
@@ -237,6 +238,8 @@ def bootstrap_app(
 def _planner_brief(repo: str, repo_path: Path, prompt: str, out_path: Path) -> str:
     plan_md = repo_path / "PLAN.md"
     outline_hint = f"App outline (read if relevant): {plan_md}" if plan_md.is_file() else ""
+    fmap = feature_map.context_for(repo, repo_path)
+    fmap_block = f"\nApp Feature Map (shared screen & key vocabulary):\n{fmap}\n" if fmap else ""
     return f"""You are Foreman's autonomous Feature & Milestone Planner for the `{repo}` Android app.
 Decompose the requested feature or milestone into small, independent, strictly testable implementation tasks.
 
@@ -244,7 +247,7 @@ Repository root (read-only): {repo_path}
 Family contract (read-only): {_guidelines_path()}
 {outline_hint}
 Output file: {out_path}
-
+{fmap_block}
 Request:
 {prompt}
 

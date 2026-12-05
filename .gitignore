@@ -28,6 +28,7 @@ model_pool_state.json
 quota_state.json
 patterns/
 factory_runs/
+feature_maps/
 critique_reviews/
 annotations.json
 secrets.json

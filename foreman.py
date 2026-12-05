@@ -227,6 +227,39 @@ def cmd_usage(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_metrics(args: argparse.Namespace) -> int:
+    """Print factory trust metrics (landings, auto-land share, revert rate, slop catches)."""
+    import metrics as metrics_mod
+    print(metrics_mod.format_report(metrics_mod.compute(days=args.days)))
+    return 0
+
+
+def cmd_fuzz(args: argparse.Namespace) -> int:
+    """Run a seeded property-based keypad UI fuzz walk against one app."""
+    import fuzz as fuzz_mod
+    import registry
+    from device import connect, DeviceError, Refusal
+
+    reg = registry.load()
+    entry = reg.apps.get(args.app)
+    pkg = args.pkg or (registry.debug_package(entry.package) if entry and entry.package else "")
+    if not pkg:
+        print(f"error: unknown app {args.app!r} and no --pkg supplied", file=sys.stderr)
+        return 1
+    activity = args.activity or (entry.activity if entry else "")
+    try:
+        dev = connect(Path(args.adb), args.serial)
+        rep = fuzz_mod.run_fuzz(
+            dev, pkg, activity=activity,
+            steps=args.steps, seed=args.seed, check_every=args.check_every,
+        )
+    except (Refusal, DeviceError, ValueError) as exc:
+        print(f"{type(exc).__name__.lower()}: {exc}", file=sys.stderr)
+        return 1
+    print(rep.summary)
+    return 0 if rep.passed else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="foreman")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -316,6 +349,22 @@ def main(argv: list[str] | None = None) -> int:
                    choices=("role", "model", "repo", "tier", "source"),
                    help="breakdown to show (default: %(default)s)")
     u.set_defaults(fn=cmd_usage)
+
+    m = sub.add_parser("metrics", help="print factory trust and revert-rate metrics")
+    m.add_argument("--days", type=int, default=30,
+                   help="window in days, 0 for all time (default: %(default)s)")
+    m.set_defaults(fn=cmd_metrics)
+
+    fz = sub.add_parser("fuzz", help="run seeded property-based keypad UI fuzzing")
+    fz.add_argument("--app", required=True, help="registered app name")
+    fz.add_argument("--pkg", default="", help="override package name (defaults to <pkg>.debug)")
+    fz.add_argument("--activity", default="", help="optional activity name")
+    fz.add_argument("--steps", type=int, default=40, help="keypad events to send (default: 40)")
+    fz.add_argument("--seed", type=int, default=1, help="RNG seed for replay (default: 1)")
+    fz.add_argument("--check-every", type=int, default=5, help="invariant check cadence (default: 5)")
+    fz.add_argument("--adb", default=appstate.ADB_DEFAULT)
+    fz.add_argument("--serial", default=EMULATOR_SERIAL)
+    fz.set_defaults(fn=cmd_fuzz)
 
     args = p.parse_args(argv)
     return args.fn(args)
