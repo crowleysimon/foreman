@@ -207,6 +207,43 @@ class ModelPoolTest(unittest.TestCase):
         t2 = datetime(2026, 12, 1, 0, 1, tzinfo=timezone.utc)
         self.assertFalse(model_pool.is_cooling_down(m2, now=t2))
 
+    def test_record_outcome_prefers_the_model_that_has_worked(self):
+        reg = registry.load()
+        t0 = datetime(2026, 11, 30, 2, 0, tzinfo=timezone.utc)
+        a = registry.parse_model("free/model-a")
+        b = registry.parse_model("free/model-b")
+
+        # model-a is the chronic one; model-b has done the work.
+        model_pool.record_outcome(a, ok=False)
+        model_pool.record_outcome(a, ok=False)
+        model_pool.record_outcome(b, ok=True)
+        model_pool.record_outcome(b, ok=True)
+
+        self.assertEqual(
+            registry.format_model(model_pool.pick_free(reg.free_pool, now=t0)),
+            "free/model-b",
+        )
+        status = {row["model"]: row for row in model_pool.pool_status(reg.free_pool, now=t0)}
+        self.assertEqual(status["free/model-a"]["ok"], 0)
+        self.assertEqual(status["free/model-a"]["fail"], 2)
+        self.assertLess(status["free/model-a"]["score"], status["free/model-b"]["score"])
+
+    def test_a_pool_of_chronic_failers_reads_as_exhausted(self):
+        reg = registry.load()
+        t0 = datetime(2026, 11, 30, 2, 0, tzinfo=timezone.utc)
+        for key in ("free/model-a", "free/model-b"):
+            m = registry.parse_model(key)
+            model_pool.record_outcome(m, ok=False)
+            model_pool.record_outcome(m, ok=False)
+
+        self.assertIsNone(model_pool.pick_free(reg.free_pool, now=t0))
+        self.assertFalse(model_pool.has_available_free(reg.free_pool, now=t0))
+
+        # Clearing cooldowns is also a fresh start for the ranking.
+        model_pool.clear_cooldown()
+        self.assertIsNotNone(model_pool.pick_free(reg.free_pool, now=t0))
+        self.assertTrue(model_pool.has_available_free(reg.free_pool, now=t0))
+
     def test_resolve_for_role_separates_free_and_paid_roles(self):
         reg = registry.load()
         t0 = datetime(2026, 11, 30, 2, 0, tzinfo=timezone.utc)

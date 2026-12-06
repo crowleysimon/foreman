@@ -258,6 +258,19 @@ def _load_state() -> dict:
     discovered = raw.get("discovered")
     if not isinstance(discovered, list):
         discovered = []
+    stats_raw = raw.get("stats")
+    stats: dict[str, dict] = {}
+    if isinstance(stats_raw, dict):
+        for key, value in stats_raw.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                continue
+            ok = value.get("ok", 0)
+            fail = value.get("fail", 0)
+            if isinstance(ok, bool) or not isinstance(ok, int) or ok < 0:
+                ok = 0
+            if isinstance(fail, bool) or not isinstance(fail, int) or fail < 0:
+                fail = 0
+            stats[key] = {"ok": ok, "fail": fail}
     rr = raw.get("rr_index", 0)
     if isinstance(rr, bool) or not isinstance(rr, int) or rr < 0:
         rr = 0
@@ -267,6 +280,7 @@ def _load_state() -> dict:
         "provider_free_limits": dict(prov_fl),
         "discovered": list(discovered),
         "discovered_at": str(raw.get("discovered_at") or ""),
+        "stats": stats,
         "rr_index": rr,
     }
 
@@ -336,6 +350,46 @@ def effective_free_pool(reg: registry.Registry | None) -> tuple[dict, ...]:
         discovered = cached_discovered_pool()
         base = discovered if discovered else list(getattr(reg, "free_pool", ()) or ())
     return tuple(m for m in base if isinstance(m, dict) and _model_key(m) and _model_key(m) not in excl)
+
+
+def _model_score(st: dict, key: str) -> float:
+    """Observed task/session success rate, with unknown and chronic cases pinned.
+
+    An unseen model is neutral (0.5) so it still gets a round-robin turn. A
+    model with at least two recorded failures and no success is a chronic
+    failer (-1.0) and is skipped while any better model remains.
+    """
+    entry = (st.get("stats") or {}).get(key)
+    if not isinstance(entry, dict):
+        return 0.5
+    ok = int(entry.get("ok", 0) or 0)
+    fail = int(entry.get("fail", 0) or 0)
+    total = ok + fail
+    if total <= 0:
+        return 0.5
+    if total >= 2 and ok == 0:
+        return -1.0
+    return ok / total
+
+
+def record_outcome(model_ref: dict | str, ok: bool) -> None:
+    """Record one completed task/session outcome for pool ranking.
+
+    Deliberately separate from `record_failure`: transport/quota errors are
+    already handled by cooldowns and must not make a model look incompetent.
+    """
+    key = _model_key(model_ref)
+    if not key:
+        return
+    with _LOCK:
+        st = _load_state()
+        entry = st["stats"].get(key)
+        if not isinstance(entry, dict):
+            entry = {"ok": 0, "fail": 0}
+        field = "ok" if ok else "fail"
+        entry[field] = int(entry.get(field, 0) or 0) + 1
+        st["stats"][key] = entry
+        _save_state(st)
 
 
 def mark_cooldown(
@@ -444,6 +498,7 @@ def clear_cooldown(model_ref: dict | str | None = None) -> None:
             st["cooldowns"] = {}
             st["provider_cooldowns"] = {}
             st["provider_free_limits"] = {}
+            st["stats"] = {}
         else:
             key = _model_key(model_ref)
             if key:
@@ -499,18 +554,34 @@ def pick_free(
         start = st["rr_index"] % n
         chosen = None
         chosen_idx = None
-        for offset in range(n):
-            idx = (start + offset) % n
-            cand = items[idx]
+        best_score: float | None = None
+        for cand in items:
             key = _model_key(cand)
             if key in excluded:
                 continue
             cooling, _, _ = _is_entry_cooling(st, key, when)
             if cooling:
                 continue
-            chosen = cand
-            chosen_idx = idx
-            break
+            score = _model_score(st, key)
+            if best_score is None or score > best_score:
+                best_score = score
+        # Every available model is a chronic failer: the pool is exhausted
+        # for selection purposes, so the caller waits/falls back to paid.
+        if best_score is not None and best_score >= 0:
+            for offset in range(n):
+                idx = (start + offset) % n
+                cand = items[idx]
+                key = _model_key(cand)
+                if key in excluded:
+                    continue
+                cooling, _, _ = _is_entry_cooling(st, key, when)
+                if cooling:
+                    continue
+                if _model_score(st, key) < best_score - 1e-9:
+                    continue
+                chosen = cand
+                chosen_idx = idx
+                break
         if chosen is not None and chosen_idx is not None:
             st["rr_index"] = (chosen_idx + 1) % n
             changed = True
@@ -530,7 +601,7 @@ def has_available_free(pool: Sequence[dict], *, now: datetime | None = None) -> 
         for cand in items:
             key = _model_key(cand)
             cooling, _, _ = _is_entry_cooling(st, key, when)
-            if not cooling:
+            if not cooling and _model_score(st, key) >= 0:
                 return True
     return False
 
@@ -547,12 +618,16 @@ def pool_status(pool: Sequence[dict], *, now: datetime | None = None) -> list[di
             continue
         cooling, entry, prov_level = _is_entry_cooling(st, key, when)
         until = _parse_iso(str(entry.get("until", ""))) if entry else None
+        stat = st["stats"].get(key) if isinstance(st["stats"].get(key), dict) else {}
         out.append({
             "model": key,
-            "available": not cooling,
+            "available": not cooling and _model_score(st, key) >= 0,
             "cooldown_until": _stamp(until) if cooling and until is not None else "",
             "reason": str(entry.get("reason", "")) if cooling and entry else "",
             "provider_cooldown": bool(cooling and prov_level),
+            "score": round(_model_score(st, key), 4),
+            "ok": int(stat.get("ok", 0) or 0),
+            "fail": int(stat.get("fail", 0) or 0),
         })
     return out
 
