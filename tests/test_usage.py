@@ -12,6 +12,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import registry
 import usage
 from harness import LiveServerTestCase
 
@@ -19,7 +20,7 @@ UTC = timezone.utc
 
 
 def session(sid="ses_1", *, cost=0.25, created=None, idle=None,
-            outcome="succeeded"):
+            outcome="succeeded", model=None):
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
     created = now_ms - 5000 if created is None else created
     idle = now_ms if idle is None else idle
@@ -29,8 +30,8 @@ def session(sid="ses_1", *, cost=0.25, created=None, idle=None,
         "tokens": {"input": 1000, "output": 100, "reasoning": 20,
                    "cache": {"read": 400, "write": 10}},
         "time": {"created": created, "updated": idle, "idle": idle},
-        "model": {"id": "deepseek-flash", "providerID": "deepseek",
-                  "variant": "default"},
+        "model": model or {"id": "deepseek-flash", "providerID": "deepseek",
+                           "variant": "default"},
         "outcome": outcome,
         "title": "foreman: test",
     }
@@ -155,13 +156,49 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual(rep["totals"]["sessions"], 3)
         self.assertAlmostEqual(rep["totals"]["cost_usd"], 0.60)
         self.assertEqual(rep["totals"]["input"], 3000)
-        self.assertAlmostEqual(rep["totals"]["cache_share"], 0.4)
+        # Cache reads are part of the prompt: 1200 / (3000 + 1200), not
+        # 1200 / 3000 (which printed 40% and could exceed 100%).
+        self.assertAlmostEqual(rep["totals"]["cache_share"], 0.2857, places=4)
 
         by_role = {g["key"]: g for g in rep["by_role"]}
         self.assertEqual(by_role["probe"]["sessions"], 2)
         self.assertAlmostEqual(by_role["probe"]["cost_usd"], 0.50)
         # Ordered by cost, so the expensive stage is first.
         self.assertEqual(rep["by_role"][0]["key"], "probe")
+
+    def test_cache_share_never_exceeds_one(self):
+        usage.record(session("ses_cache"), role="probe")
+        rep = usage.report(days=30)
+        share = rep["totals"]["cache_share"]
+        self.assertGreaterEqual(share, 0.0)
+        self.assertLessEqual(share, 1.0)
+        self.assertAlmostEqual(share, 400 / 1400, places=4)
+
+    def test_model_tier_is_inferred_when_a_caller_omits_it(self):
+        old_cfg = registry.CONFIG_PATH
+        cfg = Path(self._tmp.name) / "foreman.json"
+        cfg.write_text(json.dumps({
+            "apps": {},
+            "model": "paid/smart-model",
+            "free_pool": ["free/model-x"],
+            "free_pool_mode": "manual",
+        }), encoding="utf-8")
+        registry.CONFIG_PATH = cfg
+        try:
+            usage.record(session(
+                "ses_free", model={"providerID": "free", "id": "model-x"}),
+                role="critique")
+            usage.record(session(
+                "ses_paid", model={"providerID": "paid", "id": "smart-model"}),
+                role="autoland_review")
+        finally:
+            registry.CONFIG_PATH = old_cfg
+
+        self.assertEqual(usage.load("ses_free").model_tier, "free")
+        self.assertEqual(usage.load("ses_paid").model_tier, "paid")
+        by_tier = {g["key"]: g for g in usage.report(days=30)["by_tier"]}
+        self.assertEqual(by_tier["free"]["sessions"], 1)
+        self.assertEqual(by_tier["paid"]["sessions"], 1)
 
     def test_the_window_excludes_old_records(self):
         self._record("ses_old", days_ago=40)

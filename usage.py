@@ -125,6 +125,23 @@ def _now() -> str:
     return datetime.now(UTC).strftime(_STAMP)
 
 
+def _infer_tier(model: str) -> str:
+    """Best-effort free-vs-paid label when a caller does not pass one.
+
+    Telemetry must never fail the stage it observes, so a missing/broken
+    registry or pool is reported as unknown rather than raising.
+    """
+    if not model:
+        return ""
+    try:
+        import model_pool
+        import registry as registry_mod
+        reg = registry_mod.load()
+        return "free" if model_pool.is_free_model(reg, model) else "paid"
+    except Exception:                                      # noqa: BLE001
+        return ""
+
+
 def _write(rec: Usage) -> Usage | None:
     try:
         appstate.write_json(_path(rec.session_id), _to_dict(rec))
@@ -195,7 +212,7 @@ def record(session: dict, *, role: str, repo: str = "", task_id: str = "",
         repo=str(repo or ""),
         task_id=str(task_id or ""),
         model=str(model or ""),
-        model_tier=str(model_tier or ""),
+        model_tier=str(model_tier or _infer_tier(str(model or "")) or ""),
         title=str(session.get("title") or ""),
         outcome=str(session.get("outcome") or ""),
         cost_usd=_float(session.get("cost")),
@@ -259,6 +276,7 @@ def record_api(record_id: str, *, role: str, model: str,
         repo=repo,
         task_id=task_id,
         model=model,
+        model_tier="paid",
         cost_usd=0.0,
         input_tokens=input_tokens,
         output_tokens=_int(u.get("completion_tokens")),
@@ -335,8 +353,11 @@ def _finish(bucket: dict) -> dict:
     out["cost_usd"] = round(float(out["cost_usd"]), 6)
     total = out["input"] + out["output"] + out["reasoning"]
     out["tokens_total"] = total
-    out["cache_share"] = (round(out["cache_read"] / out["input"], 4)
-                          if out["input"] else 0.0)
+    # The service reports `input` excluding cache reads, so the prompt is the
+    # sum. Dividing by input alone printed >100% (e.g. 2284% cached).
+    prompt = out["input"] + out["cache_read"]
+    out["cache_share"] = (round(out["cache_read"] / prompt, 4)
+                          if prompt else 0.0)
     return out
 
 
