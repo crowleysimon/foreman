@@ -386,6 +386,9 @@ def pick_small_bug_task(reg, busy: set[str]):
     """Pick the highest-priority pending bug task eligible for a free first attempt."""
     import model_pool
 
+    if not getattr(reg, "free_dispatch", False):
+        return None
+
     candidates: list[tuple[int, str, object]] = []
     for repo in reg.names():
         entry = reg.apps.get(repo)

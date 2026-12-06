@@ -71,5 +71,6 @@
     "opencode",
     "opencode-go"
   ],
-  "free_pool_exclude": []
+  "free_pool_exclude": [],
+  "free_dispatch": false
 }

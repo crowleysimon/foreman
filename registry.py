@@ -198,6 +198,10 @@ class Registry:
     free_pool_mode: str = "auto"
     free_pool_providers: tuple[str, ...] = DEFAULT_FREE_POOL_PROVIDERS
     free_pool_exclude: tuple[str, ...] = ()
+    # Free models are good at read-only critique but unreliable at writing a
+    # red-green proof, so free *dispatch* is opt-in. Critique/summary/auto-
+    # answer still use the pool regardless.
+    free_dispatch: bool = False
 
     def effective_reviewer_model(self) -> dict | None:
         """Reviewer model if configured, else fall back to executor `model`."""
@@ -378,6 +382,13 @@ def load(path: Path | None = None) -> Registry:
                 excls.append(key)
         free_pool_exclude = tuple(excls)
 
+    free_dispatch_raw = raw.get("free_dispatch", False)
+    if not isinstance(free_dispatch_raw, bool):
+        raise ValueError(
+            f"{path}: free_dispatch must be a boolean, found "
+            f"{type(free_dispatch_raw).__name__}")
+    free_dispatch = free_dispatch_raw
+
     return Registry(apps=apps, max_concurrent=int(cap), model=model,
                     reviewer_model=reviewer_model,
                     classifier_model=classifier_model,
@@ -385,4 +396,5 @@ def load(path: Path | None = None) -> Registry:
                     auto_answer=auto_answer_raw, free_pool=free_pool,
                     free_pool_mode=free_pool_mode,
                     free_pool_providers=free_pool_providers,
-                    free_pool_exclude=free_pool_exclude)
+                    free_pool_exclude=free_pool_exclude,
+                    free_dispatch=free_dispatch)

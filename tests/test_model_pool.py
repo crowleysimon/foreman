@@ -134,6 +134,7 @@ class ModelPoolTest(unittest.TestCase):
             "model": "paid/smart-model",
             "reviewer_model": "paid/reviewer-model",
             "free_pool": ["free/model-a", "free/model-b"],
+            "free_dispatch": True,
         }), encoding="utf-8")
 
     def tearDown(self):
@@ -459,6 +460,10 @@ class ModelPoolTest(unittest.TestCase):
         self.assertEqual(repo, "Clock")
         self.assertEqual(task.id, "Clock:s3")
 
+        disabled = dataclasses.replace(reg, free_dispatch=False)
+        self.assertIsNone(autopilot.pick_small_bug_task(disabled, set()),
+                          "no small-task pick when free dispatch is off")
+
     def test_dispatch_start_entry_rotates_free_pool_on_429_then_falls_back_to_paid(self):
         reg = registry.load()
         save_queue("Clock", [
@@ -653,6 +658,39 @@ class ModelPoolDiscoveryAndClassificationTests(unittest.TestCase):
         self.assertEqual(reg.free_pool_mode, "auto")
         self.assertEqual(reg.free_pool_providers, ("opencode", "opencode-go"))
         self.assertEqual(reg.free_pool_exclude, ())
+        self.assertFalse(reg.free_dispatch)
+
+    def test_free_dispatch_is_opt_in(self) -> None:
+        cfg_path = self.root / "no-free-dispatch.json"
+        cfg_path.write_text(json.dumps({
+            "apps": {},
+            "model": "paid/smart-model",
+            "free_pool": ["free/model-a"],
+        }), encoding="utf-8")
+        reg = registry.load(cfg_path)
+        task = Task(id="Clock:s3", repo="Clock", finding_id="f2", rule_id="s5",
+                    severity="S3", summary="Small", evidence=(),
+                    attempts=0, status="pending")
+
+        m, tier = model_pool.select_dispatch_model(reg, "Clock", task)
+        self.assertEqual(tier, "paid")
+        self.assertEqual(registry.format_model(m), "paid/smart-model")
+
+        m, tier = model_pool.select_dispatch_model(reg, "Clock", task,
+                                                   free_only=True)
+        self.assertIsNone(m)
+        self.assertEqual(tier, "exhausted")
+
+        cfg_path.write_text(json.dumps({
+            "apps": {},
+            "model": "paid/smart-model",
+            "free_pool": ["free/model-a"],
+            "free_dispatch": True,
+        }), encoding="utf-8")
+        enabled = registry.load(cfg_path)
+        self.assertTrue(enabled.free_dispatch)
+        m, tier = model_pool.select_dispatch_model(enabled, "Clock", task)
+        self.assertEqual(tier, "free")
 
     def test_discover_from_catalog_empty_providers_returns_empty(self) -> None:
         catalog = [

@@ -718,9 +718,11 @@ def select_dispatch_model(
     now: datetime | None = None,
 ) -> tuple[dict | None, str]:
     """Choose `(model_ref, tier)` for dispatching `task`."""
-    eligible = is_small_task(repo, task) and not has_failed_free_attempt(
-        repo, str(getattr(task, "id", "") or ""),
-    )
+    eligible = (bool(getattr(reg, "free_dispatch", False))
+                and is_small_task(repo, task)
+                and not has_failed_free_attempt(
+                    repo, str(getattr(task, "id", "") or ""),
+                ))
     if eligible:
         return resolve_for_role(
             reg, "small_dispatch",
