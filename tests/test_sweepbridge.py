@@ -41,8 +41,14 @@ class SeamTest(unittest.TestCase):
 
     def test_foremans_own_state_is_not_shadowed(self):
         # import appstate must resolve to foreman's module, not a lookalike.
+        # Checking the directory name made this fail in any worktree whose
+        # path does not contain "foreman"; the real invariant is that the
+        # module's root is its own directory and contains foreman's CLI.
+        from pathlib import Path
         import appstate
-        self.assertIn("foreman", str(appstate.FOREMAN_ROOT))
+        self.assertEqual(appstate.FOREMAN_ROOT,
+                         Path(appstate.__file__).resolve().parent)
+        self.assertTrue((appstate.FOREMAN_ROOT / "foreman.py").is_file())
         self.assertNotIn("sweep", str(appstate.FOREMAN_ROOT))
 
     def test_repo_lock_is_sweeps(self):
