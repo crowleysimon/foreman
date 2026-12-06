@@ -8,6 +8,8 @@ from pathlib import Path
 import sweepbridge  # noqa: F401 — first: puts sweep on sys.path
 import state as sweep_state
 import batch as batch_mod
+import model_pool
+import registry
 from batch import Entry, new_batch
 from dispatch import (_set_if, abort_entry, brief_for, poll_once, prove_entry,
                       reconcile, start_entry)
@@ -196,6 +198,47 @@ class ProveCycleTest(unittest.TestCase):
         self.assertEqual(b.entries[0].status, "failed")
         self.assertEqual(b.entries[0].attempts, 3)
         self.assertEqual(load_queue("R")[0].status, "blocked")
+
+    def test_a_terminal_free_proof_failure_escalates_to_paid(self):
+        old_state = model_pool.STATE_PATH
+        model_pool.STATE_PATH = self.dir / "model_pool_state.json"
+        try:
+            b = start_entry(self.b.id, "t1", self.client, self.repo,
+                            model=registry.parse_model("free/model-a"),
+                            model_tier="free")
+            sid = b.entries[0].session_id
+            self.an_editing_agent(sid)
+            poll_once(self.b.id, self.client)
+
+            def always_vacuous(cmd, path):
+                return Step(command=" ".join(cmd), exit_code=0, stdout="",
+                            stderr="", test_count=8, failures=0)
+
+            for _ in range(2):
+                self.an_editing_agent(sid)
+                poll_once(self.b.id, self.client)
+                b = prove_entry(self.b.id, "t1", self.client, always_vacuous,
+                                self.repo)
+                self.assertEqual(b.entries[0].status, "running")
+            self.an_editing_agent(sid)
+            poll_once(self.b.id, self.client)
+            b = prove_entry(self.b.id, "t1", self.client, always_vacuous,
+                            self.repo)
+            status = {row["model"]: row for row in model_pool.pool_status(
+                [registry.parse_model("free/model-a")])}
+        finally:
+            model_pool.STATE_PATH = old_state
+
+        e = b.entries[0]
+        self.assertEqual(e.status, "queued", "paid must get a turn")
+        self.assertEqual(e.session_id, "")
+        self.assertEqual(e.attempts, 0)
+        self.assertEqual(e.failover_count, model_pool.MAX_FREE_FAILOVERS)
+        self.assertIn("escalat", e.note)
+        self.assertNotIn(load_queue("R")[0].status,
+                         ("blocked", "rejected", "done"),
+                         "a free miss is not terminal")
+        self.assertEqual(status["free/model-a"]["fail"], 1)
 
     def test_already_fixed_is_rejected_and_terminal(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)

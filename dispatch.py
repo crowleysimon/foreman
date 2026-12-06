@@ -602,6 +602,46 @@ def reconcile(client, path_for=None) -> int:
     return len(touched)
 
 
+def _escalate_or_block(b: batch_mod.Batch, task_id: str, note: str, *,
+                       proof=_UNSET, attempts: int | None = None) -> batch_mod.Batch:
+    """After a terminal proof failure, give a free-tier task one paid turn.
+
+    A free model that cannot build a red-green proof is not evidence the task
+    is unfixable. Requeue it with `failover_count=MAX_FREE_FAILOVERS` so
+    `_start_next` forces the paid executor (or waits for paid quota under
+    `free_only`) instead of blocking the task. Paid/unknown tiers block as
+    before; the queue is only marked blocked when no paid turn remains.
+    """
+    import model_pool
+
+    e = _entry(b, task_id)
+    tier = str(getattr(e, "model_tier", "") or "")
+    failovers = int(getattr(e, "failover_count", 0) or 0)
+    if tier == "free" and failovers < model_pool.MAX_FREE_FAILOVERS:
+        if getattr(e, "model", ""):
+            model_pool.record_outcome(e.model, False)
+        fields: dict = {
+            "status": "queued", "session_id": "", "question": None,
+            "attempts": 0, "model": "", "model_tier": "free",
+            "failover_count": model_pool.MAX_FREE_FAILOVERS,
+            "note": ("free proof failed; escalating to paid: " + note)[:300],
+        }
+        if proof is not _UNSET:
+            fields["proof"] = proof
+        out = _set_if(b.id, task_id, "proving", **fields)
+        return out if out is not None else _current(b.id)
+
+    fields = {"status": "failed", "note": note[:300],
+              "attempts": e.attempts if attempts is None else attempts}
+    if proof is not _UNSET:
+        fields["proof"] = proof
+    out = _set_if(b.id, task_id, "proving", **fields)
+    if out is not None:
+        _advance(b.repo, task_id, "blocked")
+        return out
+    return _current(b.id)
+
+
 def _advance(repo: str, task_id: str, status: str) -> None:
     """Tell the queue. A rejected task is terminal, which is the point: a
     task whose defect is already gone should not come back on re-triage."""
@@ -743,12 +783,7 @@ def _retry_or_block_plan(b: batch_mod.Batch, task_id: str, client,
         out = _set_if(batch_id, task_id, "proving", status="running",
                       attempts=e.attempts + 1, note=note[:300])
         return out if out is not None else _current(batch_id)
-    out = _set_if(batch_id, task_id, "proving", status="failed",
-                  attempts=e.attempts, note=note[:300])
-    if out is not None:
-        _advance(b.repo, task_id, "blocked")
-        return out
-    return _current(batch_id)
+    return _escalate_or_block(b, task_id, note, attempts=e.attempts)
 
 
 def _prove_plan_gate(b: batch_mod.Batch, task_id: str, client, run,
@@ -784,6 +819,9 @@ def _prove_plan_gate(b: batch_mod.Batch, task_id: str, client, run,
                           note="full-suite gate passed (no covering test)",
                           proof=None)
             if out is not None:
+                if getattr(e, "model_tier", "") == "free" and getattr(e, "model", ""):
+                    import model_pool
+                    model_pool.record_outcome(e.model, True)
                 _advance(b.repo, task_id, "done")
                 return out
             return _current(batch_id)
@@ -831,6 +869,9 @@ def _prove_locked(b: batch_mod.Batch, task_id: str, client, run,
                 out = _set_if(batch_id, task_id, "proving", status="done",
                               note="", proof=dataclasses.asdict(proof))
                 if out is not None:
+                    if getattr(e, "model_tier", "") == "free" and getattr(e, "model", ""):
+                        import model_pool
+                        model_pool.record_outcome(e.model, True)
                     _advance(b.repo, task_id, "done")
                     return out
                 return _current(batch_id)
@@ -864,12 +905,8 @@ def _prove_locked(b: batch_mod.Batch, task_id: str, client, run,
                       attempts=e.attempts + 1, note=note, proof=payload,
                       question=None)
         return out if out is not None else _current(batch_id)
-    out = _set_if(batch_id, task_id, "proving", status="failed",
-                  attempts=e.attempts, note=note, proof=payload)
-    if out is not None:
-        _advance(b.repo, task_id, "blocked")
-        return out
-    return _current(batch_id)
+    return _escalate_or_block(b, task_id, note,
+                              proof=payload, attempts=e.attempts)
 
 
 def prove_and_record(repo: str, task_id: str, app_root: Path,
