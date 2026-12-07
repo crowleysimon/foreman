@@ -225,10 +225,16 @@ Rules, all binding:
   or flow test covering your fix.
 * You may run the relevant test(s) to check your fix. The full landing gate
   re-runs automatically after you commit on {WORK}.
-* Commit the fix on {WORK} using a clean Conventional Commit subject:
-  `fix({scope}): <concise summary>` (<=72 chars). Never include raw
-  `proposal:<hash>`, task IDs, or internal session IDs (`ses_...`) in
-  the commit subject. Do not amend.
+* Commit the fix on {WORK} using a clean Conventional Commit subject
+  (`<type>(<scope>): <summary>` or `<type>: <summary>`, <=80 chars):
+  - Use `<type>` from `fix`, `test`, `refactor`, `feat`, `docs`, `chore`.
+  - Use `<scope>` for the feature, screen, or component changed (e.g.
+    `radar`, `locations`, `tests`); never use the repo/app name (`{repo}`
+    or `{scope}`) as the scope.
+  - Write `<summary>` in plain, concise, imperative English describing the
+    outcome; avoid internal symbol names or test mechanics.
+  - Never include raw `proposal:<hash>`, task IDs, or internal session IDs
+    (`ses_...`) in the commit subject. Do not amend.
 * If nothing needs fixing, make no change and say so.
 * When you are done, stop.
 """

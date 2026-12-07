@@ -32,7 +32,7 @@ Foreman is the QA and delivery orchestrator behind the [keypad Android app suite
   2. **Red-green & Gradle gate (`proof.py`, `gate.py`):** Verifies the mutation proof and runs `:app:testDebugUnitTest` and `:app:lintDebug` as separate Gradle invocations.
   3. **Targeted emulator gate (`emu_gate.py`, `checker.py`):** Rebuilds `:app:assembleDebug`, walks changed UI flows on `emulator-5554`, and checks layout bounds, hint-bar/header geometry, and logcat crashes/ANRs.
   4. **Adversarial review & Field Notes (`autoland_review.py`, `fieldnotes.py`):** Audits the diff and screenshots against the app spec and `guidelines.md`, writes handset verification notes, and merges cleanly (or invokes bounded self-repair on `foreman/work`).
-- **Conventional Commit hygiene (`runner.py`, `repair.py`):** Commits landed onto target app repositories use clean `fix(<scope>): <concise summary>` subjects (≤72 chars, mapping `Settings` → `panel` and `Sudoku` → `games`) and keep internal identifiers in a `Foreman-Task:` body trailer.
+- **Conventional Commit hygiene (`runner.py`, `repair.py`):** Commits landed onto target app repositories use clean `<type>(<scope>): <summary>` (or `<type>: <summary>`) subjects (≤80 chars, using component/feature scopes rather than the repo name) and keep internal identifiers in a `Foreman-Task:` body trailer.
 - **Quota-aware Autopilot & free-model failover (`autopilot.py`, `quota.py`, `model_pool.py`, `pricing.py`, `usage.py`):** Schedules unattended work around OpenCode Go rolling/weekly/monthly quotas, off-peak pricing windows, disk headroom, and automatic free-tier model failover.
 
 ## Quickstart

@@ -351,7 +351,7 @@ class PlanTaskProveTest(unittest.TestCase):
         self.assertEqual(load_queue("R")[0].status, "done")
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s").strip(),
-                         "fix(r): Add the feature")
+                         "feat: Add the feature")
         self.assertIn("Foreman-Task: plan:p1",
                       git(self.repo, "log", "-1", "--format=%b"))
         self.assertFalse((self.repo / ".foreman-test").exists())

@@ -34,15 +34,15 @@ class CommitMessageHygieneTest(unittest.TestCase):
             "  Keep   hint bar\npinned above IME  ",
         )
         lines = msg.splitlines()
-        self.assertEqual(lines[0], "fix(clock): Keep hint bar pinned above IME")
+        self.assertEqual(lines[0], "fix: Keep hint bar pinned above IME")
         self.assertEqual(lines[1], "")
         self.assertEqual(lines[2], "Foreman-Task: Clock:review:abcd1234")
-        self.assertLessEqual(len(lines[0]), 72)
+        self.assertLessEqual(len(lines[0]), 80)
 
     def test_empty_title_with_proposal_id_uses_clean_fallback(self):
         msg = runner.format_commit_message("Browser", "Browser:proposal:9f8e7d6c5b", "")
         lines = msg.splitlines()
-        self.assertEqual(lines[0], "fix(browser): apply verified fix")
+        self.assertEqual(lines[0], "fix: apply verified fix")
         self.assertNotIn("proposal:", lines[0])
         self.assertEqual(lines[2], "Foreman-Task: Browser:proposal:9f8e7d6c5b")
 
@@ -54,32 +54,58 @@ class CommitMessageHygieneTest(unittest.TestCase):
         )
         self.assertEqual(
             msg.splitlines()[0],
-            "fix(weather): Restore hourly wind units",
+            "fix: Restore hourly wind units",
         )
 
-    def test_repo_scope_maps_settings_to_panel_and_sudoku_to_games(self):
-        self.assertTrue(
-            runner.format_commit_message("Settings", "Settings:t1", "Fix tile focus").startswith("fix(panel): ")
+    def test_strips_redundant_repo_scope_and_keeps_component_scopes(self):
+        self.assertEqual(
+            runner.format_commit_message("Settings", "Settings:t1", "fix(panel): Fix tile focus").splitlines()[0],
+            "fix: Fix tile focus",
         )
-        self.assertTrue(
-            runner.format_commit_message("Sudoku", "Sudoku:t1", "Fix grid wrap").startswith("fix(games): ")
+        self.assertEqual(
+            runner.format_commit_message("Sudoku", "Sudoku:t1", "fix(games): Fix grid wrap").splitlines()[0],
+            "fix: Fix grid wrap",
         )
-        self.assertTrue(
-            runner.format_commit_message("notes", "notes:t1", "Save draft").startswith("fix(notes): ")
+        self.assertEqual(
+            runner.format_commit_message("Weather", "Weather:t1", "fix(weather): Restore wind units").splitlines()[0],
+            "fix: Restore wind units",
+        )
+        self.assertEqual(
+            runner.format_commit_message("Weather", "Weather:t2", "fix(radar): Preserve paused frame on zoom").splitlines()[0],
+            "fix(radar): Preserve paused frame on zoom",
+        )
+        self.assertEqual(
+            runner.format_commit_message("Weather", "Weather:t3", "Locations: mark fallback active place").splitlines()[0],
+            "fix(locations): mark fallback active place",
         )
 
-    def test_truncates_subject_over_72_chars_and_preserves_trailer(self):
+    def test_infers_feat_and_preserves_explicit_types(self):
+        self.assertEqual(
+            runner.format_commit_message("Settings", "Settings:t1", "Add focus ring to quick tiles").splitlines()[0],
+            "feat: Add focus ring to quick tiles",
+        )
+        self.assertEqual(
+            runner.format_commit_message("Weather", "Weather:t2", "test(licence): wait for async load").splitlines()[0],
+            "test(licence): wait for async load",
+        )
+
+    def test_truncates_subject_over_80_chars_and_preserves_trailer(self):
+        exact_80 = "fix: " + "a" * 75
+        self.assertEqual(
+            runner.format_commit_message("notes", "", exact_80),
+            exact_80,
+        )
         long_title = "Preserve cursor position across configuration changes and screen rotation events in editor"
         msg = runner.format_commit_message("notes", "notes:proposal:123456", long_title)
         subject = msg.splitlines()[0]
-        self.assertLessEqual(len(subject), 72)
-        self.assertTrue(subject.startswith("fix(notes): "))
+        self.assertLessEqual(len(subject), 80)
+        self.assertTrue(subject.startswith("fix: "))
         self.assertTrue(subject.endswith("..."))
         self.assertIn("\n\nForeman-Task: notes:proposal:123456", msg)
 
     def test_omits_trailer_when_task_id_empty(self):
         msg = runner.format_commit_message("Clock", "", "Fix alarm label")
-        self.assertEqual(msg, "fix(clock): Fix alarm label")
+        self.assertEqual(msg, "fix: Fix alarm label")
         self.assertNotIn("Foreman-Task:", msg)
 
     def test_prove_from_tree_commits_clean_subject_with_trailer(self):
@@ -111,7 +137,7 @@ class CommitMessageHygieneTest(unittest.TestCase):
         )
         subj = _git(repo, "log", "-1", "--format=%s")
         body = _git(repo, "log", "-1", "--format=%b")
-        self.assertEqual(subj, "fix(panel): Add focus ring to quick tiles")
+        self.assertEqual(subj, "feat: Add focus ring to quick tiles")
         self.assertEqual(body, "Foreman-Task: Settings:proposal:cafebabe")
 
     def test_repair_brief_enforces_conventional_commit_hygiene(self):
@@ -123,7 +149,8 @@ class CommitMessageHygieneTest(unittest.TestCase):
             started="2026-12-01T00:00:00Z", finished="2026-12-01T00:01:00Z",
         )
         brief = repair.repair_brief("Settings", Path("/tmp/Settings"), rec)
-        self.assertIn("fix(panel):", brief)
+        self.assertIn("<=80 chars", brief)
+        self.assertIn("never use the repo/app name", brief)
         self.assertIn("proposal:<hash>", brief)
         self.assertIn("ses_...", brief)
 

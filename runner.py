@@ -33,23 +33,91 @@ _PROPOSAL_PREFIX_RE = re.compile(
     r"^(?:[A-Za-z0-9._-]+:)?proposal:[A-Za-z0-9._-]+(?:\s*[:\-—]\s*|\s+)?",
     re.IGNORECASE,
 )
+_CC_PREFIX_RE = re.compile(
+    r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)"
+    r"(?:\(([^)]+)\))?:\s*(.+)$",
+    re.IGNORECASE,
+)
+_SUBSYSTEM_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]{1,15}):\s+(.+)$")
+_NON_SCOPE_PREFIXES = frozenset({
+    "add", "allow", "bug", "chore", "clamp", "docs", "enable", "error",
+    "feat", "fix", "implement", "introduce", "issue", "keep", "make", "note",
+    "preserve", "refactor", "remove", "restore", "support", "test", "tests",
+    "todo", "update", "warning",
+})
+MAX_COMMIT_SUBJECT_LEN = 80
 
 
 def repo_scope(repo: str) -> str:
-    """Map an internal Foreman repo key to its clean public commit scope."""
+    """Map an internal Foreman repo key to its legacy repo-level scope."""
     key = " ".join(str(repo or "").split()).lower()
     return _REPO_SCOPE_MAP.get(key, key or "app")
 
 
-def format_commit_message(repo: str, task_id: str, title: str = "") -> str:
-    """Build a Conventional Commit message with a `Foreman-Task:` body trailer."""
-    scope = repo_scope(repo)
+def _banned_repo_scopes(repo: str) -> set[str]:
+    key = " ".join(str(repo or "").split()).lower()
+    scopes = {repo_scope(repo)}
+    if key:
+        scopes.add(key)
+    return scopes
+
+
+def _clean_scope(raw: str, banned: set[str]) -> str:
+    scope = re.sub(r"[^a-z0-9_-]+", "-", " ".join(str(raw or "").split()).lower()).strip("-_")
+    if not scope or scope in banned:
+        return ""
+    return scope
+
+
+def _infer_commit_type(summary: str) -> str:
+    low = summary.lower()
+    if low.startswith(("add test", "update test", "fix test", "test ", "tests ")):
+        return "test"
+    if low.startswith(("refactor ", "clean up ", "cleanup ")):
+        return "refactor"
+    if low.startswith(("document ", "docs ")):
+        return "docs"
+    if low.startswith(("add ", "implement ", "support ", "introduce ", "allow ", "enable ")):
+        return "feat"
+    return "fix"
+
+
+def format_commit_message(
+    repo: str,
+    task_id: str,
+    title: str = "",
+    *,
+    commit_type: str = "",
+    scope: str = "",
+) -> str:
+    """Build a Conventional Commit message with a `Foreman-Task:` body trailer.
+
+    Keeps meaningful component/subsystem scopes while stripping redundant
+    repository names, and caps the subject line at 80 characters.
+    """
+    banned = _banned_repo_scopes(repo)
     tid = " ".join(str(task_id or "").split())
 
     cleaned = " ".join(str(title or "").split())
     if cleaned:
         cleaned = _PROPOSAL_PREFIX_RE.sub("", cleaned).strip(" :-—")
         cleaned = " ".join(cleaned.split())
+
+    parsed_type = ""
+    parsed_scope = ""
+    if cleaned:
+        cc_match = _CC_PREFIX_RE.match(cleaned)
+        if cc_match:
+            parsed_type = cc_match.group(1).lower()
+            parsed_scope = _clean_scope(cc_match.group(2) or "", banned)
+            cleaned = cc_match.group(3).strip()
+        else:
+            sub_match = _SUBSYSTEM_PREFIX_RE.match(cleaned)
+            if sub_match:
+                cand_scope = sub_match.group(1).lower()
+                if cand_scope not in _NON_SCOPE_PREFIXES and cand_scope not in banned:
+                    parsed_scope = _clean_scope(cand_scope, banned)
+                    cleaned = sub_match.group(2).strip()
 
     if cleaned:
         summary = cleaned
@@ -60,10 +128,12 @@ def format_commit_message(repo: str, task_id: str, title: str = "") -> str:
     else:
         summary = "apply verified fix"
 
-    prefix = f"fix({scope}): "
-    max_len = 72
-    if len(prefix) + len(summary) > max_len:
-        avail = max_len - len(prefix)
+    ctype = " ".join(str(commit_type or "").split()).lower() or parsed_type or _infer_commit_type(summary)
+    cscope = _clean_scope(scope, banned) or parsed_scope
+    prefix = f"{ctype}({cscope}): " if cscope else f"{ctype}: "
+
+    if len(prefix) + len(summary) > MAX_COMMIT_SUBJECT_LEN:
+        avail = MAX_COMMIT_SUBJECT_LEN - len(prefix)
         if avail <= 3:
             summary = summary[:max(0, avail)]
         else:
@@ -71,7 +141,7 @@ def format_commit_message(repo: str, task_id: str, title: str = "") -> str:
             if " " in cut and len(cut.rsplit(" ", 1)[0]) >= avail // 2:
                 cut = cut.rsplit(" ", 1)[0]
             summary = cut.rstrip(" ,;:-.") + "..."
-            if len(prefix) + len(summary) > max_len:
+            if len(prefix) + len(summary) > MAX_COMMIT_SUBJECT_LEN:
                 summary = summary[:avail - 3] + "..."
 
     subject = f"{prefix}{summary}"
