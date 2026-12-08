@@ -331,6 +331,22 @@ def sync_from_decisions(repo: str, decisions, runs_dir: Path) -> int:
     return len({p.id for p in fresh} - known)
 
 
+def _propagation_title(pattern) -> str:
+    """Return a concise cross-app title instead of mid-sentence slices of app-specific paragraphs."""
+    raw = " ".join((getattr(pattern, "title", "") or "").split())
+    clause = (getattr(pattern, "contract_clause", "") or "").strip()
+    src = (getattr(pattern, "source_app", "") or "").strip()
+    if raw and len(raw) <= 100:
+        return raw
+    if clause:
+        suffix = f" (propagated from {src})" if src else ""
+        return f"Check {clause}{suffix}"[:120]
+    if len(raw) <= 120:
+        return raw or "Propagated pattern"
+    trimmed = raw[:117].rsplit(" ", 1)[0].rstrip(".,;:-")
+    return (trimmed or raw[:117]) + "..."
+
+
 def create_propagation(pattern, target_app: str, *, reopen: bool = False) -> bool:
     """Create one deduped `source="propagation"` proposal for `target_app`.
 
@@ -339,8 +355,9 @@ def create_propagation(pattern, target_app: str, *, reopen: bool = False) -> boo
     normalized title/id already exists in `target_app`.
     """
     existing = load(target_app)
-    pid = make_id(target_app, pattern.title)
-    norm_title = _norm(pattern.title)
+    title = _propagation_title(pattern)
+    pid = make_id(target_app, title)
+    norm_title = _norm(title)
     now = _stamp()
     for idx, p in enumerate(existing):
         if p.id == pid or _norm(p.title) == norm_title:
@@ -359,7 +376,7 @@ def create_propagation(pattern, target_app: str, *, reopen: bool = False) -> boo
     prop = Proposal(
         id=pid,
         repo=target_app,
-        title=pattern.title[:120],
+        title=title,
         argument=arg,
         refs=(),
         source="propagation",
@@ -367,10 +384,10 @@ def create_propagation(pattern, target_app: str, *, reopen: bool = False) -> boo
         status="open",
         created=now,
         updated=now,
-        benefit=pattern.why[:120] or pattern.title[:120],
-        benefit_tier="high",
-        effort="S",
-        confidence="high",
+        benefit=title,
+        benefit_tier="medium",
+        effort="M",
+        confidence="low",
         promote_reason=f"pattern:{pattern.key}",
     )
     existing.append(prop)

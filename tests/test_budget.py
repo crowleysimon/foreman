@@ -34,11 +34,17 @@ class BudgetConfigTest(unittest.TestCase):
         self.assertEqual(chosen, [])
 
     def test_auto_approve_policy(self):
-        p = proposals.Proposal(
+        p_contract = proposals.Proposal(
+            id="R:proposal:c", repo="R", title="t", argument="a",
+            refs=(), source="contract-check", priority="S2", status="open",
+            benefit="b", benefit_tier="high", effort="S", confidence="high")
+        self.assertTrue(budget.auto_approve(p_contract, 0.7))
+        # Cross-app propagations are unverified hypotheses and must not auto-approve.
+        p_prop = proposals.Proposal(
             id="R:proposal:x", repo="R", title="t", argument="a",
             refs=(), source="propagation", priority="S2", status="open",
             benefit="b", benefit_tier="high", effort="S", confidence="high")
-        self.assertTrue(budget.auto_approve(p, 0.7))
+        self.assertFalse(budget.auto_approve(p_prop, 0.7))
         p2 = proposals.Proposal(
             id="R:proposal:y", repo="R", title="t2", argument="a",
             refs=(), source="critique", priority="S2", status="open",

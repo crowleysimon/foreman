@@ -66,8 +66,13 @@ _CURRENT_RUN: dict | None = None
 
 
 def auto_approve(p, threshold: float) -> bool:
-    """Eligibility per the auto-approve policy."""
-    if p.source not in ("propagation", "contract-check"):
+    """Eligibility per the auto-approve policy.
+
+    Only `contract-check` proposals (verified against the target app itself)
+    may be auto-approved here. Cross-app `propagation` proposals are unverified
+    hypotheses copied from a sibling app and must remain open for review.
+    """
+    if p.source != "contract-check":
         return False
     if p.status != "open":
         return False

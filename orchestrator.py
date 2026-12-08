@@ -800,9 +800,14 @@ def _maybe_propagate_landing(rec: landing.Landing | None, active_commits: list[d
     def _run() -> None:
         for t in contract_tasks:
             key = patterns.derive_key(t.rule_id, t.summary)
+            raw_summary = " ".join((t.summary or "").split())
+            if raw_summary and len(raw_summary) <= 100:
+                pat_title = raw_summary
+            else:
+                pat_title = f"Check {t.rule_id} (propagated from {rec.repo})"
             pat = patterns.get_or_create(patterns.Pattern(
                 key=key,
-                title=t.summary,
+                title=pat_title,
                 why=getattr(t, "detail", "") or t.summary,
                 suggested_change=t.summary,
                 contract_clause=t.rule_id,

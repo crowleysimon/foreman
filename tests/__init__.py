@@ -13,17 +13,59 @@ for _p in (str(_HERE.parent), str(_HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-# Telemetry is observational and must not litter the checkout: point every
-# test run's usage records at a throwaway directory of its own.
+# Mutable runtime state must never leak into the live checkout during tests:
+# point every module's state directory/file at a throwaway root by default.
 import tempfile  # noqa: E402
 
+import appstate  # noqa: E402
+import auto_answer  # noqa: E402
+import autoland_review  # noqa: E402
 import autopilot  # noqa: E402
+import batch  # noqa: E402
+import budget  # noqa: E402
+import critique  # noqa: E402
+import critique_review  # noqa: E402
+import factory  # noqa: E402
+import feature_map  # noqa: E402
+import fieldnotes  # noqa: E402
+import install  # noqa: E402
+import landing  # noqa: E402
 import model_pool  # noqa: E402
+import patterns  # noqa: E402
+import plans  # noqa: E402
+import probe  # noqa: E402
+import proposals  # noqa: E402
 import quota  # noqa: E402
+import registry  # noqa: E402
+import repair  # noqa: E402
+import summaries  # noqa: E402
 import usage  # noqa: E402
 
 _TEST_STATE_ROOT = pathlib.Path(tempfile.mkdtemp(prefix="foreman-state-tests-"))
-usage.USAGE_DIR = _TEST_STATE_ROOT / "usage"
-quota.STATE_PATH = _TEST_STATE_ROOT / "quota_state.json"
-model_pool.STATE_PATH = _TEST_STATE_ROOT / "model_pool_state.json"
+appstate.RUNS_DIR = _TEST_STATE_ROOT / "runs"
+appstate.DECISIONS_DIR = _TEST_STATE_ROOT / "decisions"
+auto_answer.AUTO_ANSWERS_DIR = _TEST_STATE_ROOT / "auto_answers"
+autoland_review.REVIEWS_DIR = _TEST_STATE_ROOT / "reviews"
 autopilot.AUTOPILOT_STATE_PATH = _TEST_STATE_ROOT / "autopilot_state.json"
+batch.BATCH_DIR = _TEST_STATE_ROOT / "batches"
+budget.BUDGET_DIR = _TEST_STATE_ROOT / "digests"
+budget.RUNS_DIR = _TEST_STATE_ROOT / "budget_runs"
+critique.CRITIQUE_DIR = _TEST_STATE_ROOT / "critiques"
+critique_review.CRITIQUE_REVIEWS_DIR = _TEST_STATE_ROOT / "critique_reviews"
+factory.FACTORY_DIR = _TEST_STATE_ROOT / "factory_runs"
+feature_map.FEATURE_MAPS_DIR = _TEST_STATE_ROOT / "feature_maps"
+fieldnotes.FIELD_NOTES_DIR = _TEST_STATE_ROOT / "field_notes"
+install.INSTALLS_DIR = _TEST_STATE_ROOT / "installs"
+landing.LANDINGS_DIR = _TEST_STATE_ROOT / "landings"
+landing.REVERTS_DIR = _TEST_STATE_ROOT / "reverts"
+model_pool.STATE_PATH = _TEST_STATE_ROOT / "model_pool_state.json"
+patterns.PATTERNS_DIR = _TEST_STATE_ROOT / "patterns"
+plans.STATE_DIR = _TEST_STATE_ROOT / "plans_state"
+probe.PROBES_DIR = _TEST_STATE_ROOT / "probes"
+proposals.PROPOSALS_DIR = _TEST_STATE_ROOT / "proposals"
+quota.STATE_PATH = _TEST_STATE_ROOT / "quota_state.json"
+registry.CONFIG_PATH = _TEST_STATE_ROOT / "foreman.json"
+repair.REPAIR_DIR = _TEST_STATE_ROOT / "repairs"
+summaries.SUMMARIES_DIR = _TEST_STATE_ROOT / "summaries"
+summaries.ANNOTATIONS_PATH = _TEST_STATE_ROOT / "annotations.json"
+usage.USAGE_DIR = _TEST_STATE_ROOT / "usage"

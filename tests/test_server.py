@@ -947,13 +947,22 @@ class DispatchRouteTest(LiveServerTestCase):
 
     def setUp(self):
         import shutil
-        for d in ("runs", "decisions", "queues", "batches", "dev"):
+        for d in ("runs", "decisions", "queues", "batches", "critiques", "proposals", "landings", "dev"):
             p = self.tmp / d
             if p.exists():
                 shutil.rmtree(p)
+        self._batch_dir = batch_mod.BATCH_DIR
+        self._runs_dir = appstate.RUNS_DIR
+        self._decisions_dir = appstate.DECISIONS_DIR
+        self._crit_dir = critique.CRITIQUE_DIR
+        self._prop_dir = proposals.PROPOSALS_DIR
+        self._land_dir = landing.LANDINGS_DIR
         batch_mod.BATCH_DIR = self.tmp / "batches"
         appstate.RUNS_DIR = self.tmp / "runs"
         appstate.DECISIONS_DIR = self.tmp / "decisions"
+        critique.CRITIQUE_DIR = self.tmp / "critiques"
+        proposals.PROPOSALS_DIR = self.tmp / "proposals"
+        landing.LANDINGS_DIR = self.tmp / "landings"
         sweep_state.QUEUE_DIR = self.tmp / "queues"
         sweep_state.FINDINGS_PATH = self.tmp / "findings.json"
         self._config = registry.CONFIG_PATH
@@ -981,6 +990,12 @@ class DispatchRouteTest(LiveServerTestCase):
         server.client = self._client
         self.fake.stop()
         registry.CONFIG_PATH = self._config
+        batch_mod.BATCH_DIR = self._batch_dir
+        appstate.RUNS_DIR = self._runs_dir
+        appstate.DECISIONS_DIR = self._decisions_dir
+        critique.CRITIQUE_DIR = self._crit_dir
+        proposals.PROPOSALS_DIR = self._prop_dir
+        landing.LANDINGS_DIR = self._land_dir
         from importlib import reload
         reload(sweep_state)
         reload(sweepbridge)
@@ -8720,6 +8735,8 @@ class AutopilotServerAndStaticTest(LiveServerTestCase):
         probe.PROBES_DIR = self.dir / "probes"
         self._crit = critique.CRITIQUE_DIR
         critique.CRITIQUE_DIR = self.dir / "critiques"
+        self._land = landing.LANDINGS_DIR
+        landing.LANDINGS_DIR = self.dir / "landings"
         self._runs = appstate.RUNS_DIR
         appstate.RUNS_DIR = self.dir / "runs"
         self._ap_state = autopilot.AUTOPILOT_STATE_PATH
@@ -8756,6 +8773,7 @@ class AutopilotServerAndStaticTest(LiveServerTestCase):
         proposals.PROPOSALS_DIR = self._proposals
         probe.PROBES_DIR = self._probes
         critique.CRITIQUE_DIR = self._crit
+        landing.LANDINGS_DIR = self._land
         appstate.RUNS_DIR = self._runs
         self.autopilot.AUTOPILOT_STATE_PATH = self._ap_state
         self.budget.RUNS_DIR = self._b_runs
