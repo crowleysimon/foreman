@@ -4,6 +4,10 @@
       "package": "com.crowleysimon.browser",
       "serial": "YOUR_DEVICE_SERIAL"
     },
+    "Calendar": {
+      "package": "com.crowleysimon.calendar",
+      "serial": "YOUR_DEVICE_SERIAL"
+    },
     "Clock": {
       "package": "com.crowleysimon.clock",
       "serial": "YOUR_DEVICE_SERIAL"

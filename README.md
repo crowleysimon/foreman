@@ -108,9 +108,10 @@ python3 -m unittest discover -s tests -t .
 
 ## Part of the keypad suite
 
-Foreman targets [`family-ui`](https://github.com/crowleysimon/family-ui) (including the shared [keypad-first engineering guidelines](https://github.com/crowleysimon/family-ui/blob/main/docs/guidelines.md)) and the twelve companion keypad Android apps:
+Foreman targets [`family-ui`](https://github.com/crowleysimon/family-ui) (including the shared [keypad-first engineering guidelines](https://github.com/crowleysimon/family-ui/blob/main/docs/guidelines.md)) and the thirteen companion keypad Android apps:
 
 - [Browser](https://github.com/crowleysimon/browser) — WebView browser with host ad-blocking & reader mode
+- [Calendar](https://github.com/crowleysimon/calendar) — System calendar with Agenda, Day, and Month views
 - [Clock](https://github.com/crowleysimon/clock) — Alarms, timers, and stopwatch
 - [Contacts](https://github.com/crowleysimon/contacts) — System address book with T9 search
 - [Files](https://github.com/crowleysimon/files) — Local file manager and document picker
