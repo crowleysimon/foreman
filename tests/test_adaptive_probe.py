@@ -139,3 +139,21 @@ def test_explore_driver_visits_tabs_menus_and_does_not_confirm_destructive_dialo
     assert drv.finished is True
     assert oob == 0
     assert set(labels) == {"home", "more", "settings", "confirm-delete", "tab2"}
+
+
+def test_settings_skips_inline_toggles_and_keeps_subscreens():
+    xml_before = """<?xml version='1.0' encoding='UTF-8' ?>
+    <hierarchy>
+      <node package="com.test.app" resource-id="screen-header" bounds="[0,56][640,127]">
+        <node package="com.test.app" text="Settings" bounds="[24,68][174,115]" />
+      </node>
+      <node package="com.test.app" text="1 Night mode: On" bounds="[16,142][600,184]" />
+      <node package="com.test.app" text="2 Licences" bounds="[16,214][600,256]" />
+    </hierarchy>"""
+    xml_after = xml_before.replace("1 Night mode: On", "1 Night mode: Off")
+    s1 = ap.parse_screen(xml_before, "com.test.app")
+    s2 = ap.parse_screen(xml_after, "com.test.app")
+    assert s1.signature == s2.signature
+    keys = [k for _, k in ap.plan_actions(s1, depth=1)]
+    assert ("1",) not in keys
+    assert ("2",) in keys

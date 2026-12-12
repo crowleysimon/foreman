@@ -250,7 +250,9 @@ def parse_screen(xml_text: str, target_pkg: str) -> ScreenState:
         sig_parts = ["PERM", body_texts[0] if body_texts else "perm"]
         label = "perm-dialog"
     else:
-        num_sig = ",".join(f"{d}:{lbl[:16]}" for d, lbl in numbered_items[:6])
+        num_sig = ",".join(
+            f"{d}:{lbl.split(':', 1)[0].strip()[:16]}" for d, lbl in numbered_items[:6]
+        )
         first_body = body_texts[0][:24] if body_texts else ""
         sig_parts = [
             top_pkg,
@@ -296,9 +298,13 @@ def plan_actions(state: ScreenState, *, depth: int) -> list[tuple[str, tuple[str
             actions.append((desc, keys))
 
     # 1. Numbered shortcuts (menus, actions, hubs, lists).
-    # Visit all 1..9 shortcuts at depth <= 1, or first 5 at deeper levels.
+    # On Settings screens, skip inline toggle/cycle rows ("Key: Value") and only
+    # press rows that navigate to subscreens/dialogs (e.g. "Licences", "About").
+    is_settings = state.header_title.strip().lower() == "settings"
     max_num = 9 if depth <= 1 else 5
     for digit, lbl in state.numbered_items[:max_num]:
+        if is_settings and ":" in lbl:
+            continue
         add(f"shortcut-{digit}-{_slug(lbl)}", (digit,))
 
     # 2. HintBar-advertised hardware keys.
@@ -345,6 +351,10 @@ class WalkctlDriver:
         )
 
     def init(self) -> ScreenState:
+        # Force-stop so Android launches cleanly on the app's true Home screen
+        # rather than resuming a stale back stack from an earlier run.
+        walkctl._adb_run(self.adb, self.serial, "shell", "am", "force-stop", self.pkg)
+        time.sleep(0.3)
         res = self._call(
             "init", "--out", str(self.out_dir), "--app", self.app,
             "--pkg", self.pkg, "--sha", self.sha,
