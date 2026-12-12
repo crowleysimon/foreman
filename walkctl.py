@@ -237,11 +237,11 @@ def cmd_read(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_press(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out)
+def press_keys(out_dir: Path, keys: list[str] | tuple[str, ...], *, delay: float = 0.45) -> str:
+    """Send hardware keyevents, log to keys.ndjson, and return the fresh UI XML."""
     st = _load_state(out_dir)
     codes: list[tuple[str, int]] = []
-    for k in args.keys:
+    for k in keys:
         key_norm = k.strip().lower()
         if key_norm not in KEY_ALIASES:
             valid = ", ".join(sorted(KEY_ALIASES))
@@ -260,11 +260,17 @@ def cmd_press(args: argparse.Namespace) -> int:
                 "repeatCount": 0,
                 "route": "Probe",
             }) + "\n")
-            if args.delay > 0:
-                time.sleep(args.delay)
+            if delay > 0:
+                time.sleep(delay)
 
     _save_state(out_dir, st)
-    xml = _dump_xml(st["adb"], st["serial"])
+    return _dump_xml(st["adb"], st["serial"])
+
+
+def cmd_press(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out)
+    st = _load_state(out_dir)
+    xml = press_keys(out_dir, args.keys, delay=args.delay)
     print(f"pressed {' '.join(args.keys)}")
     print(summarize_xml(xml, st["pkg"]))
     return 0

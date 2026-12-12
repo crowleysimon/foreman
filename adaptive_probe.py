@@ -43,8 +43,8 @@ _DESTRUCTIVE_RE = re.compile(
 )
 
 # Max bounds for a single app probe so a run stays predictable.
-DEFAULT_MAX_STATES = 22
-DEFAULT_MAX_DEPTH = 3
+DEFAULT_MAX_STATES = 60
+DEFAULT_MAX_DEPTH = 5
 DEFAULT_MAX_SECONDS = 300.0
 
 
@@ -369,8 +369,8 @@ class WalkctlDriver:
         return parse_screen(xml, self.pkg)
 
     def press(self, *keys: str) -> ScreenState:
-        self._call("press", "--out", str(self.out_dir), *keys)
-        return self.read()
+        xml = walkctl.press_keys(self.out_dir, keys)
+        return parse_screen(xml, self.pkg)
 
     def capture(self, label: str, note: str, *, dark: bool = True) -> None:
         args = ["capture", "--out", str(self.out_dir), label, "--note", note]
