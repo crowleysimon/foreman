@@ -260,6 +260,25 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     return 0 if rep.passed else 1
 
 
+def cmd_adaptive_probe(args: argparse.Namespace) -> int:
+    """Run live-UI-driven route-complete keypad probe(s) via walkctl."""
+    import adaptive_probe
+    argv = ["--serial", args.serial, "--adb", args.adb,
+            "--max-states", str(args.max_states),
+            "--max-depth", str(args.max_depth),
+            "--max-seconds", str(args.max_seconds)]
+    if args.no_dark:
+        argv.append("--no-dark")
+    if args.all:
+        argv.append("--all")
+    elif args.app:
+        argv.extend(["--app", args.app])
+    else:
+        print("error: specify --app <name> or --all", file=sys.stderr)
+        return 1
+    return adaptive_probe.main(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="foreman")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -365,6 +384,18 @@ def main(argv: list[str] | None = None) -> int:
     fz.add_argument("--adb", default=appstate.ADB_DEFAULT)
     fz.add_argument("--serial", default=EMULATOR_SERIAL)
     fz.set_defaults(fn=cmd_fuzz)
+
+    ap = sub.add_parser("adaptive-probe",
+                        help="run live-UI-driven route-complete keypad probe(s)")
+    ap.add_argument("--app", default="", help="registered app name")
+    ap.add_argument("--all", action="store_true", help="probe all registered apps")
+    ap.add_argument("--serial", default=EMULATOR_SERIAL)
+    ap.add_argument("--adb", default=appstate.ADB_DEFAULT)
+    ap.add_argument("--max-states", type=int, default=22)
+    ap.add_argument("--max-depth", type=int, default=3)
+    ap.add_argument("--max-seconds", type=float, default=150.0)
+    ap.add_argument("--no-dark", action="store_true")
+    ap.set_defaults(fn=cmd_adaptive_probe)
 
     args = p.parse_args(argv)
     return args.fn(args)
