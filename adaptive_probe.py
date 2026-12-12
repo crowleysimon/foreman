@@ -45,7 +45,7 @@ _DESTRUCTIVE_RE = re.compile(
 # Max bounds for a single app probe so a run stays predictable.
 DEFAULT_MAX_STATES = 22
 DEFAULT_MAX_DEPTH = 3
-DEFAULT_MAX_SECONDS = 150.0
+DEFAULT_MAX_SECONDS = 300.0
 
 
 @dataclass(frozen=True)

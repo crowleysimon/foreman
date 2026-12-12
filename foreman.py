@@ -393,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--adb", default=appstate.ADB_DEFAULT)
     ap.add_argument("--max-states", type=int, default=22)
     ap.add_argument("--max-depth", type=int, default=3)
-    ap.add_argument("--max-seconds", type=float, default=150.0)
+    ap.add_argument("--max-seconds", type=float, default=300.0)
     ap.add_argument("--no-dark", action="store_true")
     ap.set_defaults(fn=cmd_adaptive_probe)
 
