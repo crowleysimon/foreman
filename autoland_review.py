@@ -124,7 +124,13 @@ Audit the diff and screenshots against the task specification and `family/guidel
    exceptions, copy-pasted duplicate abstractions, shotgun-surgery hacks across
    unrelated files, unsafe casts, or dead code added only to appease tests).
    Also check any static maintainability warnings reported in the Tier 3
-   checker summary above.
+   checker summary above, plus CI flake hazards: non-atomic `MutableStateFlow`
+   updates (`_state.value = _state.value.copy(...)` instead of `_state.update`),
+   `runTest` awaiting real `Dispatchers.IO`/DataStore/`ContentObserver` work
+   instead of `runBlocking` + `withTimeout`, unshared
+   `FamilyPreferencesClient.observe()` in multi-collector Robolectric tests, and
+   Compose flow tests that only await a screen title instead of the first loaded
+   Room/Flow row before sending list keys or clicks.
 2. Set `"verdict": "significant"` ONLY if the branch cuts or contradicts explicit
    user-visible scope from the specification, changes global hardware key roles
    (`Call`, `*`, `#`), or introduces unexpected external network/privacy behaviour.

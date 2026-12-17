@@ -9,6 +9,10 @@ LLM review tiers run:
 - `room-migration-missing`: Room `@Database(version = N)` bump without a `Migration`/`AutoMigration` and migration test.
 - `excessive-force-unwrap`: 4+ newly added `!!` operators in a single prod Kotlin file.
 - `god-function`: newly added prod function exceeding complexity/length ceilings.
+- `non-atomic-stateflow-copy`: `x.value = x.value.copy(...)` in prod Kotlin code (use `.update { ... }`).
+- `unshared-family-prefs-observe`: unshared `FamilyPreferencesClient.observe(...)` in tests with `SettingsStore`/`SettingsViewModel`.
+- `run-test-with-real-io`: `runTest` mixed with real `Dispatchers.IO`/DataStore/`FamilyPreferencesClient.observe` in tests (warning).
+- `title-only-await-before-action`: key/click action right after `openBookmarks()`/`openHistory()` or `awaitText(str(R.string.*_title))` without awaiting a loaded row (warning).
 
 Blockers fail the Tier 2 gate so `repair.py` fixes them autonomously on
 `foreman/work`; warnings are passed forward as context to Tier 4 review.
@@ -48,6 +52,28 @@ _RAW_CLICKABLE_RE = re.compile(r"\.(?:combined)?clickable\s*(?:\(|\{)")
 _KEYPAD_FOCUS_HINT_RE = re.compile(r"\b(?:focusable|onKeyEvent|onPreviewKeyEvent|focusRequester|Family[A-Z]\w*)\b")
 _UI_DB_IMPORT_RE = re.compile(r"^\s*import\s+(?:androidx\.room\.|android\.database\.|[\w.]+\.data\.db\.|[\w.]*Dao\b)")
 _VM_UI_IMPORT_RE = re.compile(r"^\s*import\s+(?:androidx\.compose\.ui\.|androidx\.compose\.material|android\.app\.Activity\b|android\.view\.View\b)")
+_NON_ATOMIC_STATEFLOW_COPY_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\s*\.\s*value\s*=\s*\1\s*\.\s*value\s*\.\s*copy\s*\("
+)
+_FAMILY_PREFS_OBSERVE_RE = re.compile(r"\bFamilyPreferencesClient\s*\.\s*observe\s*\(")
+_FAMILY_PREFS_FIRST_RE = re.compile(
+    r"\bFamilyPreferencesClient\s*\.\s*observe\s*\([^)]*\)\s*\.\s*first\s*\("
+)
+_FLOW_SHARE_RE = re.compile(r"\.\s*(?:shareIn|stateIn)\s*\(")
+_SETTINGS_CONSUMER_RE = re.compile(r"\b(?:SettingsStore|SettingsViewModel)\b")
+_RUN_TEST_RE = re.compile(r"\brunTest\s*(?:\(|\{)")
+_REAL_IO_IN_TEST_RE = re.compile(
+    r"\b(?:Dispatchers\.IO|FamilyPreferencesClient\s*\.\s*observe|PreferenceDataStoreFactory)\b"
+)
+_TITLE_ONLY_AWAIT_RE = re.compile(
+    r"\b(?:openBookmarks|openHistory)\s*\(\s*\)"
+    r"|\bawaitText\s*\(\s*str\s*\(\s*R\.string\.[A-Za-z_]\w*_title\s*\)\s*\)"
+)
+_IMMEDIATE_LIST_ACTION_RE = re.compile(
+    r"\b(?:key|held|press)\s*\("
+    r"|\.\s*(?:performClick|performKeyInput)\s*(?:\(|\{)"
+)
+_GLOBAL_NAV_KEY_RE = re.compile(r"\bKEYCODE_(?:CALL|BACK)\b")
 
 FORCE_UNWRAP_BLOCKER_THRESHOLD = 4
 GOD_FUNC_WARN_LINES = 120
@@ -343,6 +369,12 @@ def check_diff(diff_text: str, files_changed: Sequence[str] = ()) -> SlopReport:
         if not _is_code_path(path):
             continue
         if _is_test_path(path):
+            first_observe_line = 0
+            first_run_test_line = 0
+            has_share = False
+            has_settings_consumer = False
+            has_real_io = False
+            is_kt = path.lower().endswith(".kt")
             for lineno, line in fd.added:
                 cleaned = _strip_comments_and_strings(line)
                 if _DISABLED_TEST_RE.search(cleaned):
@@ -353,6 +385,59 @@ def check_diff(diff_text: str, files_changed: Sequence[str] = ()) -> SlopReport:
                         line=lineno,
                         summary=f"Disabled or vacuous test construct added: `{line.strip()[:80]}`",
                     ))
+                if not is_kt:
+                    continue
+                if (
+                    not first_observe_line
+                    and _FAMILY_PREFS_OBSERVE_RE.search(cleaned)
+                    and not _FAMILY_PREFS_FIRST_RE.search(cleaned)
+                ):
+                    first_observe_line = lineno
+                if _FLOW_SHARE_RE.search(cleaned):
+                    has_share = True
+                if _SETTINGS_CONSUMER_RE.search(cleaned):
+                    has_settings_consumer = True
+                if not first_run_test_line and _RUN_TEST_RE.search(cleaned):
+                    first_run_test_line = lineno
+                if _REAL_IO_IN_TEST_RE.search(cleaned):
+                    has_real_io = True
+            if is_kt and first_observe_line and has_settings_consumer and not has_share:
+                findings.append(SlopFinding(
+                    rule_id="unshared-family-prefs-observe",
+                    severity="blocker",
+                    file=path,
+                    line=first_observe_line,
+                    summary="Cold `FamilyPreferencesClient.observe()` with `SettingsStore`/`SettingsViewModel` races on Robolectric's `ShadowContentResolver`; wrap with `.shareIn(scope, SharingStarted.Eagerly, replay = 1)` or inject a fake flow",
+                ))
+            if is_kt and first_run_test_line and has_real_io:
+                findings.append(SlopFinding(
+                    rule_id="run-test-with-real-io",
+                    severity="warning",
+                    file=path,
+                    line=first_run_test_line,
+                    summary="Mixing `runTest` virtual time with real `Dispatchers.IO`/DataStore/`FamilyPreferencesClient.observe` causes flakes on slow CI runners; use `runBlocking` with `withTimeout(...)` or inject a `TestDispatcher`",
+                ))
+            if is_kt:
+                for hunk in fd.hunks:
+                    prev_cleaned = ""
+                    for lineno, line in hunk:
+                        cleaned = _strip_comments_and_strings(line).strip()
+                        if not cleaned:
+                            continue
+                        if (
+                            prev_cleaned
+                            and _TITLE_ONLY_AWAIT_RE.search(prev_cleaned)
+                            and _IMMEDIATE_LIST_ACTION_RE.search(cleaned)
+                            and not _GLOBAL_NAV_KEY_RE.search(cleaned)
+                        ):
+                            findings.append(SlopFinding(
+                                rule_id="title-only-await-before-action",
+                                severity="warning",
+                                file=path,
+                                line=lineno,
+                                summary="Action immediately after a screen-title wait or `openBookmarks()`/`openHistory()` can race Room/Flow loading on slow CI runners; await the first expected data row first",
+                            ))
+                        prev_cleaned = cleaned
             continue
 
         # Production code checks
@@ -421,6 +506,14 @@ def check_diff(diff_text: str, files_changed: Sequence[str] = ()) -> SlopReport:
                         file=path,
                         line=lineno,
                         summary="ViewModel must not import Compose UI or Activity/View types; keep ViewModels pure Kotlin and JVM-testable",
+                    ))
+                if _NON_ATOMIC_STATEFLOW_COPY_RE.search(cleaned):
+                    findings.append(SlopFinding(
+                        rule_id="non-atomic-stateflow-copy",
+                        severity="blocker",
+                        file=path,
+                        line=lineno,
+                        summary="Non-atomic StateFlow read-modify-write (`x.value = x.value.copy(...)`); use `x.update { it.copy(...) }` to avoid losing concurrent updates",
                     ))
                 if is_ui_file and not first_clickable_line and _RAW_CLICKABLE_RE.search(cleaned):
                     first_clickable_line = lineno

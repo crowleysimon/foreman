@@ -196,6 +196,83 @@ class SlopLintTest(unittest.TestCase):
         self.assertIn("workaround-comment", warning_rules)
         self.assertIn("touch-only-clickable", warning_rules)
 
+    def test_non_atomic_stateflow_copy_is_blocker(self):
+        diff = _make_diff(
+            "app/src/main/java/com/example/SettingsViewModel.kt",
+            [
+                "private fun markDone() {",
+                "    _state.value = _state.value.copy(done = true)",
+                "}",
+            ],
+        )
+        rep = slop_lint.check_diff(diff)
+        self.assertFalse(rep.passed)
+        self.assertEqual([f.rule_id for f in rep.blockers], ["non-atomic-stateflow-copy"])
+
+        safe = _make_diff(
+            "app/src/main/java/com/example/SettingsViewModel.kt",
+            [
+                "private fun markDone() {",
+                "    _state.update { it.copy(done = true) }",
+                "}",
+            ],
+        )
+        self.assertTrue(slop_lint.check_diff(safe).passed)
+
+    def test_unshared_family_prefs_observe_in_test_is_blocker(self):
+        diff = _make_diff(
+            "app/src/test/java/com/example/FamilyPreferencesIntegrationTest.kt",
+            [
+                "val store = SettingsStore(",
+                "    prefs = dataStore,",
+                "    familyPreferences = FamilyPreferencesClient.observe(context),",
+                ")",
+            ],
+        )
+        rep = slop_lint.check_diff(diff)
+        self.assertFalse(rep.passed)
+        self.assertEqual([f.rule_id for f in rep.blockers], ["unshared-family-prefs-observe"])
+
+        shared = _make_diff(
+            "app/src/test/java/com/example/FamilyPreferencesIntegrationTest.kt",
+            [
+                "val store = SettingsStore(",
+                "    prefs = dataStore,",
+                "    familyPreferences = FamilyPreferencesClient.observe(context)",
+                "        .shareIn(scope, SharingStarted.Eagerly, replay = 1),",
+                ")",
+            ],
+        )
+        self.assertTrue(slop_lint.check_diff(shared).passed)
+
+    def test_run_test_with_real_io_and_title_only_await_warn(self):
+        diff = (
+            _make_diff(
+                "app/src/test/java/com/example/OpmlViewModelTest.kt",
+                [
+                    "fun retry() = runTest {",
+                    "    val scope = CoroutineScope(Dispatchers.IO)",
+                    "}",
+                ],
+            )
+            + _make_diff(
+                "app/src/test/java/com/example/BookmarksFlowTest.kt",
+                [
+                    "fun openFirst() {",
+                    "    openBookmarks()",
+                    "    key(KeyEvent.KEYCODE_DPAD_CENTER)",
+                    "    openHistory()",
+                    "    key(KeyEvent.KEYCODE_BACK)",
+                    "}",
+                ],
+            )
+        )
+        rep = slop_lint.check_diff(diff)
+        self.assertTrue(rep.passed)
+        warning_rules = [f.rule_id for f in rep.warnings]
+        self.assertEqual(warning_rules.count("run-test-with-real-io"), 1)
+        self.assertEqual(warning_rules.count("title-only-await-before-action"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
