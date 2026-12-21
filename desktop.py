@@ -6,6 +6,7 @@ lifecycle can be tested without a display or PyGObject.
 """
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 APP_ID = "io.github.crowleysimon.Foreman"
 HOST_DEFAULT = "127.0.0.1"
@@ -204,3 +206,170 @@ class ManagedServer:
                 except subprocess.TimeoutExpired:
                     pass
         self._close_log()
+
+
+SYSTEM_PYTHON = "/usr/bin/python3"
+
+
+def _has_gtk() -> bool:
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("WebKit", "6.0")
+        from gi.repository import Gtk, WebKit  # noqa: F401
+        return True
+    except (ImportError, ValueError):
+        return False
+
+
+def _reexec_with_system_python(host: str, port: int) -> None:
+    system = Path(SYSTEM_PYTHON)
+    if (os.environ.get("FOREMAN_APP_REEXEC") != "1"
+            and system.exists()
+            and system.resolve() != Path(sys.executable).resolve()):
+        env = dict(os.environ, FOREMAN_APP_REEXEC="1")
+        argv = [str(system), str(FOREMAN_PY), "app",
+                "--host", host, "--port", str(port)]
+        os.execve(str(system), argv, env)
+    raise DesktopError(
+        "GTK4 + WebKitGTK 6 (PyGObject) is required for the desktop window. "
+        "Install python-gobject, gtk4 and webkitgtk-6.0, or run with "
+        f"{SYSTEM_PYTHON}.")
+
+
+def run_app(host: str = HOST_DEFAULT, port: int = PORT_DEFAULT) -> int:
+    """Open the workbench in a native window, owning a server if needed."""
+    if not _has_gtk():
+        _reexec_with_system_python(host, port)
+
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import Gio, GLib, Gtk, WebKit
+
+    app = Gtk.Application(application_id=APP_ID)
+    state: dict = {"window": None, "server": None}
+    popups: list[Gtk.Window] = []
+
+    def stop_owned() -> None:
+        server = state["server"]
+        state["server"] = None
+        if server is not None:
+            server.stop()
+
+    def show_error(message: str) -> None:
+        win = Gtk.ApplicationWindow(application=app)
+        win.set_title("Foreman")
+        win.set_default_size(680, 380)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(20)
+        box.set_margin_bottom(20)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+        heading = Gtk.Label(label="Foreman could not start")
+        heading.add_css_class("title-2")
+        heading.set_xalign(0.0)
+        detail = Gtk.Label(label=message)
+        detail.set_selectable(True)
+        detail.set_wrap(True)
+        detail.set_xalign(0.0)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+        scroller.set_child(detail)
+        box.append(heading)
+        box.append(scroller)
+        win.set_child(box)
+        win.present()
+        state["window"] = win
+
+    def on_activate(_app) -> None:
+        if state["window"] is not None:
+            state["window"].present()
+            return
+        plan = plan_launch(host, port)
+        if plan.spawn:
+            server = ManagedServer(host, plan.port)
+            state["server"] = server
+            try:
+                server.start()
+            except DesktopError as exc:
+                stop_owned()
+                show_error(str(exc))
+                return
+
+        window = Gtk.ApplicationWindow(application=app)
+        window.set_title("Foreman")
+        window.set_default_size(1320, 880)
+        window.set_icon_name("foreman")
+        view = WebKit.WebView()
+
+        def on_title(*_args) -> None:
+            title = view.get_title()
+            if title:
+                window.set_title(title)
+
+        view.connect("notify::title", on_title)
+        parts = urlsplit(plan.url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+
+        def on_decide_policy(_view, decision, decision_type):
+            if decision_type != WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+                return False
+            nav = decision.get_navigation_action()
+            uri = nav.get_request().get_uri()
+            if not uri or uri == origin or uri.startswith(origin + "/"):
+                return False
+            if not uri.startswith(("http://", "https://", "mailto:")):
+                return False
+            decision.ignore()
+            try:
+                Gio.AppInfo.launch_default_for_uri(uri, None)
+            except GLib.Error:
+                pass
+            return True
+
+        view.connect("decide-policy", on_decide_policy)
+
+        def on_create(_view, _nav):
+            popup_view = WebKit.WebView()
+            popup = Gtk.ApplicationWindow(application=app)
+            popup.set_title("Foreman")
+            popup.set_default_size(960, 720)
+            popup.set_child(popup_view)
+            popups.append(popup)
+
+            def on_popup_close(*_args):
+                if popup in popups:
+                    popups.remove(popup)
+                return False
+
+            popup.connect("close-request", on_popup_close)
+            popup.present()
+            return popup_view
+
+        view.connect("create", on_create)
+        view.load_uri(plan.url)
+
+        def on_close(*_args):
+            stop_owned()
+            for popup in list(popups):
+                popup.close()
+            state["window"] = None
+            return False
+
+        window.connect("close-request", on_close)
+        state["window"] = window
+        window.set_child(view)
+        window.present()
+        on_title()
+
+    def quit_on_signal(*_args) -> bool:
+        app.quit()
+        return True
+
+    app.connect("activate", on_activate)
+    app.connect("shutdown", lambda *_: stop_owned())
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit_on_signal)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_on_signal)
+    atexit.register(stop_owned)
+    return int(app.run([]))

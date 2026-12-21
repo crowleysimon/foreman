@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import socket
@@ -195,6 +196,29 @@ class ManagedServerTest(unittest.TestCase):
             self.assertIn("did not become ready", str(ctx.exception))
             self.assertIsNotNone(srv._proc)
             self.assertIsNotNone(srv._proc.poll())
+
+
+class CliWiringTest(unittest.TestCase):
+    def test_app_subcommand_delegates_host_and_port_to_desktop(self):
+        import desktop
+        import foreman
+
+        seen = {}
+
+        def fake_run_app(host, port):
+            seen["host"] = host
+            seen["port"] = port
+            return 0
+
+        with patch.object(desktop, "run_app", fake_run_app):
+            rc = foreman.main(["app", "--port", "9999"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, {"host": "127.0.0.1", "port": 9999})
+
+    def test_icon_asset_is_svg(self):
+        import desktop
+
+        self.assertIn("<svg", desktop.ICON_SOURCE.read_text(encoding="utf-8"))
 
 
 FAKE_SERVER = """

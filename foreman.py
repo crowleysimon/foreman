@@ -94,6 +94,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_app(args: argparse.Namespace) -> int:
+    import desktop
+
+    return desktop.run_app(host=args.host, port=args.port)
+
+
 def cmd_assemble(args: argparse.Namespace) -> int:
     """Assemble raw recorded artifacts into a validated run bundle."""
     from capture import Recorder, load_keymap
@@ -310,6 +316,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="send every probe to this device (e.g. emulator-5554) "
                         "instead of the registry's handset")
     s.set_defaults(fn=cmd_serve)
+
+    ap = sub.add_parser("app", help="run Foreman in a desktop window")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8766)
+    ap.set_defaults(fn=cmd_app)
 
     br = sub.add_parser("brief", help="print a task's brief, ready to paste")
     br.add_argument("--repo", required=True)
