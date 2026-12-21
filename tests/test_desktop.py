@@ -221,6 +221,69 @@ class CliWiringTest(unittest.TestCase):
         self.assertIn("<svg", desktop.ICON_SOURCE.read_text(encoding="utf-8"))
 
 
+class DesktopEntryTest(unittest.TestCase):
+    def test_entry_launches_the_absolute_foreman_py_with_app(self):
+        import desktop
+
+        foreman_py = Path("/home/simon/Development/foreman/foreman.py")
+        text = desktop.desktop_entry_text("/usr/bin/python3", foreman_py)
+        self.assertIn("[Desktop Entry]", text)
+        self.assertIn("Type=Application", text)
+        self.assertIn("Name=Foreman", text)
+        self.assertIn(f"Exec=/usr/bin/python3 {foreman_py} app", text)
+        self.assertIn("Icon=foreman", text)
+        self.assertIn("Terminal=false", text)
+        self.assertIn(f"StartupWMClass={desktop.APP_ID}", text)
+
+    def test_entry_quotes_paths_with_spaces(self):
+        import desktop
+
+        text = desktop.desktop_entry_text(
+            "/usr/bin/python3", Path("/tmp/my apps/foreman.py"))
+        self.assertIn('Exec=/usr/bin/python3 "/tmp/my apps/foreman.py" app',
+                      text)
+
+    def test_install_writes_entry_and_icon_under_xdg_data_home(self):
+        import desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_home = Path(tmp)
+            with patch.dict(os.environ, {"XDG_DATA_HOME": str(data_home)}):
+                entry, icon = desktop.install_desktop_entry(
+                    python="/usr/bin/python3")
+            self.assertEqual(entry, data_home / "applications" / "foreman.desktop")
+            self.assertEqual(
+                icon,
+                data_home / "icons" / "hicolor" / "scalable" / "apps" / "foreman.svg")
+            text = entry.read_text(encoding="utf-8")
+            self.assertIn(str(desktop.FOREMAN_PY), text)
+            self.assertIn("foreman.py app", text)
+            self.assertEqual(icon.read_bytes(), desktop.ICON_SOURCE.read_bytes())
+
+    def test_desktop_python_is_an_existing_interpreter(self):
+        import desktop
+
+        self.assertTrue(Path(desktop.desktop_python()).exists())
+
+
+class InstallDesktopCliTest(unittest.TestCase):
+    def test_install_desktop_subcommand_installs_and_reports_paths(self):
+        import desktop
+        import foreman
+
+        entry = Path("/tmp/foreman.desktop")
+        icon = Path("/tmp/foreman.svg")
+        with patch.object(desktop, "install_desktop_entry",
+                          return_value=(entry, icon)) as install:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = foreman.main(["install-desktop"])
+        self.assertEqual(rc, 0)
+        install.assert_called_once_with()
+        self.assertIn(str(entry), out.getvalue())
+        self.assertIn(str(icon), out.getvalue())
+
+
 FAKE_SERVER = """
 import json, os, subprocess, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

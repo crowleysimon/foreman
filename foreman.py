@@ -100,6 +100,15 @@ def cmd_app(args: argparse.Namespace) -> int:
     return desktop.run_app(host=args.host, port=args.port)
 
 
+def cmd_install_desktop(_args: argparse.Namespace) -> int:
+    import desktop
+
+    entry, icon = desktop.install_desktop_entry()
+    print(f"installed {entry}")
+    print(f"installed {icon}")
+    return 0
+
+
 def cmd_assemble(args: argparse.Namespace) -> int:
     """Assemble raw recorded artifacts into a validated run bundle."""
     from capture import Recorder, load_keymap
@@ -321,6 +330,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8766)
     ap.set_defaults(fn=cmd_app)
+
+    inst = sub.add_parser("install-desktop",
+                          help="install the Foreman desktop entry and icon")
+    inst.set_defaults(fn=cmd_install_desktop)
 
     br = sub.add_parser("brief", help="print a task's brief, ready to paste")
     br.add_argument("--repo", required=True)

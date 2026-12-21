@@ -10,6 +10,7 @@ import atexit
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -235,6 +236,59 @@ def _reexec_with_system_python(host: str, port: int) -> None:
         "GTK4 + WebKitGTK 6 (PyGObject) is required for the desktop window. "
         "Install python-gobject, gtk4 and webkitgtk-6.0, or run with "
         f"{SYSTEM_PYTHON}.")
+
+
+def desktop_python() -> str:
+    system = Path(SYSTEM_PYTHON)
+    return str(system) if system.exists() else sys.executable
+
+
+_SAFE_EXEC_ARG = re.compile(r"[A-Za-z0-9_./+=:@-]+")
+
+
+def _exec_arg(value: str) -> str:
+    """Quote one Exec argument per the Desktop Entry spec."""
+    if _SAFE_EXEC_ARG.fullmatch(value):
+        return value
+    escaped = (value.replace("\\", "\\\\")
+               .replace('"', '\\"')
+               .replace("`", "\\`")
+               .replace("$", "\\$")
+               .replace("%", "%%"))
+    return f'"{escaped}"'
+
+
+def desktop_entry_text(python: str, foreman_py: Path) -> str:
+    exec_line = f"{_exec_arg(python)} {_exec_arg(str(foreman_py))} app"
+    return "\n".join([
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Foreman",
+        "Comment=Autonomous QA, visual review, and gated auto-landing workbench",
+        f"Exec={exec_line}",
+        "Icon=foreman",
+        "Terminal=false",
+        "Categories=Development;Utility;",
+        f"StartupWMClass={APP_ID}",
+        "",
+    ])
+
+
+def install_desktop_entry(data_home: Path | None = None,
+                          python: str | None = None) -> tuple[Path, Path]:
+    if data_home is None:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        data_home = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    else:
+        data_home = Path(data_home)
+    entry = data_home / "applications" / "foreman.desktop"
+    icon = data_home / "icons" / "hicolor" / "scalable" / "apps" / "foreman.svg"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    icon.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_text(desktop_entry_text(python or desktop_python(), FOREMAN_PY),
+                     encoding="utf-8")
+    icon.write_bytes(ICON_SOURCE.read_bytes())
+    return entry, icon
 
 
 def run_app(host: str = HOST_DEFAULT, port: int = PORT_DEFAULT) -> int:

@@ -57,6 +57,15 @@ Foreman runs on the Python 3.12+ standard library with zero third-party runtime 
 
    Open `http://127.0.0.1:8766`.
 
+   Or run it as a desktop app (GTK4 + WebKitGTK) that starts the server with its window and stops it when the window closes:
+
+   ```bash
+   python3 foreman.py app
+   python3 foreman.py install-desktop   # add Foreman to the app menu
+   ```
+
+   Closing the desktop window stops the server and its orchestration; use `serve` for a headless server.
+
 3. **Optional — Android emulator & Traditional T9 setup:**
 
    Follow [vendor/README.md](vendor/README.md) to download `tt9-v64.0.apk` (GPLv3) and verify its SHA-256, then prepare your `F25` AVD:
@@ -83,6 +92,8 @@ Useful CLI subcommands in `foreman.py`:
 
 ```bash
 python3 foreman.py serve [--host 127.0.0.1] [--port 8766] [--probe-serial SERIAL]
+python3 foreman.py app [--host 127.0.0.1] [--port 8766]
+python3 foreman.py install-desktop
 python3 foreman.py roam --app Clock --app-root ~/Development/Clock --pkg com.crowleysimon.clock --activity .MainActivity --out runs/walk-1
 python3 foreman.py brief --repo Clock --task Clock:review:abcd
 python3 foreman.py prove --repo Clock --app-root ~/Development/Clock --task Clock:review:abcd
