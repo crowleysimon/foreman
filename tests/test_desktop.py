@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import socket
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 FOREMAN_STATUS = {
     "opencode": "up",
@@ -117,3 +120,116 @@ class LaunchPlanTest(unittest.TestCase):
         self.assertIn("-u", cmd)
         self.assertEqual(Path(cmd[2]).resolve(), Path(desktop.__file__).with_name("foreman.py").resolve())
         self.assertEqual(cmd[3:], ["serve", "--host", "127.0.0.1", "--port", "9999"])
+
+
+class ManagedServerTest(unittest.TestCase):
+    def test_default_command_is_foreman_serve(self):
+        import desktop
+
+        srv = desktop.ManagedServer("127.0.0.1", 8766, python="/usr/bin/python3")
+        self.assertEqual(
+            srv.command,
+            desktop.serve_command("/usr/bin/python3", "127.0.0.1", 8766))
+
+    def test_default_log_path_honours_xdg_state_home(self):
+        import desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+                self.assertEqual(desktop.default_log_path(),
+                                 Path(tmp) / "foreman" / "desktop.log")
+
+    def test_starts_waits_and_stops_the_whole_process_group(self):
+        import desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = tmp_path / "fake_server.py"
+            script.write_text(FAKE_SERVER, encoding="utf-8")
+            pids = tmp_path / "pids"
+            log = tmp_path / "logs" / "desktop.log"
+            port = unused_port()
+            cmd = [sys.executable, "-u", str(script),
+                   "--host", "127.0.0.1", "--port", str(port),
+                   "--pidfile", str(pids)]
+            srv = desktop.ManagedServer("127.0.0.1", port, command=cmd,
+                                        log_path=log)
+            url = srv.start(timeout=10)
+            self.assertEqual(url, f"http://127.0.0.1:{port}/")
+            self.assertTrue(desktop.is_foreman_running("127.0.0.1", port))
+            server_pid, child_pid = map(int, pids.read_text().split())
+            self.assertIn("fake foreman started", log.read_text())
+
+            srv.stop()
+            self.assertTrue(wait_gone(server_pid), "server process survived stop")
+            self.assertTrue(wait_gone(child_pid), "server child survived stop")
+            self.assertFalse(desktop.port_in_use("127.0.0.1", port))
+            srv.stop()  # idempotent
+
+    def test_early_exit_reports_the_child_output(self):
+        import desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "desktop.log"
+            srv = desktop.ManagedServer(
+                "127.0.0.1", unused_port(),
+                command=[sys.executable, "-u", "-c",
+                         "import sys; print('boom: bad config'); sys.exit(3)"],
+                log_path=log)
+            with self.assertRaises(desktop.DesktopError) as ctx:
+                srv.start(timeout=5)
+            self.assertIn("boom: bad config", str(ctx.exception))
+            self.assertIn("boom: bad config", log.read_text())
+
+    def test_timeout_kills_the_server_and_reports_it(self):
+        import desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = desktop.ManagedServer(
+                "127.0.0.1", unused_port(),
+                command=[sys.executable, "-u", "-c",
+                         "import time; time.sleep(60)"],
+                log_path=Path(tmp) / "desktop.log")
+            with self.assertRaises(desktop.DesktopError) as ctx:
+                srv.start(timeout=0.4)
+            self.assertIn("did not become ready", str(ctx.exception))
+            self.assertIsNotNone(srv._proc)
+            self.assertIsNotNone(srv._proc.poll())
+
+
+FAKE_SERVER = """
+import json, os, subprocess, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+args = sys.argv[1:]
+host = args[args.index("--host") + 1]
+port = int(args[args.index("--port") + 1])
+pidfile = args[args.index("--pidfile") + 1]
+child = subprocess.Popen(["sleep", "60"])
+with open(pidfile, "w") as f:
+    f.write(f"{os.getpid()} {child.pid}\\n")
+print("fake foreman started", flush=True)
+payload = json.dumps({"opencode": "up", "max_concurrent": 1, "states": {}}).encode()
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/api/status":
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+    def log_message(self, fmt, *args):
+        pass
+ThreadingHTTPServer((host, port), H).serve_forever()
+"""
+
+
+def wait_gone(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False

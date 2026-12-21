@@ -88,3 +88,119 @@ def plan_launch(host: str, port: int) -> LaunchPlan:
 def serve_command(python: str, host: str, port: int) -> list[str]:
     return [python, "-u", str(FOREMAN_PY), "serve",
             "--host", host, "--port", str(port)]
+
+
+def default_log_path() -> Path:
+    state = os.environ.get("XDG_STATE_HOME")
+    root = Path(state) if state else Path.home() / ".local" / "state"
+    return root / "foreman" / "desktop.log"
+
+
+def _process_group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class ManagedServer:
+    """A Foreman server child owned by the desktop window.
+
+    Runs in its own session so stopping it also stops anything the server
+    spawned (Gradle, adb, helper scripts) via its process group.
+    """
+
+    def __init__(self, host: str, port: int,
+                 command: list[str] | None = None,
+                 log_path: Path | None = None,
+                 python: str | None = None) -> None:
+        self.host = host
+        self.port = port
+        self.url = _url(host, port)
+        self.python = python or sys.executable
+        self.command = (list(command) if command is not None
+                        else serve_command(self.python, host, port))
+        self.log_path = (Path(log_path) if log_path is not None
+                         else default_log_path())
+        self._proc: subprocess.Popen | None = None
+        self._log = None
+
+    def _log_tail(self, limit: int = 4000) -> str:
+        if self._log is not None:
+            self._log.flush()
+        try:
+            text = self.log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        return text[-limit:].strip()
+
+    def _close_log(self) -> None:
+        if self._log is not None:
+            self._log.close()
+            self._log = None
+
+    def start(self, timeout: float = 30.0) -> str:
+        if self._proc is not None:
+            raise DesktopError("server already started")
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log = open(self.log_path, "ab")
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        self._log.write(
+            f"--- {stamp} starting Foreman on {self.url}\n".encode("utf-8"))
+        self._log.flush()
+        try:
+            self._proc = subprocess.Popen(
+                self.command,
+                cwd=str(FOREMAN_PY.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=self._log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self._close_log()
+            raise DesktopError(f"Could not start Foreman: {exc}") from exc
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            code = self._proc.poll()
+            if code is not None:
+                tail = self._log_tail()
+                self._close_log()
+                raise DesktopError(
+                    f"Foreman exited during startup (code {code}).\n\n{tail}")
+            if is_foreman_running(self.host, self.port, timeout=0.3):
+                return self.url
+            time.sleep(0.15)
+
+        tail = self._log_tail()
+        self.stop()
+        raise DesktopError(
+            f"Foreman did not become ready within {timeout:.1f}s.\n\n{tail}")
+
+    def stop(self) -> None:
+        proc = self._proc
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            if _process_group_alive(proc.pid):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        self._close_log()
