@@ -233,6 +233,7 @@ class DesktopEntryTest(unittest.TestCase):
         self.assertIn(f"Exec=/usr/bin/python3 {foreman_py} app", text)
         self.assertIn("Icon=foreman", text)
         self.assertIn("Terminal=false", text)
+        self.assertIn("Categories=Development;", text)
         self.assertIn(f"StartupWMClass={desktop.APP_ID}", text)
 
     def test_entry_quotes_paths_with_spaces(self):

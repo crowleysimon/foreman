@@ -268,7 +268,7 @@ def desktop_entry_text(python: str, foreman_py: Path) -> str:
         f"Exec={exec_line}",
         "Icon=foreman",
         "Terminal=false",
-        "Categories=Development;Utility;",
+        "Categories=Development;",
         f"StartupWMClass={APP_ID}",
         "",
     ])
