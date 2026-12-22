@@ -155,6 +155,7 @@ def format_commit_message(
 # is longer than any honest debug run and short enough that a hang reaches a
 # verdict, not an operator with `kill`. Env-overridable for tests and ops.
 STEP_TIMEOUT_S = 1800
+GIT_TIMEOUT_S = 120
 
 
 def step_timeout() -> int:
@@ -208,13 +209,14 @@ def ensure_branch(repo_path: Path, branch: str) -> str:
         return branch
     have = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--verify",
                            "--quiet", WORK_BRANCH],
-                          capture_output=True, text=True).returncode == 0
+                          capture_output=True, text=True,
+                          timeout=GIT_TIMEOUT_S).returncode == 0
     if have:
         subprocess.run(["git", "-C", str(repo_path), "checkout", "-q", WORK_BRANCH],
-                       check=True)
+                       check=True, timeout=GIT_TIMEOUT_S)
     else:
         subprocess.run(["git", "-C", str(repo_path), "checkout", "-q", "-b", WORK_BRANCH],
-                       check=True)
+                       check=True, timeout=GIT_TIMEOUT_S)
     print(f"foreman: {repo_path.name} moved off {branch!r} onto {WORK_BRANCH!r}")
     return WORK_BRANCH
 
@@ -230,7 +232,7 @@ def check_preconditions(repo: str, repo_path: Path) -> Preconditions:
         raise Refusal(f"{repo_path} is not a git repository")
 
     st = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     if st.returncode != 0:
         raise Refusal(f"git status failed for {repo}: {st.stderr.strip()}")
     if st.stdout.strip():
@@ -240,7 +242,7 @@ def check_preconditions(repo: str, repo_path: Path) -> Preconditions:
         )
 
     br = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     if br.returncode != 0:
         raise Refusal(f"git rev-parse failed for {repo}: {br.stderr.strip()}")
     branch = ensure_branch(repo_path, br.stdout.strip() or "(detached)")
@@ -422,20 +424,22 @@ def prove_from_tree(repo, task_id, repo_path, run, test_name="", scope=(),
     # edit landed. git ls-files (index membership) would miss content edits to
     # already-tracked files — the normal fix.
     dirty = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
-                           capture_output=True, text=True).stdout.strip()
+                           capture_output=True, text=True,
+                           timeout=GIT_TIMEOUT_S).stdout.strip()
     landed = bool(dirty)
     count = 1 if landed else 0
 
     if already and not landed:
         subprocess.run(["git", "-C", str(repo_path), "clean", "-fd"],
-                       capture_output=True)
+                       capture_output=True, timeout=GIT_TIMEOUT_S)
         raise AlreadyFixed("the agent reports the defect is already fixed")
 
     if landed:
-        subprocess.run(["git", "-C", str(repo_path), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo_path), "add", "-A"],
+                       check=True, timeout=GIT_TIMEOUT_S)
         subprocess.run(["git", "-C", str(repo_path), "commit", "-qm",
                         format_commit_message(repo, task_id, commit_title)],
-                       check=True)
+                       check=True, timeout=GIT_TIMEOUT_S)
 
     changed = tuple(_changed_files(repo_path)) if landed else ()
     production = tuple(f for f in changed if not _is_test_file(f))
@@ -443,10 +447,10 @@ def prove_from_tree(repo, task_id, repo_path, run, test_name="", scope=(),
     test_cmd = covering_test_command(repo_path, named)
     if landed and production:
         subprocess.run(["git", "-C", str(repo_path), "checkout", "HEAD~1", "--",
-                        *production], check=True)
+                        *production], check=True, timeout=GIT_TIMEOUT_S)
         red = run(test_cmd, repo_path)
         subprocess.run(["git", "-C", str(repo_path), "checkout", "HEAD", "--",
-                        *production], check=True)
+                        *production], check=True, timeout=GIT_TIMEOUT_S)
         green = run(test_cmd, repo_path)
     else:
         # Nothing to revert: either a no-op, or a test-only change. One run,
@@ -454,7 +458,8 @@ def prove_from_tree(repo, task_id, repo_path, run, test_name="", scope=(),
         red = green = run(test_cmd, repo_path)
 
     status = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
-                            capture_output=True, text=True).stdout
+                            capture_output=True, text=True,
+                            timeout=GIT_TIMEOUT_S).stdout
 
     added, removed = _test_churn(repo_path, changed)
     return Proof(
@@ -482,11 +487,13 @@ def check_provable(repo: str, repo_path: Path) -> str:
         raise Refusal(f"{repo_path} is not a git repository")
 
     br = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
-                        capture_output=True, text=True).stdout.strip()
+                        capture_output=True, text=True,
+                        timeout=GIT_TIMEOUT_S).stdout.strip()
     branch = ensure_branch(repo_path, br or "(detached)")
 
     dirty = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
-                           capture_output=True, text=True).stdout.strip()
+                           capture_output=True, text=True,
+                           timeout=GIT_TIMEOUT_S).stdout.strip()
     if not dirty:
         raise Refusal(
             f"{repo}: nothing to prove -- the working tree is clean. Make the "
@@ -591,10 +598,12 @@ def _out_of_scope(changed: tuple[str, ...], scope: tuple[str, ...]) -> tuple[str
 
 def _changed_files(repo_path: Path) -> list[str]:
     out = subprocess.run(["git", "-C", str(repo_path), "diff", "--name-only", "HEAD~1"],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True,
+                         timeout=GIT_TIMEOUT_S).stdout
     return [line for line in out.splitlines() if line.strip()]
 
 
 def _short(repo_path: Path) -> str:
     return subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--short", "HEAD"],
-                          capture_output=True, text=True).stdout.strip()
+                          capture_output=True, text=True,
+                          timeout=GIT_TIMEOUT_S).stdout.strip()

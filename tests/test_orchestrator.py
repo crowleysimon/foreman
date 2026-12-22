@@ -132,6 +132,240 @@ class OrchestratorTest(unittest.TestCase):
             server._LANDING.discard("Clock")
         self.assertNotIn("Clock", orchestrator._busy_repos())
 
+    def test_prove_queued_retains_key_while_job_executes_blocking_duplicate_enqueue(self):
+        import queue
+        import threading
+
+        class _StopLoop(BaseException):
+            pass
+
+        orig_q = orchestrator._PROVE_QUEUE
+        orig_set = orchestrator._PROVE_QUEUED
+        test_q: queue.Queue = queue.Queue()
+        test_set: set = set()
+        orchestrator._PROVE_QUEUE = test_q
+        orchestrator._PROVE_QUEUED = test_set
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        calls = []
+
+        def slow_job(_c):
+            started.set()
+            release.wait(timeout=2)
+            calls.append("first")
+            finished.set()
+
+        def dup_job(_c):
+            calls.append("dup")
+
+        def stop_job(_c):
+            raise _StopLoop()
+
+        def _run_loop():
+            try:
+                orchestrator._prove_loop()
+            except _StopLoop:
+                pass
+
+        key = ("batch-1", "task-1")
+        t = threading.Thread(target=_run_loop, daemon=True)
+        t.start()
+        try:
+            orchestrator._enqueue(key, slow_job, needs_service=False)
+            self.assertTrue(started.wait(timeout=2), "job never started")
+            self.assertIn(key, test_set,
+                          "_PROVE_QUEUED must retain key while job(c) runs")
+            orchestrator._enqueue(key, dup_job, needs_service=False)
+            self.assertTrue(test_q.empty(),
+                            "duplicate enqueue must be suppressed while job runs")
+            release.set()
+            self.assertTrue(finished.wait(timeout=2), "job never finished")
+            deadline = 50
+            while key in test_set and deadline > 0:
+                threading.Event().wait(0.01)
+                deadline -= 1
+            self.assertNotIn(key, test_set,
+                             "_PROVE_QUEUED must discard key after job finishes")
+            self.assertEqual(calls, ["first"])
+
+            # Verify needs_service=True with client=None also discards key
+            with patch.object(server, "safe_client", lambda: None):
+                orchestrator._enqueue(("b2", "t2"), dup_job, needs_service=True)
+                deadline = 50
+                while ("b2", "t2") in test_set and deadline > 0:
+                    threading.Event().wait(0.01)
+                    deadline -= 1
+            self.assertNotIn(("b2", "t2"), test_set)
+            self.assertEqual(calls, ["first"])
+        finally:
+            test_q.put((("__stop__",), stop_job, False))
+            t.join(timeout=2)
+            orchestrator._PROVE_QUEUE = orig_q
+            orchestrator._PROVE_QUEUED = orig_set
+
+    def test_enqueue_autoland_updates_claim_sets_under_dispatch_lock(self):
+        import landing
+        import queue
+
+        class _CheckedSet(set):
+            def add(self, item):
+                if not orchestrator._DISPATCH_LOCK.locked():
+                    raise AssertionError(f"add({item!r}) without _DISPATCH_LOCK")
+                super().add(item)
+
+            def discard(self, item):
+                if not orchestrator._DISPATCH_LOCK.locked():
+                    raise AssertionError(f"discard({item!r}) without _DISPATCH_LOCK")
+                super().discard(item)
+
+        orig_waiting = orchestrator._AUTOLAND_WAITING
+        orig_landing = orchestrator._LANDING
+        orig_q = orchestrator._PROVE_QUEUE
+        orig_set = orchestrator._PROVE_QUEUED
+        orig_land_dir = landing.LANDINGS_DIR
+        landing.LANDINGS_DIR = self.tmp / "landings"
+        orchestrator._AUTOLAND_WAITING = _CheckedSet()
+        orchestrator._LANDING = _CheckedSet()
+        orchestrator._PROVE_QUEUE = queue.Queue()
+        orchestrator._PROVE_QUEUED = set()
+        seen_states = []
+
+        def fake_autoland(*args, **kwargs):
+            seen_states.append((
+                "Clock" in orchestrator._AUTOLAND_WAITING,
+                "Clock" in orchestrator._LANDING,
+                orchestrator._DISPATCH_LOCK.locked(),
+            ))
+            return None
+
+        try:
+            with patch.object(landing, "ref_sha", return_value="abc1234"), \
+                    patch.object(landing, "autoland", side_effect=fake_autoland):
+                with orchestrator._DISPATCH_LOCK:
+                    orchestrator._enqueue_autoland(
+                        "Clock", self.app_dir, "main", "foreman/work",
+                        [{"sha": "abc1234", "subject": "fix", "when": ""}], "abc1234",
+                    )
+                _key, job, _needs = orchestrator._PROVE_QUEUE.get_nowait()
+                job(None)
+            self.assertEqual(seen_states, [(False, True, False)])
+            self.assertNotIn("Clock", orchestrator._AUTOLAND_WAITING)
+            self.assertNotIn("Clock", orchestrator._LANDING)
+        finally:
+            orchestrator._AUTOLAND_WAITING = orig_waiting
+            orchestrator._LANDING = orig_landing
+            orchestrator._PROVE_QUEUE = orig_q
+            orchestrator._PROVE_QUEUED = orig_set
+            landing.LANDINGS_DIR = orig_land_dir
+
+    def test_start_next_resume_critiques_and_autopilot_claim_slots_during_network_calls(self):
+        import batch as batch_mod
+        import dispatch
+        import model_pool
+        from sweepbridge import Task, save_queue
+        import state as sweep_state
+
+        orig_bdir = batch_mod.BATCH_DIR
+        orig_qdir = sweep_state.QUEUE_DIR
+        batch_mod.BATCH_DIR = self.tmp / "batches"
+        sweep_state.QUEUE_DIR = self.tmp / "queues"
+        registry.CONFIG_PATH.write_text(json.dumps({
+            "max_concurrent": 1,
+            "model": "p/m",
+            "apps": {
+                "Clock": {"path": str(self.app_dir), "package": "com.crowleysimon.clock"},
+            },
+            "autopilot": {"enabled": True, "critique_enabled": True, "hunt_enabled": False},
+        }), encoding="utf-8")
+        reg = registry.load()
+        try:
+            # 1) _resume_queued_critiques reserves slot & busy repo during restart_queued
+            harness.build_sample(appstate.RUNS_DIR / "run-1", app="Clock")
+            crit = critique.Critique(
+                id="Clock-q1", repo="Clock", session_id="", status="queued",
+                note="", question=None, started="2026-12-04T00:00:00Z",
+                bundle="run-1",
+            )
+            critique.save(crit)
+            observed = []
+
+            def fake_restart(*args, **kwargs):
+                observed.append((
+                    orchestrator._session_count(),
+                    "Clock" in orchestrator._busy_repos(),
+                    orchestrator._DISPATCH_LOCK.locked(),
+                ))
+                raise OSError("network flake")
+
+            with patch.object(model_pool, "resolve_for_role",
+                              return_value=({"providerID": "p", "id": "m"}, "paid")), \
+                    patch.object(critique, "restart_queued", side_effect=fake_restart):
+                orchestrator._resume_queued_critiques(object(), reg, "full")
+            self.assertEqual(observed, [(1, True, False)])
+            self.assertEqual(orchestrator._session_count(), 0)
+            self.assertNotIn("Clock", orchestrator._busy_repos())
+            critique.save(critique.Critique(
+                id="Clock-q1", repo="Clock", session_id="", status="done",
+                note="", question=None, started="2026-12-04T00:00:00Z",
+                bundle="run-1",
+            ))
+
+            # 2) _start_next reserves slot & busy repo during dispatch.start_entry
+            save_queue("Clock", [Task(
+                id="t1", repo="Clock", rule_id="r", severity="S2",
+                finding_id="f1", summary="s", evidence=(), attempts=0, status="pending",
+            )])
+            b = batch_mod.new_batch("Clock", ["t1"], "2026-12-04T00:00:00Z")
+            batch_mod.save(b)
+            observed.clear()
+
+            def fake_start_entry(*args, **kwargs):
+                observed.append((
+                    orchestrator._session_count(),
+                    "Clock" in orchestrator._busy_repos(),
+                    orchestrator._DISPATCH_LOCK.locked(),
+                ))
+                raise ValueError("boom")
+
+            with patch.object(model_pool, "select_dispatch_model",
+                              return_value=({"providerID": "p", "id": "m"}, "paid")), \
+                    patch.object(dispatch, "start_entry", side_effect=fake_start_entry):
+                self.assertFalse(orchestrator._start_next(b.id, object()))
+            self.assertEqual(observed, [(1, True, False)])
+            self.assertEqual(orchestrator._session_count(), 0)
+            self.assertNotIn("Clock", orchestrator._DISPATCH_STARTING)
+            self.assertNotIn("Clock", orchestrator._busy_repos())
+
+            # 3) _autopilot_tick reserves slot & busy repo during critique.start
+            from bundle import read_bundle
+            bnd = read_bundle(appstate.RUNS_DIR / "run-1")
+            observed.clear()
+
+            def fake_crit_start(*args, **kwargs):
+                observed.append((
+                    orchestrator._session_count(),
+                    "Clock" in orchestrator._busy_repos(),
+                    orchestrator._DISPATCH_LOCK.locked(),
+                ))
+                raise OSError("network down")
+
+            with patch.object(orchestrator, "_current_ap_mode",
+                              return_value=("full", "ok", autopilot.load_config(), None)), \
+                    patch.object(autopilot, "prune_due", return_value=False), \
+                    patch.object(autopilot, "pick_critique_candidate",
+                                 return_value=("Clock", "run-1", bnd)), \
+                    patch.object(model_pool, "resolve_for_role",
+                                 return_value=({"providerID": "p", "id": "m"}, "paid")), \
+                    patch.object(critique, "start", side_effect=fake_crit_start):
+                orchestrator._autopilot_tick(object())
+            self.assertEqual(observed, [(1, True, False)])
+            self.assertEqual(orchestrator._session_count(), 0)
+            self.assertNotIn("Clock", orchestrator._busy_repos())
+        finally:
+            batch_mod.BATCH_DIR = orig_bdir
+            sweep_state.QUEUE_DIR = orig_qdir
+
 
 class LatestBundleSelectionTest(unittest.TestCase):
     def setUp(self):

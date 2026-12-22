@@ -522,6 +522,18 @@ class RevertTest(unittest.TestCase):
         self.assertEqual(landing.list_reverts(),
                          ["R-20261006T000000Z", "R-20261005T000000Z"])
 
+    def test_revert_commit_acquires_repo_lock_before_modifying_repo(self):
+        import sweepbridge
+        repo = a_repo(self.dir)
+        sha = landing.pending_commits(repo)[0]["sha"]
+        with patch.object(sweepbridge.RepoLock, "__enter__",
+                          side_effect=BlockingIOError("locked")):
+            with self.assertRaises(Refusal) as ctx:
+                landing.revert_commit("R", repo, sha)
+        self.assertIn("lock", str(ctx.exception).lower())
+        self.assertEqual(landing.list_reverts(), [])
+        self.assertEqual((repo / "X.kt").read_text(), "two\n")
+
 
 class AutoLandAndUndoTest(unittest.TestCase):
     def setUp(self):
@@ -866,3 +878,79 @@ class AutoLandAndUndoTest(unittest.TestCase):
             self.assertEqual(landing._reusable_emu_bundle("R", "other123"), "")
         finally:
             appstate.RUNS_DIR = old_runs
+
+    def test_undo_landing_acquires_repo_lock_before_validating_status_or_undone_sha(self):
+        import sweepbridge
+        repo = a_repo(self.dir / "undo_lock")
+        landed = landing.land("R", repo, green, clean_fn=lambda p, pkg="": None)
+        landing.save(landing.replace(landed, undone_sha="deadbee"))
+        with patch.object(sweepbridge.RepoLock, "__enter__",
+                          side_effect=BlockingIOError("locked")):
+            with self.assertRaises(Refusal) as ctx:
+                landing.undo_landing(landed.id, repo, green)
+        self.assertIn("lock", str(ctx.exception).lower())
+
+    def test_undo_landing_rolls_back_base_when_run_gate_raises(self):
+        repo = a_repo(self.dir / "undo_boom")
+        landed = landing.land("R", repo, green, clean_fn=lambda p, pkg="": None)
+        main_before = git(repo, "rev-parse", "main").strip()
+
+        def boom(cmd, path):
+            raise RuntimeError("gradle exploded")
+
+        with self.assertRaises(RuntimeError):
+            landing.undo_landing(landed.id, repo, boom)
+        self.assertEqual(git(repo, "rev-parse", "main").strip(), main_before)
+        self.assertEqual((repo / "X.kt").read_text(), "two\n")
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        self.assertEqual(landing.load(landed.id).undone_sha, "")
+
+    def test_autoland_checks_out_work_branch_before_reset_on_tampered_branch_switch(self):
+        repo = a_repo(self.dir / "branch_tamper")
+        main_pre = git(repo, "rev-parse", "main").strip()
+        work_pre = git(repo, "rev-parse", landing.WORK_BRANCH).strip()
+
+        def rogue_switch_and_dirty(**kw):
+            git(repo, "checkout", "-q", "main")
+            (repo / "Rogue.kt").write_text("unverified\n")
+            return self._pass_review(**kw)
+
+        tampered = landing.autoland(
+            "R", repo, green, release_pkg="com.crowleysimon.r", client=None, model=None,
+            emu_runner=self._pass_emu, review_runner=rogue_switch_and_dirty,
+            clean_fn=lambda p, pkg: None,
+        )
+        self.assertEqual(tampered.status, "failed")
+        self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre,
+                         "main must not be reset to work_tip on tampered branch switch")
+        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                         landing.WORK_BRANCH)
+        self.assertEqual(git(repo, "rev-parse", landing.WORK_BRANCH).strip(), work_pre)
+        self.assertFalse((repo / "Rogue.kt").exists())
+
+        def rogue_switch_only(**kw):
+            git(repo, "checkout", "-q", "main")
+            return self._pass_review(**kw)
+
+        tampered2 = landing.autoland(
+            "R", repo, green, release_pkg="com.crowleysimon.r", client=None, model=None,
+            emu_runner=self._pass_emu, review_runner=rogue_switch_only,
+            clean_fn=lambda p, pkg: None,
+        )
+        self.assertEqual(tampered2.status, "failed")
+        self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre)
+        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                         landing.WORK_BRANCH)
+
+    def test_git_subprocess_calls_pass_timeout(self):
+        repo = a_repo(self.dir / "timeout_check")
+        real_run = subprocess.run
+        seen_timeouts = []
+
+        def spy(args, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            return real_run(args, **kwargs)
+
+        with patch.object(landing.subprocess, "run", side_effect=spy):
+            landing._git(repo, "status", "--porcelain")
+        self.assertEqual(seen_timeouts, [120])

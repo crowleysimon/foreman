@@ -34,8 +34,8 @@ import usage as usage_mod
 from fixqueue import task_source
 from gate import run_gate
 from proof import verify
-from runner import (AlreadyFixed, format_commit_message, prove_from_tree,
-                    run_gradle)
+from runner import (AlreadyFixed, GIT_TIMEOUT_S, format_commit_message,
+                    prove_from_tree, run_gradle)
 from session_runner import poll_session
 from sweepbridge import Task, load_queue
 
@@ -192,7 +192,7 @@ def _safe(value: str) -> str:
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(repo), *args],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
 
 
 def list_suites() -> list[str]:
@@ -336,7 +336,7 @@ def make_worktree(source: Path, dest: Path, base_sha: str) -> None:
     res = subprocess.run(
         ["git", "-C", str(source), "worktree", "add", "--detach",
          str(dest), base_sha],
-        capture_output=True, text=True)
+        capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     if res.returncode != 0:
         raise ValueError(
             f"git worktree add failed for {dest}: "
@@ -353,11 +353,11 @@ def remove_worktree(source: Path, dest: Path) -> None:
         res = subprocess.run(
             ["git", "-C", str(source), "worktree", "remove", "--force",
              str(dest)],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
         if res.returncode != 0:
             shutil.rmtree(dest, ignore_errors=True)
     subprocess.run(["git", "-C", str(source), "worktree", "prune"],
-                   capture_output=True, text=True)
+                   capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
 
 
 def _quota_snapshot(client) -> dict:
@@ -607,11 +607,11 @@ def _evaluate_plan_gate(task: Task, worktree: Path,
         }
     try:
         subprocess.run(["git", "-C", str(worktree), "add", "-A"],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True, timeout=GIT_TIMEOUT_S)
         subprocess.run(
             ["git", "-C", str(worktree), "commit", "-qm",
              format_commit_message(task.repo, task.id, task.summary)],
-            check=True, capture_output=True)
+            check=True, capture_output=True, timeout=GIT_TIMEOUT_S)
         gate = run_gate(Path(worktree), run)
     except Exception as exc:                               # noqa: BLE001
         dispatch._restore(Path(worktree))

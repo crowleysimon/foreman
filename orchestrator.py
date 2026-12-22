@@ -35,7 +35,7 @@ import registry
 import repair
 from bundle import read_bundle
 from device import Refusal as DeviceRefusal
-from runner import Refusal
+from runner import GIT_TIMEOUT_S, Refusal
 from sweepbridge import TERMINAL, advance, load_queue
 
 _HOST = None
@@ -75,6 +75,7 @@ _PROBE_LOCK = threading.Lock()
 _DEVICE_LOCK = threading.Lock()
 _CRITIQUE_REVIEW_LOCK = threading.Lock()
 _AUTO_ANSWER_LOCK = threading.Lock()
+_PROVE_LOCK = threading.Lock()
 
 _INSTALL_JOB = {"id": ""}
 _ACTIVE_PROBE_SERIALS: dict[str, str] = {}
@@ -82,6 +83,8 @@ _HAND_PROVE_WAITING: set[str] = set()
 _AUTOLAND_WAITING: set[str] = set()
 _REPAIR_STARTING: set[str] = set()
 _HUNT_STARTING: set[str] = set()
+_CRITIQUE_STARTING: set[str] = set()
+_DISPATCH_STARTING: set[str] = set()
 _LANDING: set[str] = set()
 _CRITIQUE_REVIEW_ACTIVE: set[str] = set()
 _AUTO_ANSWER_ACTIVE: set[tuple[str, str]] = set()
@@ -161,6 +164,7 @@ def _active_batch_repos(*, include_waiting_autopilot: bool = False) -> set[str]:
 def _other_work_busy_on_repo(repo: str, *, exclude_batch_id: str = "") -> bool:
     if (repo in _HAND_PROVE_WAITING or repo in _AUTOLAND_WAITING
             or repo in _REPAIR_STARTING or repo in _HUNT_STARTING
+            or repo in _CRITIQUE_STARTING or repo in _DISPATCH_STARTING
             or repo in _LANDING or repo in _repair_repos()
             or _active_critique(repo) or probe.active_for(repo) is not None):
         return True
@@ -200,6 +204,7 @@ def _repair_repos() -> set[str]:
 def _busy_repos(*, include_waiting_autopilot: bool = False) -> set[str]:
     return (set(_HAND_PROVE_WAITING) | set(_AUTOLAND_WAITING)
             | set(_REPAIR_STARTING) | set(_HUNT_STARTING)
+            | set(_CRITIQUE_STARTING) | set(_DISPATCH_STARTING)
             | _active_batch_repos(include_waiting_autopilot=include_waiting_autopilot)
             | set(_LANDING) | _repair_repos())
 
@@ -290,11 +295,21 @@ def _repo_busy_reason(repo: str) -> str:
 
 
 def _session_count(exclude: set[str] | None = None) -> int:
-    live = set(_h("_live_batch_repos", _live_batch_repos)())
+    live = set(_h("_live_batch_repos", _live_batch_repos)()) | set(_DISPATCH_STARTING)
     if exclude:
         live -= exclude
+    extra = 0
+    if _CRITIQUE_STARTING:
+        extra += len(_CRITIQUE_STARTING - _active_critique_repos())
+    if _REPAIR_STARTING:
+        extra += len(_REPAIR_STARTING - _repair_repos())
+    if _HUNT_STARTING:
+        active_probes = {p.app for p in _probes_or_warn()
+                         if p.status in ("running", "parked")}
+        extra += len(_HUNT_STARTING - active_probes)
     return (
         len(live)
+        + extra
         + _h("_critique_count", _critique_count)()
         + _h("_probe_count", _probe_count)()
         + _h("_repair_count", _repair_count)()
@@ -337,41 +352,46 @@ def _resume_queued_critiques(c, reg, ap_mode: str) -> int:
             }
             if crit.repo in busy or probe.active_for(crit.repo) is not None:
                 continue
-        allow_paid = (not is_auto) or (ap_mode == "full") or (not autopilot.uses_opencode_go(reg))
-        tried = set(getattr(crit, "tried_free", ()) or ())
-        if int(getattr(crit, "failover_count", 0) or 0) >= model_pool.MAX_FREE_FAILOVERS:
-            crit_ref, crit_tier = (reg.model, "paid") if allow_paid else (None, "exhausted")
-        else:
-            crit_ref, crit_tier = model_pool.resolve_for_role(
-                reg, "critique", allow_paid_fallback=allow_paid, exclude=tried,
-            )
-        if crit_ref is None:
-            if crit.note != "waiting for free model or paid quota":
-                critique.replace_and_save(crit, note="waiting for free model or paid quota")
-            continue
+            _CRITIQUE_STARTING.add(crit.repo)
         try:
-            bnd = read_bundle(runs_dir_fn() / crit.bundle)
-        except (OSError, ValueError) as exc:
-            critique.replace_and_save(crit, status="failed", note=f"bundle unavailable: {exc}"[:300])
-            continue
-        routes: dict[str, int] = {}
-        for s in bnd.shots:
-            routes[s.route] = routes.get(s.route, 0) + 1
-        try:
-            critique.restart_queued(
-                crit, reg.path(crit.repo), [s.name for s in bnd.shots], routes,
-                c, crit_ref, critique.CRITIQUE_PERMISSIONS(reg.path(crit.repo)),
-                model_tier=crit_tier,
-            )
-            resumed += 1
-        except opencode_client.ServiceError as exc:
-            critique.replace_and_save(
-                crit, status="failed",
-                error_kind=model_pool.classify_error(str(exc)),
-                note=f"restart failed: {exc}"[:300],
-            )
-        except (opencode_client.ServiceUnavailable, OSError, ValueError):
-            continue
+            allow_paid = (not is_auto) or (ap_mode == "full") or (not autopilot.uses_opencode_go(reg))
+            tried = set(getattr(crit, "tried_free", ()) or ())
+            if int(getattr(crit, "failover_count", 0) or 0) >= model_pool.MAX_FREE_FAILOVERS:
+                crit_ref, crit_tier = (reg.model, "paid") if allow_paid else (None, "exhausted")
+            else:
+                crit_ref, crit_tier = model_pool.resolve_for_role(
+                    reg, "critique", allow_paid_fallback=allow_paid, exclude=tried,
+                )
+            if crit_ref is None:
+                if crit.note != "waiting for free model or paid quota":
+                    critique.replace_and_save(crit, note="waiting for free model or paid quota")
+                continue
+            try:
+                bnd = read_bundle(runs_dir_fn() / crit.bundle)
+            except (OSError, ValueError) as exc:
+                critique.replace_and_save(crit, status="failed", note=f"bundle unavailable: {exc}"[:300])
+                continue
+            routes: dict[str, int] = {}
+            for s in bnd.shots:
+                routes[s.route] = routes.get(s.route, 0) + 1
+            try:
+                critique.restart_queued(
+                    crit, reg.path(crit.repo), [s.name for s in bnd.shots], routes,
+                    c, crit_ref, critique.CRITIQUE_PERMISSIONS(reg.path(crit.repo)),
+                    model_tier=crit_tier,
+                )
+                resumed += 1
+            except opencode_client.ServiceError as exc:
+                critique.replace_and_save(
+                    crit, status="failed",
+                    error_kind=model_pool.classify_error(str(exc)),
+                    note=f"restart failed: {exc}"[:300],
+                )
+            except (opencode_client.ServiceUnavailable, OSError, ValueError):
+                continue
+        finally:
+            with _DISPATCH_LOCK:
+                _CRITIQUE_STARTING.discard(crit.repo)
     return resumed
 
 
@@ -752,7 +772,7 @@ def _tasks_for_shas(repo: str, shas, commits=()) -> list[str]:
             for sha in missing_shas:
                 res = subprocess.run(
                     ["git", "-C", str(app_path), "log", "-1", "--format=%B", sha],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
                 )
                 if res.returncode != 0:
                     continue
@@ -847,8 +867,9 @@ def _enqueue_autoland(
     _AUTOLAND_WAITING.add(repo)
 
     def job(_c) -> None:
-        _AUTOLAND_WAITING.discard(repo)
-        _LANDING.add(repo)
+        with _DISPATCH_LOCK:
+            _AUTOLAND_WAITING.discard(repo)
+            _LANDING.add(repo)
         try:
             c = _c if _c is not None else _h("safe_client", lambda: None)()
             reg = _h("_registry", _default_registry)()
@@ -883,8 +904,9 @@ def _enqueue_autoland(
             except (OSError, ValueError):
                 pass
         finally:
-            _AUTOLAND_WAITING.discard(repo)
-            _LANDING.discard(repo)
+            with _DISPATCH_LOCK:
+                _AUTOLAND_WAITING.discard(repo)
+                _LANDING.discard(repo)
 
     _enqueue(("autoland", repo, work_tip, approve_significant_tip), job, needs_service=False)
     return record
@@ -979,7 +1001,8 @@ def _auto_land_tick(c) -> int:
                 opencode_client.ServiceUnavailable, OSError, ValueError):
             pass
         finally:
-            _REPAIR_STARTING.discard(r_repo)
+            with _DISPATCH_LOCK:
+                _REPAIR_STARTING.discard(r_repo)
     return done
 
 
@@ -1001,47 +1024,57 @@ def _start_next(batch_id: str, c) -> bool:
                 f"task is {task.status} in the queue; not started")
             continue
         reg = _h("_registry", _default_registry)()
-        if nxt.status != "starting" and _other_work_busy_on_repo(b.repo, exclude_batch_id=batch_id):
-            return False
-        excl_repos = {b.repo} if nxt.status == "starting" else set()
-        if _session_count(exclude=excl_repos) >= reg.max_concurrent:
-            return False
-        is_auto = (getattr(b, "origin", "") == "autopilot")
-        ap_mode, _, _, _ = _current_ap_mode(reg, c) if is_auto else ("full", "manual", None, None)
-        if is_auto and ap_mode == "paused":
-            return False
-        free_only = is_auto and (ap_mode == "free_only")
-        tried_free = tuple(getattr(nxt, "tried_free", ()) or ())
-        failovers = int(getattr(nxt, "failover_count", 0) or 0)
-        eff_pool = model_pool.effective_free_pool(reg)
-        if failovers >= model_pool.MAX_FREE_FAILOVERS:
-            if free_only:
-                if nxt.note != "waiting for paid quota (free retries exhausted)":
-                    dispatch._set_if(batch_id, nxt.task_id, "queued",
-                                     note="waiting for paid quota (free retries exhausted)")
+        claimed = False
+        with _DISPATCH_LOCK:
+            if nxt.status != "starting" and _other_work_busy_on_repo(b.repo, exclude_batch_id=batch_id):
                 return False
-            chosen_model, chosen_tier = reg.model, "paid"
-        else:
-            chosen_model, chosen_tier = model_pool.select_dispatch_model(
-                reg, b.repo, task, free_only=free_only, exclude=tried_free,
-            )
-            if chosen_model is None:
-                if nxt.note != "waiting for free model or paid quota":
-                    dispatch._set_if(batch_id, nxt.task_id, "queued",
-                                     note="waiting for free model or paid quota")
+            excl_repos = {b.repo} if nxt.status == "starting" else set()
+            if _session_count(exclude=excl_repos) >= reg.max_concurrent:
                 return False
+            if nxt.status != "starting":
+                _DISPATCH_STARTING.add(b.repo)
+                claimed = True
         try:
-            dispatch.start_entry(
-                batch_id, nxt.task_id, c, app_root_fn(b.repo),
-                model=chosen_model,
-                model_tier=chosen_tier,
-                free_pool=eff_pool,
-                paid_fallback=None if free_only else (reg.model if chosen_tier == "free" else None),
-            )
-        except ValueError as exc:
-            dispatch.fail_entry(batch_id, nxt.task_id, str(exc))
-            return False
-        return True
+            is_auto = (getattr(b, "origin", "") == "autopilot")
+            ap_mode, _, _, _ = _current_ap_mode(reg, c) if is_auto else ("full", "manual", None, None)
+            if is_auto and ap_mode == "paused":
+                return False
+            free_only = is_auto and (ap_mode == "free_only")
+            tried_free = tuple(getattr(nxt, "tried_free", ()) or ())
+            failovers = int(getattr(nxt, "failover_count", 0) or 0)
+            eff_pool = model_pool.effective_free_pool(reg)
+            if failovers >= model_pool.MAX_FREE_FAILOVERS:
+                if free_only:
+                    if nxt.note != "waiting for paid quota (free retries exhausted)":
+                        dispatch._set_if(batch_id, nxt.task_id, "queued",
+                                         note="waiting for paid quota (free retries exhausted)")
+                    return False
+                chosen_model, chosen_tier = reg.model, "paid"
+            else:
+                chosen_model, chosen_tier = model_pool.select_dispatch_model(
+                    reg, b.repo, task, free_only=free_only, exclude=tried_free,
+                )
+                if chosen_model is None:
+                    if nxt.note != "waiting for free model or paid quota":
+                        dispatch._set_if(batch_id, nxt.task_id, "queued",
+                                         note="waiting for free model or paid quota")
+                    return False
+            try:
+                dispatch.start_entry(
+                    batch_id, nxt.task_id, c, app_root_fn(b.repo),
+                    model=chosen_model,
+                    model_tier=chosen_tier,
+                    free_pool=eff_pool,
+                    paid_fallback=None if free_only else (reg.model if chosen_tier == "free" else None),
+                )
+            except ValueError as exc:
+                dispatch.fail_entry(batch_id, nxt.task_id, str(exc))
+                return False
+            return True
+        finally:
+            if claimed:
+                with _DISPATCH_LOCK:
+                    _DISPATCH_STARTING.discard(b.repo)
 
 
 def _proposal_approved_by(repo: str, task) -> str:
@@ -1193,40 +1226,54 @@ def _autopilot_tick(c) -> int:
     if crit_cand is not None:
         import opencode_client
         c_repo, rid, bnd = crit_cand
-        routes: dict[str, int] = {}
-        for s in bnd.shots:
-            routes[s.route] = routes.get(s.route, 0) + 1
-        allow_paid = (mode == "full")
-        crit_ref, crit_tier = model_pool.resolve_for_role(
-            reg, "critique", allow_paid_fallback=allow_paid,
-        )
-        if crit_ref is not None or crit_tier != "exhausted":
-            tried_free: set[str] = set()
-            while True:
-                try:
-                    critique.start(
-                        c_repo, reg.path(c_repo), rid, [s.name for s in bnd.shots],
-                        routes, c, crit_ref, critique.CRITIQUE_PERMISSIONS(reg.path(c_repo)),
-                        model_tier=crit_tier, origin="autopilot",
-                        tried_free=tuple(sorted(tried_free)),
-                        failover_count=len(tried_free),
-                    )
-                    return done + 1
-                except opencode_client.ServiceError as exc:
-                    kind = model_pool.classify_error(str(exc))
-                    if crit_tier == "free" and model_pool.is_failover_error(kind):
-                        key = registry.format_model(crit_ref)
-                        if key:
-                            tried_free.add(key)
-                        nxt, nxt_tier = model_pool.resolve_for_role(
-                            reg, "critique", allow_paid_fallback=allow_paid, exclude=tried_free,
+        with _DISPATCH_LOCK:
+            if (_session_count() >= reg.max_concurrent
+                    or c_repo in _busy_repos(include_waiting_autopilot=True)
+                    or c_repo in {
+                        cr.repo for cr in _critiques_or_warn()
+                        if cr.status in ("queued", "running", "parked")
+                    }
+                    or probe.active_for(c_repo) is not None):
+                return done
+            _CRITIQUE_STARTING.add(c_repo)
+        try:
+            routes: dict[str, int] = {}
+            for s in bnd.shots:
+                routes[s.route] = routes.get(s.route, 0) + 1
+            allow_paid = (mode == "full")
+            crit_ref, crit_tier = model_pool.resolve_for_role(
+                reg, "critique", allow_paid_fallback=allow_paid,
+            )
+            if crit_ref is not None or crit_tier != "exhausted":
+                tried_free: set[str] = set()
+                while True:
+                    try:
+                        critique.start(
+                            c_repo, reg.path(c_repo), rid, [s.name for s in bnd.shots],
+                            routes, c, crit_ref, critique.CRITIQUE_PERMISSIONS(reg.path(c_repo)),
+                            model_tier=crit_tier, origin="autopilot",
+                            tried_free=tuple(sorted(tried_free)),
+                            failover_count=len(tried_free),
                         )
-                        if nxt is not None and registry.format_model(nxt) != key:
-                            crit_ref, crit_tier = nxt, nxt_tier
-                            continue
-                    return done
-                except (opencode_client.ServiceUnavailable, OSError, ValueError):
-                    return done
+                        return done + 1
+                    except opencode_client.ServiceError as exc:
+                        kind = model_pool.classify_error(str(exc))
+                        if crit_tier == "free" and model_pool.is_failover_error(kind):
+                            key = registry.format_model(crit_ref)
+                            if key:
+                                tried_free.add(key)
+                            nxt, nxt_tier = model_pool.resolve_for_role(
+                                reg, "critique", allow_paid_fallback=allow_paid, exclude=tried_free,
+                            )
+                            if nxt is not None and registry.format_model(nxt) != key:
+                                crit_ref, crit_tier = nxt, nxt_tier
+                                continue
+                        return done
+                    except (opencode_client.ServiceUnavailable, OSError, ValueError):
+                        return done
+        finally:
+            with _DISPATCH_LOCK:
+                _CRITIQUE_STARTING.discard(c_repo)
 
     if mode != "full" or not cfg.hunt_enabled:
         return done
@@ -1238,7 +1285,9 @@ def _autopilot_tick(c) -> int:
     if hunt_repo is None:
         return done
     with _DISPATCH_LOCK:
-        if hunt_repo in _HUNT_STARTING or hunt_repo in _busy_repos():
+        if (_session_count() >= reg.max_concurrent
+                or hunt_repo in _HUNT_STARTING
+                or hunt_repo in _busy_repos()):
             return done
         _HUNT_STARTING.add(hunt_repo)
 
@@ -1282,18 +1331,25 @@ def _autopilot_tick(c) -> int:
                 opencode_client.ServiceUnavailable, OSError, ValueError):
             pass
         finally:
-            _HUNT_STARTING.discard(hunt_repo)
+            with _DISPATCH_LOCK:
+                _HUNT_STARTING.discard(hunt_repo)
 
-    threading.Thread(target=_run_hunt, daemon=True).start()
+    try:
+        threading.Thread(target=_run_hunt, daemon=True).start()
+    except Exception:
+        with _DISPATCH_LOCK:
+            _HUNT_STARTING.discard(hunt_repo)
+        raise
     return done + 1
 
 
 # --- Background queues & loops ---
 
 def _enqueue(key, job, needs_service=False) -> None:
-    if key not in _PROVE_QUEUED:
-        _PROVE_QUEUED.add(key)
-        _PROVE_QUEUE.put((key, job, needs_service))
+    with _PROVE_LOCK:
+        if key not in _PROVE_QUEUED:
+            _PROVE_QUEUED.add(key)
+            _PROVE_QUEUE.put((key, job, needs_service))
 
 
 def _enqueue_prove(batch_id: str, task_id: str) -> None:
@@ -1310,14 +1366,16 @@ def _enqueue_prove(batch_id: str, task_id: str) -> None:
 def _prove_loop() -> None:
     while True:
         key, job, needs_service = _PROVE_QUEUE.get()
-        _PROVE_QUEUED.discard(key)
-        c = _h("safe_client", lambda: None)() if needs_service else None
-        if needs_service and c is None:
-            continue
         try:
+            c = _h("safe_client", lambda: None)() if needs_service else None
+            if needs_service and c is None:
+                continue
             job(c)
         except Exception:                                 # noqa: BLE001
             traceback.print_exc()
+        finally:
+            with _PROVE_LOCK:
+                _PROVE_QUEUED.discard(key)
 
 
 def _maybe_sync_free_pool() -> None:

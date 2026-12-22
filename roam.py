@@ -26,6 +26,7 @@ import appstate
 from capture import Recorder, load_keymap
 from device import DeviceError, Refusal, connect
 from explore import MAX_S, MAX_STEPS, Walk, explore, screen_key
+from runner import GIT_TIMEOUT_S
 from sweepbridge import route_to_composable
 
 
@@ -275,7 +276,7 @@ def roam(app: str, app_root: Path, pkg: str, activity: str, out: Path,
         for i, st in enumerate(walk.steps, 1)
     ])
     git = subprocess.run(["git", "-C", str(app_root), "rev-parse", "--short", "HEAD"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     build_sha = git.stdout.strip() if git.returncode == 0 else ""
     notes = ["build_sha is app_root's git HEAD; the roamer does not verify it "
              "matches the installed build" if build_sha

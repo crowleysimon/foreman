@@ -25,8 +25,8 @@ import usage
 
 PLAN_TASK_RULE = "plan-task"
 from proof import verify
-from runner import (AlreadyFixed, NAMED_TEST_FILE, Refusal, check_preconditions,
-                    format_commit_message, prove_from_tree)
+from runner import (AlreadyFixed, GIT_TIMEOUT_S, NAMED_TEST_FILE, Refusal,
+                    check_preconditions, format_commit_message, prove_from_tree)
 from sweepbridge import load_queue
 
 MAX_ATTEMPTS = 3
@@ -757,7 +757,7 @@ def _scope_for(task) -> tuple[str, ...]:
 
 def _head_sha(repo_path: Path) -> str:
     res = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "HEAD"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     return res.stdout.strip() if res.returncode == 0 else "HEAD"
 
 
@@ -775,9 +775,9 @@ def _restore(repo_path: Path, ref: str = "HEAD") -> None:
     """
     target = ref or "HEAD"
     subprocess.run(["git", "-C", str(repo_path), "reset", "--hard", target],
-                   capture_output=True)
+                   capture_output=True, timeout=GIT_TIMEOUT_S)
     subprocess.run(["git", "-C", str(repo_path), "clean", "-fd"],
-                   capture_output=True)
+                   capture_output=True, timeout=GIT_TIMEOUT_S)
 
 
 def _task(repo: str, task_id: str):
@@ -894,7 +894,8 @@ def _prove_plan_gate(b: batch_mod.Batch, task_id: str, client, run,
         return b
     batch_id = b.id
     dirty = subprocess.run(["git", "-C", str(repo_path), "status",
-                            "--porcelain"], capture_output=True, text=True).stdout
+                            "--porcelain"], capture_output=True, text=True,
+                           timeout=GIT_TIMEOUT_S).stdout
     if not dirty.strip():
         return _retry_or_block_plan(
             b, task_id, client, batch_id,
@@ -902,10 +903,11 @@ def _prove_plan_gate(b: batch_mod.Batch, task_id: str, client, run,
             _plan_feedback(no_change=True))
     pre_attempt_sha = _head_sha(Path(repo_path))
     try:
-        subprocess.run(["git", "-C", str(repo_path), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo_path), "add", "-A"],
+                       check=True, timeout=GIT_TIMEOUT_S)
         subprocess.run(["git", "-C", str(repo_path), "commit", "-qm",
                         format_commit_message(b.repo, task_id, commit_title)],
-                       check=True)
+                       check=True, timeout=GIT_TIMEOUT_S)
         gate = run_gate(Path(repo_path), run)
         out = _set_gate(batch_id, task_id, gate)
         if out is None:

@@ -29,6 +29,7 @@ import appstate
 import registry
 from device import DeviceError, Refusal
 from proof import Step
+from runner import GIT_TIMEOUT_S
 
 INSTALLS_DIR: Path = appstate.FOREMAN_ROOT / "installs"
 
@@ -70,11 +71,12 @@ def git_head(repo_path: Path) -> str:
     """
     head = subprocess.run(
         ["git", "-C", str(repo_path), "rev-parse", "--short", "HEAD"],
-        capture_output=True, text=True)
+        capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     if head.returncode != 0:
         return ""
     dirty = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
-                           capture_output=True, text=True).stdout.strip()
+                           capture_output=True, text=True,
+                           timeout=GIT_TIMEOUT_S).stdout.strip()
     return head.stdout.strip() + ("+dirty" if dirty else "")
 
 

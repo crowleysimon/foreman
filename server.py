@@ -55,7 +55,7 @@ from fixqueue import (
     queue_rows,
     sync_repo,
 )
-from runner import Refusal
+from runner import GIT_TIMEOUT_S, Refusal
 from sweepbridge import STATUSES, TERMINAL, advance, load_queue, Finding, Evidence
 from review import ReviewSession
 from reviewfindings import findings_from_confirmations
@@ -142,8 +142,10 @@ from orchestrator import (
     _AUTOLAND_WAITING,
     _CRITIQUE_REVIEW_ACTIVE,
     _CRITIQUE_REVIEW_LOCK,
+    _CRITIQUE_STARTING,
     _DEVICE_LOCK,
     _DISPATCH_LOCK,
+    _DISPATCH_STARTING,
     _HAND_PROVE_WAITING,
     _HUNT_STARTING,
     _INSTALL_JOB,
@@ -151,6 +153,7 @@ from orchestrator import (
     _LIVE_ENTRY_STATES,
     _PROBE_LOCK,
     _PROPOSALS_LOCK,
+    _PROVE_LOCK,
     _PROVE_QUEUE,
     _PROVE_QUEUED,
     _REPAIR_STARTING,
@@ -894,7 +897,7 @@ def _repo_diff_text(repo: str) -> str | None:
          "-c", "format.pretty=medium",
          "log", "--stat", "--patch",
          f"{base}..{landing.WORK_BRANCH}"],
-        capture_output=True, text=True)
+        capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     return out.stdout or out.stderr or "(nothing to land)"
 
 

@@ -27,7 +27,7 @@ import kotlin_ast_lint
 import slop_lint
 from device import DeviceError, Refusal as DeviceRefusal, connect
 from gate import run_gate
-from runner import Refusal
+from runner import GIT_TIMEOUT_S, Refusal
 
 LANDINGS_DIR: Path = appstate.FOREMAN_ROOT / "landings"
 REVERTS_DIR: Path = appstate.FOREMAN_ROOT / "reverts"
@@ -67,7 +67,7 @@ def _resets_path() -> Path:
 
 def _git(path: Path, *args: str, check: bool = True) -> str:
     p = subprocess.run(["git", "-C", str(path), *args],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
     if check and p.returncode != 0:
         raise Refusal(f"git {' '.join(args)}: {p.stderr.strip() or p.stdout.strip()}")
     return p.stdout
@@ -104,7 +104,7 @@ def _has_branch(path: Path, name: str) -> bool:
         pass
     return subprocess.run(["git", "-C", str(path), "rev-parse", "--verify",
                            "--quiet", f"refs/heads/{name}"],
-                          capture_output=True).returncode == 0
+                          capture_output=True, timeout=GIT_TIMEOUT_S).returncode == 0
 
 
 def base_branch(path: Path) -> str:
@@ -474,39 +474,40 @@ def reverted_revert_shas(repo: str) -> set[str]:
 
 
 def revert_commit(repo: str, path: Path, sha: str) -> Revert:
-    path = Path(path)
-    if not (path / ".git").exists():
-        raise Refusal(f"{path} is not a git repository")
-    dirty = _git(path, "status", "--porcelain").strip()
-    if dirty:
-        raise Refusal(f"{repo}: working tree is not clean "
-                      f"({len(dirty.splitlines())} change(s))")
-    if sha in reverted_shas(repo):
-        raise Refusal(f"{repo}: {sha} is already discarded")
-    if sha in reverted_revert_shas(repo):
-        raise Refusal(f"{repo}: {sha} is a discard commit")
-    match = next((c for c in pending_commits(path) if c["sha"] == sha), None)
-    if match is None:
-        raise Refusal(f"{repo}: {sha} is not a pending fix")
-    if current_branch(path) != WORK_BRANCH:
-        _git(path, "checkout", "-q", WORK_BRANCH)
-    r = Revert(id=new_revert_id(repo), repo=repo, sha=sha,
-               subject=match["subject"], status="reverted", note="",
-               at=_stamp())
-    p = subprocess.run(["git", "-C", str(path), "revert", "--no-edit", sha],
-                       capture_output=True, text=True)
-    if p.returncode != 0:
-        subprocess.run(["git", "-C", str(path), "revert", "--abort"],
-                       capture_output=True)
-        note = "revert conflict; resolve by hand"
-        if _git(path, "status", "--porcelain", check=False).strip():
-            note += "; tree left mid-conflict"
-        r = replace(r, status="failed", note=note)
-    else:
-        r = replace(r, revert_sha=_git(path, "rev-parse", "--short", "HEAD",
-                                       check=False).strip())
-    save_revert(r)
-    return r
+    with _repo_lock(repo):
+        path = Path(path)
+        if not (path / ".git").exists():
+            raise Refusal(f"{path} is not a git repository")
+        dirty = _git(path, "status", "--porcelain").strip()
+        if dirty:
+            raise Refusal(f"{repo}: working tree is not clean "
+                          f"({len(dirty.splitlines())} change(s))")
+        if sha in reverted_shas(repo):
+            raise Refusal(f"{repo}: {sha} is already discarded")
+        if sha in reverted_revert_shas(repo):
+            raise Refusal(f"{repo}: {sha} is a discard commit")
+        match = next((c for c in pending_commits(path) if c["sha"] == sha), None)
+        if match is None:
+            raise Refusal(f"{repo}: {sha} is not a pending fix")
+        if current_branch(path) != WORK_BRANCH:
+            _git(path, "checkout", "-q", WORK_BRANCH)
+        r = Revert(id=new_revert_id(repo), repo=repo, sha=sha,
+                   subject=match["subject"], status="reverted", note="",
+                   at=_stamp())
+        p = subprocess.run(["git", "-C", str(path), "revert", "--no-edit", sha],
+                           capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+        if p.returncode != 0:
+            subprocess.run(["git", "-C", str(path), "revert", "--abort"],
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
+            note = "revert conflict; resolve by hand"
+            if _git(path, "status", "--porcelain", check=False).strip():
+                note += "; tree left mid-conflict"
+            r = replace(r, status="failed", note=note)
+        else:
+            r = replace(r, revert_sha=_git(path, "rev-parse", "--short", "HEAD",
+                                           check=False).strip())
+        save_revert(r)
+        return r
 
 
 def discard_branch(
@@ -578,21 +579,23 @@ def land(repo: str, path: Path, run, record: Landing | None = None,
 
         def restore() -> None:
             subprocess.run(["git", "-C", str(path), "merge", "--abort"],
-                           capture_output=True)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
             cur = _git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
             if cur == base:
                 subprocess.run(["git", "-C", str(path), "reset", "--hard", pre],
-                               capture_output=True)
+                               capture_output=True, timeout=GIT_TIMEOUT_S)
             subprocess.run(["git", "-C", str(path), "checkout", "-q", from_branch],
-                           capture_output=True)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
 
         try:
             _git(path, "checkout", "-q", base)
             ff = subprocess.run(["git", "-C", str(path), "merge", "--ff-only",
-                                 WORK_BRANCH], capture_output=True, text=True)
+                                 WORK_BRANCH], capture_output=True, text=True,
+                                timeout=GIT_TIMEOUT_S)
             if ff.returncode != 0:
                 m = subprocess.run(["git", "-C", str(path), "merge", "--no-edit",
-                                    WORK_BRANCH], capture_output=True, text=True)
+                                    WORK_BRANCH], capture_output=True, text=True,
+                                   timeout=GIT_TIMEOUT_S)
                 if m.returncode != 0:
                     restore()
                     return finish(record, "failed", "merge conflict; resolve by hand",
@@ -613,7 +616,7 @@ def land(repo: str, path: Path, run, record: Landing | None = None,
                 fn = replace(fn, decisions=tuple(decisions))
             fieldnotes.save(fn)
             subprocess.run(["git", "-C", str(path), "branch", "-d", WORK_BRANCH],
-                           capture_output=True)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
             (clean_fn or default_clean)(path, "")
             return out
         except Exception as exc:                              # noqa: BLE001
@@ -722,14 +725,14 @@ def autoland(
 
         def restore_work() -> None:
             subprocess.run(["git", "-C", str(path), "merge", "--abort"],
-                           capture_output=True)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
             cur = _git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
             if cur == base:
                 subprocess.run(["git", "-C", str(path), "reset", "--hard", pre],
-                               capture_output=True)
+                               capture_output=True, timeout=GIT_TIMEOUT_S)
             if _has_branch(path, WORK_BRANCH):
                 subprocess.run(["git", "-C", str(path), "checkout", "-q", WORK_BRANCH],
-                               capture_output=True)
+                               capture_output=True, timeout=GIT_TIMEOUT_S)
 
         try:
             if current_branch(path) != WORK_BRANCH:
@@ -870,14 +873,18 @@ def autoland(
                     review_id=rev_out.review_id, findings=rev_out.issues,
                 )
 
-            # Verify read-only Tier 3/4 sessions did not dirty or advance foreman/work
+            # Verify read-only Tier 3/4 sessions did not dirty, switch, or advance foreman/work
+            post_walk_branch = current_branch(path)
             post_walk_dirty = _git(path, "status", "--porcelain").strip()
             post_walk_tip = ref_sha(path, WORK_BRANCH, short=True)
-            if post_walk_dirty or post_walk_tip != work_tip:
+            if post_walk_branch != WORK_BRANCH or post_walk_dirty or post_walk_tip != work_tip:
+                if post_walk_branch != WORK_BRANCH:
+                    subprocess.run(["git", "-C", str(path), "checkout", "-f", WORK_BRANCH],
+                                   capture_output=True, timeout=GIT_TIMEOUT_S)
                 subprocess.run(["git", "-C", str(path), "reset", "--hard", work_tip],
-                               capture_output=True)
+                               capture_output=True, timeout=GIT_TIMEOUT_S)
                 subprocess.run(["git", "-C", str(path), "clean", "-fd"],
-                               capture_output=True)
+                               capture_output=True, timeout=GIT_TIMEOUT_S)
                 return fail_or_exhaust(
                     "read-only verification mutated work tree; reset cleanly",
                     tier="review", gate=gate, bundle=emu_out.bundle,
@@ -892,10 +899,12 @@ def autoland(
                 save(record)
             _git(path, "checkout", "-q", base)
             ff = subprocess.run(["git", "-C", str(path), "merge", "--ff-only",
-                                 WORK_BRANCH], capture_output=True, text=True)
+                                 WORK_BRANCH], capture_output=True, text=True,
+                                timeout=GIT_TIMEOUT_S)
             if ff.returncode != 0:
                 m = subprocess.run(["git", "-C", str(path), "merge", "--no-edit",
-                                    WORK_BRANCH], capture_output=True, text=True)
+                                    WORK_BRANCH], capture_output=True, text=True,
+                                   timeout=GIT_TIMEOUT_S)
                 if m.returncode != 0:
                     restore_work()
                     return fail_or_exhaust("merge conflict; resolve by hand",
@@ -931,7 +940,7 @@ def autoland(
             )
             fieldnotes.save(fn)
             subprocess.run(["git", "-C", str(path), "branch", "-d", WORK_BRANCH],
-                           capture_output=True)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
             (clean_fn or default_clean)(path, release_pkg)
             return out
         except Exception as exc:                              # noqa: BLE001
@@ -943,12 +952,13 @@ def undo_landing(
     landing_id: str, path: Path, run, *, release_pkg: str = "", clean_fn=None
 ) -> Landing:
     """Append a `git revert` on `base` undoing a passed landing, re-gated."""
-    rec = load(landing_id)
-    if rec.status != "passed" or not rec.post:
-        raise Refusal(f"{rec.repo}: landing {landing_id} is not a passed landing")
-    if rec.undone_sha:
-        raise Refusal(f"{rec.repo}: landing {landing_id} was already undone ({rec.undone_sha})")
-    with _repo_lock(rec.repo):
+    repo = load(landing_id).repo
+    with _repo_lock(repo):
+        rec = load(landing_id)
+        if rec.status != "passed" or not rec.post:
+            raise Refusal(f"{rec.repo}: landing {landing_id} is not a passed landing")
+        if rec.undone_sha:
+            raise Refusal(f"{rec.repo}: landing {landing_id} was already undone ({rec.undone_sha})")
         path = Path(path)
         srun = _locked_run(run)
         if not (path / ".git").exists():
@@ -963,75 +973,72 @@ def undo_landing(
 
         def rollback_base() -> None:
             subprocess.run(["git", "-C", str(path), "revert", "--abort"],
-                           capture_output=True)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
             subprocess.run(["git", "-C", str(path), "reset", "--hard", head_before],
-                           capture_output=True)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
             if prev_branch and prev_branch != rec.base and _has_branch(path, prev_branch):
                 subprocess.run(["git", "-C", str(path), "checkout", "-q", prev_branch],
-                               capture_output=True)
+                               capture_output=True, timeout=GIT_TIMEOUT_S)
 
-        pre_full = ref_sha(path, rec.pre)
-        post_full = ref_sha(path, rec.post)
-        parents = _git(path, "rev-list", "--parents", "-n", "1", post_full).strip().split()[1:]
-        merges_in_range = _git(path, "rev-list", "--merges", f"{pre_full}..{post_full}").strip()
+        try:
+            pre_full = ref_sha(path, rec.pre)
+            post_full = ref_sha(path, rec.post)
+            parents = _git(path, "rev-list", "--parents", "-n", "1", post_full).strip().split()[1:]
+            merges_in_range = _git(path, "rev-list", "--merges", f"{pre_full}..{post_full}").strip()
 
-        if len(parents) > 1 and pre_full in parents:
-            parent_num = str(parents.index(pre_full) + 1)
-            p = subprocess.run(
-                ["git", "-C", str(path), "revert", "--no-edit", "-m", parent_num, post_full],
-                capture_output=True, text=True,
-            )
-            if p.returncode != 0:
-                rollback_base()
-                raise Refusal(f"{rec.repo}: undo revert conflict on {rec.base}; resolve by hand")
-        elif len(parents) == 1 and not merges_in_range:
-            p = subprocess.run(
-                ["git", "-C", str(path), "revert", "--no-edit", "--no-commit",
-                 f"{pre_full}..{post_full}"],
-                capture_output=True, text=True,
-            )
-            if p.returncode != 0:
-                rollback_base()
-                raise Refusal(f"{rec.repo}: undo revert conflict on {rec.base}; resolve by hand")
-            c = subprocess.run(
-                ["git", "-C", str(path), "commit", "-qm",
-                 f"Revert landing {rec.id} ({rec.post})"],
-                capture_output=True, text=True,
-            )
-            if c.returncode != 0:
-                rollback_base()
-                raise Refusal(f"{rec.repo}: undo commit failed ({c.stderr.strip() or c.stdout.strip()})")
-        else:
-            patch_proc = subprocess.run(
-                ["git", "-C", str(path), "diff", "--binary", "--full-index", post_full, pre_full],
-                capture_output=True,
-            )
-            if patch_proc.returncode != 0:
-                rollback_base()
-                raise Refusal(f"{rec.repo}: could not compute undo diff on {rec.base}")
-            if patch_proc.stdout:
-                ap = subprocess.run(
-                    ["git", "-C", str(path), "apply", "--3way", "--index"],
-                    input=patch_proc.stdout,
-                    capture_output=True,
+            if len(parents) > 1 and pre_full in parents:
+                parent_num = str(parents.index(pre_full) + 1)
+                p = subprocess.run(
+                    ["git", "-C", str(path), "revert", "--no-edit", "-m", parent_num, post_full],
+                    capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
                 )
-                unmerged = _git(path, "diff", "--name-only", "--diff-filter=U", check=False).strip()
-                if ap.returncode != 0 or unmerged:
-                    rollback_base()
+                if p.returncode != 0:
                     raise Refusal(f"{rec.repo}: undo revert conflict on {rec.base}; resolve by hand")
-            c = subprocess.run(
-                ["git", "-C", str(path), "commit", "--allow-empty", "-qm",
-                 f"Revert landing {rec.id} ({rec.post})"],
-                capture_output=True, text=True,
-            )
-            if c.returncode != 0:
-                rollback_base()
-                raise Refusal(f"{rec.repo}: undo commit failed ({c.stderr.strip() or c.stdout.strip()})")
+            elif len(parents) == 1 and not merges_in_range:
+                p = subprocess.run(
+                    ["git", "-C", str(path), "revert", "--no-edit", "--no-commit",
+                     f"{pre_full}..{post_full}"],
+                    capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+                )
+                if p.returncode != 0:
+                    raise Refusal(f"{rec.repo}: undo revert conflict on {rec.base}; resolve by hand")
+                c = subprocess.run(
+                    ["git", "-C", str(path), "commit", "-qm",
+                     f"Revert landing {rec.id} ({rec.post})"],
+                    capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+                )
+                if c.returncode != 0:
+                    raise Refusal(f"{rec.repo}: undo commit failed ({c.stderr.strip() or c.stdout.strip()})")
+            else:
+                patch_proc = subprocess.run(
+                    ["git", "-C", str(path), "diff", "--binary", "--full-index", post_full, pre_full],
+                    capture_output=True, timeout=GIT_TIMEOUT_S,
+                )
+                if patch_proc.returncode != 0:
+                    raise Refusal(f"{rec.repo}: could not compute undo diff on {rec.base}")
+                if patch_proc.stdout:
+                    ap = subprocess.run(
+                        ["git", "-C", str(path), "apply", "--3way", "--index"],
+                        input=patch_proc.stdout,
+                        capture_output=True, timeout=GIT_TIMEOUT_S,
+                    )
+                    unmerged = _git(path, "diff", "--name-only", "--diff-filter=U", check=False).strip()
+                    if ap.returncode != 0 or unmerged:
+                        raise Refusal(f"{rec.repo}: undo revert conflict on {rec.base}; resolve by hand")
+                c = subprocess.run(
+                    ["git", "-C", str(path), "commit", "--allow-empty", "-qm",
+                     f"Revert landing {rec.id} ({rec.post})"],
+                    capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+                )
+                if c.returncode != 0:
+                    raise Refusal(f"{rec.repo}: undo commit failed ({c.stderr.strip() or c.stdout.strip()})")
 
-        gate = run_gate(path, srun)
-        if not gate.passed:
+            gate = run_gate(path, srun)
+            if not gate.passed:
+                raise Refusal(f"{rec.repo}: undo failed gate ({gate.reason}); {rec.base} left unchanged")
+        except Exception:
             rollback_base()
-            raise Refusal(f"{rec.repo}: undo failed gate ({gate.reason}); {rec.base} left unchanged")
+            raise
 
         revert_sha = ref_sha(path, rec.base, short=True)
         stamp = _stamp()
@@ -1066,16 +1073,17 @@ def reconcile_interrupted(path_for) -> int:
                 n += 1
                 continue
             subprocess.run(["git", "-C", str(path), "merge", "--abort"],
-                           capture_output=True)
+                           capture_output=True, timeout=GIT_TIMEOUT_S)
             cur = _git(path, "rev-parse", "--abbrev-ref", "HEAD",
                        check=False).strip()
             if cur == l.base and l.pre:
                 subprocess.run(["git", "-C", str(path), "reset", "--hard", l.pre],
-                               capture_output=True)
+                               capture_output=True, timeout=GIT_TIMEOUT_S)
                 cur = l.base
             if cur == l.base:
                 subprocess.run(["git", "-C", str(path), "checkout", "-q",
-                                l.from_branch], capture_output=True)
+                                l.from_branch], capture_output=True,
+                               timeout=GIT_TIMEOUT_S)
         finish(l, "failed", "interrupted: the server restarted while this ran")
         n += 1
     return n

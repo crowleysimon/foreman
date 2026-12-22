@@ -27,6 +27,7 @@ import fixqueue
 import plans
 import registry as registry_mod
 from critique import CRITIQUE_PERMISSIONS
+from runner import GIT_TIMEOUT_S
 import session_runner
 import usage
 from sweepbridge import Evidence, Finding
@@ -212,17 +213,25 @@ def bootstrap_app(
     pkg = _wire_app_gradle(gradle_path)
 
     if not (app_dir / ".git").exists():
-        subprocess.run(["git", "-C", str(app_dir), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(app_dir), "init", "-q", "-b", "main"],
+                       check=True, timeout=GIT_TIMEOUT_S)
         name_cfg = subprocess.run(["git", "-C", str(app_dir), "config", "user.name"],
-                                  capture_output=True, text=True)
+                                  capture_output=True, text=True,
+                                  timeout=GIT_TIMEOUT_S)
         if name_cfg.returncode != 0 or not name_cfg.stdout.strip():
-            subprocess.run(["git", "-C", str(app_dir), "config", "user.name", "foreman"], check=True)
+            subprocess.run(["git", "-C", str(app_dir), "config", "user.name", "foreman"],
+                           check=True, timeout=GIT_TIMEOUT_S)
         email_cfg = subprocess.run(["git", "-C", str(app_dir), "config", "user.email"],
-                                   capture_output=True, text=True)
+                                   capture_output=True, text=True,
+                                   timeout=GIT_TIMEOUT_S)
         if email_cfg.returncode != 0 or not email_cfg.stdout.strip():
-            subprocess.run(["git", "-C", str(app_dir), "config", "user.email", "foreman@local"], check=True)
-        subprocess.run(["git", "-C", str(app_dir), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(app_dir), "commit", "-qm", "chore: initial app scaffold wired to family-ui"], check=True)
+            subprocess.run(["git", "-C", str(app_dir), "config", "user.email", "foreman@local"],
+                           check=True, timeout=GIT_TIMEOUT_S)
+        subprocess.run(["git", "-C", str(app_dir), "add", "-A"],
+                       check=True, timeout=GIT_TIMEOUT_S)
+        subprocess.run(["git", "-C", str(app_dir), "commit", "-qm",
+                        "chore: initial app scaffold wired to family-ui"],
+                       check=True, timeout=GIT_TIMEOUT_S)
 
     raw = appstate.read_json(cfg_path, {}, want=dict)
     apps_obj = dict(raw.get("apps") or {})
