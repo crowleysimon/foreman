@@ -124,7 +124,11 @@ def handle_get(req, api, path):
         return req._json(200, {"patterns": [api.dataclasses.asdict(p) for p in pats]})
     m = api._REPAIR_LIVE_RE.match(path)
     if m:
-        r, refusal = api._repair_for_live(m.group(1))
+        rid = m.group(1)
+        if (not api._SAFE.match(rid)
+                or api.safe_child_path(api.repair.REPAIR_DIR, f"{rid}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
+        r, refusal = api._repair_for_live(rid)
         if refusal is not None:
             return req._send(*refusal, "text/plain")
         payload, refusal = api._live_payload(r.session_id, r.status)
@@ -136,11 +140,9 @@ def handle_get(req, api, path):
 
 def handle_post(req, api, path):
     if path == "/api/queue/prove":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         repo = str(payload.get("repo", ""))
         task_id = str(payload.get("task", ""))
         reg = api._registry()
@@ -173,11 +175,9 @@ def handle_post(req, api, path):
             api._enqueue(("prove", repo, task_id), job)
         return req._json(202, {"task": task_id})
     if path == "/api/queue/sync":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         repo = str(payload.get("repo", ""))
         if repo not in api._registry().names():
             return req._send(400, b"unknown repo", "text/plain")
@@ -192,11 +192,9 @@ def handle_post(req, api, path):
         api.sync_repo(repo, review_findings)     # merge, never replace
         return req._json(200, api._queue_rows(repo))
     if path == "/api/plans/dispatch":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         repo = str(payload.get("repo", ""))
         item_id = str(payload.get("item_id", ""))
         reg = api._registry()
@@ -254,11 +252,9 @@ def handle_post(req, api, path):
                                 "task_id": task_id,
                                 "waiting": api._session_count() >= reg.max_concurrent})
     if path == "/api/plans/triage":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         repo = str(payload.get("repo", ""))
         item_id = str(payload.get("item_id", ""))
         reg = api._registry()
@@ -303,11 +299,9 @@ def handle_post(req, api, path):
         return req._json(200, {"proposal_id": prop.id,
                                 "proposal_status": prop.status})
     if path == "/api/plans/checklist":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         repo = str(payload.get("repo", ""))
         item_id = str(payload.get("item_id", ""))
         done = bool(payload.get("done", False))
@@ -333,10 +327,14 @@ def handle_post(req, api, path):
                                 "items": sum(len(v) for v in scan.values())})
     m = api._REPAIR_ANSWER_RE.match(path)
     if m:
+        rid = m.group(1)
+        if (not api._SAFE.match(rid)
+                or api.safe_child_path(api.repair.REPAIR_DIR, f"{rid}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
         payload, refusal = req._json_body()
         if refusal is not None:
             return req._send(*refusal, "text/plain")
-        r, refusal = api._repair_for_live(m.group(1))
+        r, refusal = api._repair_for_live(rid)
         if refusal is not None:
             return req._send(*refusal, "text/plain")
         resp, refusal = api._answer_payload(r.session_id, payload)
@@ -462,16 +460,9 @@ def handle_post(req, api, path):
         repo = m.group(1)
         if not api._SAFE.match(repo) or repo not in api._registry().names():
             return req._send(404, b"no such repo", "text/plain")
-        raw_len = int(req.headers.get("Content-Length", "0") or 0)
-        payload: dict = {}
-        if raw_len > 0:
-            try:
-                parsed = api.json.loads(req.rfile.read(raw_len) or b"{}")
-            except ValueError:
-                return req._send(400, b"unparseable body", "text/plain")
-            if not isinstance(parsed, dict):
-                return req._send(400, b"unparseable body", "text/plain")
-            payload = parsed
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         approve_sig = bool(payload.get("approve_significant"))
         retry_auto = bool(payload.get("retry_autoland"))
         p = api.app_root(repo)
@@ -573,6 +564,9 @@ def handle_post(req, api, path):
     m = api._LANDING_UNDO_RE.match(path)
     if m:
         lid = m.group(1)
+        if (not api._SAFE.match(lid)
+                or api.safe_child_path(api.landing.LANDINGS_DIR, f"{lid}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
         try:
             target = api.landing.load(lid)
         except ValueError:
@@ -610,6 +604,9 @@ def handle_post(req, api, path):
     m = api._LANDING_PROPAGATE_RE.match(path)
     if m:
         lid = m.group(1)
+        if (not api._SAFE.match(lid)
+                or api.safe_child_path(api.landing.LANDINGS_DIR, f"{lid}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
         try:
             target = api.landing.load(lid)
         except ValueError:
@@ -650,6 +647,9 @@ def handle_post(req, api, path):
     m = api._PATTERN_RETIRE_RE.match(path)
     if m:
         key = m.group(1)
+        if (not api._SAFE.match(key)
+                or api.safe_child_path(api.patterns.PATTERNS_DIR, f"{key}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
         try:
             pat = api.patterns.retire(key)
         except ValueError:
@@ -658,7 +658,10 @@ def handle_post(req, api, path):
     m = api._PATTERN_REPROPOSE_RE.match(path)
     if m:
         key, app = m.groups()
-        if app not in api._registry().names():
+        if (not api._SAFE.match(key)
+                or api.safe_child_path(api.patterns.PATTERNS_DIR, f"{key}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
+        if app in ("", ".", "..") or not api._SAFE.match(app) or app not in api._registry().names():
             return req._send(400, b"unknown repo", "text/plain")
         try:
             pat = api.patterns.clear_denial(key, app)
@@ -685,11 +688,9 @@ def handle_post(req, api, path):
         repo = m.group(1)
         if not api._SAFE.match(repo) or repo not in api._registry().names():
             return req._send(404, b"no such repo", "text/plain")
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         sha = str(payload.get("sha", "")).strip()
         if not api._SHA_RE.match(sha):
             return req._send(400, b"blank or malformed sha", "text/plain")

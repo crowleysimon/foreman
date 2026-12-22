@@ -354,7 +354,8 @@ class SecurityTest(LiveServerTestCase):
                 "GET", "/api/status", headers={"Host": host}
             )
             self.assertEqual(status, 200, (host, body))
-        for host in ("[::2]:8766", "[::1"):
+        for host in ("[::2]:8766", "[::1", "[::1]evil.example",
+                     "[::1]:", "[::1]:99999", "localhost:abc", "127.0.0.1:0"):
             status, _h, _b = self.request(
                 "GET", "/api/status", headers={"Host": host}
             )
@@ -363,14 +364,58 @@ class SecurityTest(LiveServerTestCase):
     def test_legitimate_localhost_origin_is_accepted(self):
         harness.build_sample(appstate.RUNS_DIR / "run-1")
         status, _h, _b = self.request(
-            "GET", "/api/runs", headers={"Origin": "http://localhost:8766"}
+            "GET", "/api/runs", headers={"Origin": f"http://localhost:{self.port}"}
         )
         self.assertEqual(status, 200)
 
     def test_legitimate_127_origin_is_accepted(self):
         harness.build_sample(appstate.RUNS_DIR / "run-1")
         status, _h, _b = self.request(
-            "GET", "/api/runs", headers={"Origin": "http://127.0.0.1:8766"}
+            "GET", "/api/runs", headers={"Origin": f"http://127.0.0.1:{self.port}"}
+        )
+        self.assertEqual(status, 200)
+
+    def test_matching_ipv6_and_default_port_origins_are_accepted(self):
+        status, _h, _b = self.request(
+            "GET", "/api/status",
+            headers={"Host": f"[::1]:{self.port}",
+                     "Origin": f"http://[::1]:{self.port}"},
+        )
+        self.assertEqual(status, 200)
+        status, _h, _b = self.request(
+            "GET", "/api/status",
+            headers={"Host": "127.0.0.1", "Origin": "http://localhost"},
+        )
+        self.assertEqual(status, 200)
+
+    def test_cross_port_origin_is_rejected(self):
+        for method, path in (("GET", "/api/runs"), ("POST", "/api/queue/sync")):
+            status, _h, _b = self.request(
+                method, path,
+                headers={"Host": f"127.0.0.1:{self.port}",
+                         "Origin": "http://localhost:3000"},
+            )
+            self.assertEqual(status, 403, (method, path))
+        status, _h, _b = self.request(
+            "POST", "/api/queue/sync",
+            headers={"Host": "127.0.0.1", "Origin": "http://localhost:8080"},
+        )
+        self.assertEqual(status, 403)
+        status, _h, _b = self.request(
+            "POST", "/api/queue/sync",
+            headers={"Host": f"127.0.0.1:{self.port}",
+                     "Origin": "http://127.0.0.1:notaport"},
+        )
+        self.assertEqual(status, 403)
+
+    def test_sec_fetch_site_cross_site_is_rejected(self):
+        for method, path in (("GET", "/api/status"), ("POST", "/api/queue/sync")):
+            status, _h, _b = self.request(
+                method, path, headers={"Sec-Fetch-Site": "cross-site"}
+            )
+            self.assertEqual(status, 403, (method, path))
+        status, _h, _b = self.request(
+            "GET", "/api/status", headers={"Sec-Fetch-Site": "same-origin"}
         )
         self.assertEqual(status, 200)
 
@@ -394,6 +439,172 @@ class SecurityTest(LiveServerTestCase):
             status, _h, body = self.request("GET", path)
             self.assertIn(status, (400, 404), path)
             self.assertNotIn(b"class Foreman", body, path)
+
+    def test_path_traversal_ids_return_400(self):
+        harness.build_sample(appstate.RUNS_DIR / "run-1")
+        bad_gets = [
+            "/api/runs/..",
+            "/api/runs/.",
+            "/api/runs/foo/shots/..png",
+            "/api/runs/../shots/0001-home.png",
+            "/api/batches/..",
+            "/api/batches/../diff",
+            "/api/batches/../entries/t1/live",
+            "/api/critiques/../live",
+            "/api/probes/../live",
+            "/api/repairs/../live",
+        ]
+        for path in bad_gets:
+            status, _h, body = self.request("GET", path)
+            self.assertEqual(status, 400, (path, body))
+        bad_posts = [
+            "/api/runs/../decisions",
+            "/api/batches/../entries/t1/abort",
+            "/api/batches/../entries/t1/answer",
+            "/api/critiques/../answer",
+            "/api/probes/../answer",
+            "/api/repairs/../answer",
+            "/api/landings/../undo",
+            "/api/landings/../propagate",
+            "/api/patterns/../retire",
+            "/api/patterns/../repropose/R",
+        ]
+        for path in bad_posts:
+            status, _h, body = self.request("POST", path, body=b"{}")
+            self.assertEqual(status, 400, (path, body))
+
+    def test_symlink_escape_is_rejected_and_colon_task_id_is_allowed(self):
+        orig_batches = batch_mod.BATCH_DIR
+        batch_mod.BATCH_DIR = self.tmp / "batches"
+        try:
+            outside = self.tmp / "outside.png"
+            outside.write_bytes(harness.PNG_1PX)
+            shots = appstate.RUNS_DIR / "esc" / "shots"
+            shots.mkdir(parents=True)
+            (shots / "0001-escape.png").symlink_to(outside)
+            status, _h, _b = self.request("GET", "/api/runs/esc/shots/0001-escape.png")
+            self.assertEqual(status, 400)
+            status, _h, _b = self.request(
+                "GET", "/api/batches/missing-batch/entries/Clock:review:abcd/live"
+            )
+            self.assertEqual(status, 404)
+        finally:
+            batch_mod.BATCH_DIR = orig_batches
+
+    def test_batch_diff_rejects_git_flag_commits_and_shows_valid_sha(self):
+        from test_landing import a_repo
+
+        orig_batches = batch_mod.BATCH_DIR
+        orig_cfg = registry.CONFIG_PATH
+        batch_mod.BATCH_DIR = self.tmp / "batches"
+        repo_path = a_repo(self.tmp)
+        registry.CONFIG_PATH = self.tmp / "foreman.json"
+        registry.CONFIG_PATH.write_text(json.dumps({
+            "apps": {"R": {"path": str(repo_path)}},
+        }), encoding="utf-8")
+        try:
+            b = batch_mod.new_batch("R", ["R:t1"], "2026-10-05T00:00:00Z")
+            batch_mod.save(b)
+            sha = landing.pending_commits(repo_path)[0]["sha"]
+            for bad in ("--stdin", "--all", f"{sha},--all", "not-a-sha"):
+                status, _h, body = self.request(
+                    "GET", f"/api/batches/{b.id}/diff?commits={bad}"
+                )
+                self.assertEqual(status, 400, (bad, body))
+            status, _h, body = self.request(
+                "GET", f"/api/batches/{b.id}/diff?commits={sha}"
+            )
+            self.assertEqual(status, 200, body)
+            self.assertIn(b"commit ", body)
+            self.assertIn(b"diff --git", body)
+        finally:
+            batch_mod.BATCH_DIR = orig_batches
+            registry.CONFIG_PATH = orig_cfg
+
+    def test_post_non_object_json_returns_400(self):
+        harness.build_sample(appstate.RUNS_DIR / "run-1")
+        paths = [
+            "/api/proposals/sync",
+            "/api/queue/sync",
+            "/api/batches/dispatch",
+            "/api/probes/start",
+            "/api/critiques/start",
+            "/api/queue/prove",
+            "/api/plans/dispatch",
+            "/api/plans/triage",
+            "/api/plans/checklist",
+            "/api/runs/run-1/decisions",
+            "/api/repos/R/land",
+            "/api/repos/R/revert",
+            "/api/proposals/R:proposal:abc/deny",
+        ]
+        orig_cfg = registry.CONFIG_PATH
+        registry.CONFIG_PATH = self.tmp / "foreman.json"
+        registry.CONFIG_PATH.write_text(json.dumps({
+            "apps": {"R": {"path": str(self.tmp / "R")}},
+        }), encoding="utf-8")
+        try:
+            for path in paths:
+                status, _h, body = self.request(
+                    "POST", path, body=b"[]",
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(status, 400, (path, body))
+                self.assertIn(b"unparseable", body, path)
+        finally:
+            registry.CONFIG_PATH = orig_cfg
+
+    def test_post_oversized_and_invalid_content_length(self):
+        import http.client
+
+        for path in ("/api/proposals/sync", "/api/queue/sync",
+                     "/api/batches/dispatch", "/api/autopilot"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.putrequest("POST", path)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(1_048_576 + 1))
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 413, path)
+            finally:
+                conn.close()
+        for bad_len in ("-1", "abc"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.putrequest("POST", "/api/queue/sync")
+                conn.putheader("Content-Length", bad_len)
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400, bad_len)
+            finally:
+                conn.close()
+
+    def test_security_headers_present_on_responses(self):
+        harness.build_sample(appstate.RUNS_DIR / "run-1")
+        expected = {
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY",
+            "referrer-policy": "no-referrer",
+            "content-security-policy": (
+                "default-src 'self'; img-src 'self' data:; "
+                "style-src 'self' 'unsafe-inline'; script-src 'self'"
+            ),
+        }
+        cases = [
+            ("GET", "/", {}, 200),
+            ("GET", "/static/style.css", {}, 200),
+            ("GET", "/api/runs", {}, 200),
+            ("GET", "/api/runs/run-1/shots/0001-home.png", {}, 200),
+            ("GET", "/api/runs", {"Origin": "http://evil.example"}, 403),
+        ]
+        for method, path, hdrs, want_status in cases:
+            status, headers, _b = self.request(method, path, headers=hdrs)
+            self.assertEqual(status, want_status, (method, path, hdrs))
+            for k, v in expected.items():
+                self.assertEqual(headers.get(k), v, (method, path, k, headers))
 
 
 import sweepbridge  # noqa: F401 — must come first: it appends sweep to sys.path

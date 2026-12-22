@@ -15,14 +15,18 @@ def handle_get(req, api, path):
         rid, name = m.groups()
         if not api._SAFE.match(rid) or not api._SAFE.match(name):
             return req._send(400, b"bad path", "text/plain")
-        p = api.appstate.RUNS_DIR / rid / "shots" / name
+        p = api.safe_child_path(api.appstate.RUNS_DIR, rid, "shots", name)
+        if p is None:
+            return req._send(400, b"bad path", "text/plain")
         if not p.is_file():
             return req._send(404, b"no such shot", "text/plain")
         return req._file(p, "image/png")
     m = api._RUN_RE.match(path)
     if m:
         rid = m.group(1)
-        root = api.appstate.RUNS_DIR / rid
+        root = api.safe_child_path(api.appstate.RUNS_DIR, rid)
+        if root is None:
+            return req._send(400, b"bad path", "text/plain")
         if not root.is_dir():
             return req._send(404, b"no such run", "text/plain")
         try:
@@ -76,8 +80,14 @@ def handle_get(req, api, path):
     m = api._BATCH_DIFF_RE.match(path)
     if m:
         bid = m.group(1)
-        if not api._SAFE.match(bid):
+        if (not api._SAFE.match(bid)
+                or api.safe_child_path(api.batch_mod.BATCH_DIR, f"{bid}.json") is None):
             return req._send(400, b"bad path", "text/plain")
+        commit_params = api.parse_qs(api.urlparse(req.path).query).get("commits", [""])
+        raw_tokens = [c.strip() for raw in commit_params for c in raw.split(",") if c.strip()]
+        if any(not api._SHA_RE.match(c) for c in raw_tokens):
+            return req._send(400, b"invalid commit sha", "text/plain")
+        wanted = raw_tokens[:20]
         try:
             b = api.batch_mod.load(bid)
         except ValueError:
@@ -88,20 +98,20 @@ def handle_get(req, api, path):
             return req._send(404, b"no such repo", "text/plain")
         if not root.is_dir():
             return req._send(404, b"no such repo", "text/plain")
-        wanted = [c for c in api.urlparse(req.path).query
-                  .replace("commits=", "").split(",") if api._SAFE.match(c)]
         out: list[str] = []
-        for c in wanted[:20]:
-            p = api.subprocess.run(["git", "-C", str(root), "show", "--stat",
-                                "--patch", c],
-                               capture_output=True, text=True)
+        for c in wanted:
+            p = api.subprocess.run(
+                ["git", "-C", str(root), "show", "--stat", "--patch",
+                 "--end-of-options", c, "--"],
+                capture_output=True, text=True)
             out.append(p.stdout or p.stderr)
         body = ("\n".join(out) or "(no commits recorded for this batch)").encode("utf-8")
         return req._send(200, body, "text/plain")
     m = api._BATCH_RE.match(path)
     if m:
         bid = m.group(1)
-        if not api._SAFE.match(bid):
+        if (not api._SAFE.match(bid)
+                or api.safe_child_path(api.batch_mod.BATCH_DIR, f"{bid}.json") is None):
             return req._send(400, b"bad path", "text/plain")
         try:
             b = api.batch_mod.load(bid)
@@ -124,7 +134,9 @@ def handle_get(req, api, path):
     if m:
         bid, task_id = m.groups()
         task_id = api.unquote(task_id)
-        if not api._SAFE.match(bid):
+        if (not api._SAFE.match(bid)
+                or api.safe_child_path(api.batch_mod.BATCH_DIR, f"{bid}.json") is None
+                or not task_id or task_id in (".", "..") or "\x00" in task_id):
             return req._send(400, b"bad path", "text/plain")
         entry, refusal = api._live_entry(bid, task_id)
         if refusal is not None:
@@ -138,11 +150,9 @@ def handle_get(req, api, path):
 
 def handle_post(req, api, path):
     if path == "/api/batches/dispatch":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         reg = api._registry()
         if payload.get("all"):
             if not api.ensure_service():
@@ -203,7 +213,9 @@ def handle_post(req, api, path):
     if m:
         bid, task_id = m.groups()
         task_id = api.unquote(task_id)
-        if not api._SAFE.match(bid):
+        if (not api._SAFE.match(bid)
+                or api.safe_child_path(api.batch_mod.BATCH_DIR, f"{bid}.json") is None
+                or not task_id or task_id in (".", "..") or "\x00" in task_id):
             return req._send(400, b"bad path", "text/plain")
         payload, refusal = req._json_body()
         if refusal is not None:
@@ -219,6 +231,10 @@ def handle_post(req, api, path):
     if m:
         bid, task_id = m.groups()
         task_id = api.unquote(task_id)
+        if (not api._SAFE.match(bid)
+                or api.safe_child_path(api.batch_mod.BATCH_DIR, f"{bid}.json") is None
+                or not task_id or task_id in (".", "..") or "\x00" in task_id):
+            return req._send(400, b"bad path", "text/plain")
         try:
             b = api.batch_mod.load(bid)
         except ValueError:
@@ -234,18 +250,18 @@ def handle_post(req, api, path):
     m = api._DEC_RE.match(path)
     if m:
         rid = m.group(1)
-        root = api.appstate.RUNS_DIR / rid
+        root = api.safe_child_path(api.appstate.RUNS_DIR, rid)
+        if root is None:
+            return req._send(400, b"bad path", "text/plain")
         if not root.is_dir():
             return req._send(404, b"no such run", "text/plain")
         try:
             b = api.read_bundle(root)
         except ValueError as exc:
             return req._send(400, str(exc).encode("utf-8"), "text/plain")
-        try:
-            n = int(req.headers.get("Content-Length", "0"))
-            payload = api.json.loads(req.rfile.read(n) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
 
         req_shot_id = payload.get("shot_id")
         try:

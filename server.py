@@ -96,6 +96,32 @@ _SAFE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SHA_RE = re.compile(r"^[0-9a-f]{4,40}$")
 
 _LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_CSP = (
+    "default-src 'self'; img-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; script-src 'self'"
+)
+
+
+def safe_child_path(base_dir: Path, *parts: str) -> Path | None:
+    """Resolve `base_dir / parts...` strictly inside `base_dir`, or None."""
+    if not parts:
+        return None
+    for part in parts:
+        if (not isinstance(part, str)
+                or part in ("", ".", "..")
+                or ".." in part
+                or "\x00" in part
+                or "/" in part
+                or "\\" in part):
+            return None
+    try:
+        base = base_dir.resolve()
+        candidate = base.joinpath(*parts).resolve()
+        if candidate == base or not candidate.is_relative_to(base):
+            return None
+    except (OSError, ValueError):
+        return None
+    return candidate
 
 # Two dispatch POSTs can both pass the per-repo guard before either saves its
 # record; this lock makes the check and the save one step. It is not held
@@ -188,25 +214,72 @@ _MODEL_LOCK = threading.Lock()
 _RERUNNABLE = frozenset(s for s in STATUSES if s not in TERMINAL)
 
 
-def _host_is_local(host_header: str) -> bool:
-    """True when the Host header names localhost (with or without port)."""
+def _parse_host_port(host_header: str) -> tuple[str, int | None] | None:
+    """Parse Host into (lowercase hostname, explicit port or None), or None if malformed."""
     host = host_header.strip()
     if not host:
-        return True  # absent Host is accepted (non-browser client)
+        return "", None
     if host.startswith("["):
-        hostname = host[1:].split("]", 1)[0] if "]" in host else host
-    elif ":" in host:
-        hostname = host.rsplit(":", 1)[0]
-    else:
-        hostname = host
-    return hostname.lower() in _LOCAL_HOSTNAMES
+        inner, sep, rest = host[1:].partition("]")
+        if not sep:
+            return None
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None
+            port = int(rest[1:])
+            if not (1 <= port <= 65535):
+                return None
+        else:
+            port = None
+        return inner.lower(), port
+    if ":" in host:
+        hostname, port_str = host.rsplit(":", 1)
+        if not port_str.isdigit():
+            return None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        return hostname.lower(), port
+    return host.lower(), None
 
 
-def _origin_is_local(origin_header: str) -> bool:
-    """True when the Origin header absent (non-browser) or names localhost."""
+def _host_is_local(host_header: str) -> bool:
+    """True when the Host header names localhost (with or without valid port)."""
+    if not host_header.strip():
+        return True  # absent Host is accepted (non-browser client)
+    parsed = _parse_host_port(host_header)
+    if parsed is None:
+        return False
+    hostname, _port = parsed
+    return hostname in _LOCAL_HOSTNAMES
+
+
+def _origin_is_local(origin_header: str, host_header: str = "") -> bool:
+    """True when Origin is absent or a local http/https origin matching Host port."""
     if not origin_header:
         return True
-    return (urlparse(origin_header).hostname or "").lower() in _LOCAL_HOSTNAMES
+    parsed = urlparse(origin_header)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in _LOCAL_HOSTNAMES:
+        return False
+    try:
+        origin_port = parsed.port
+    except ValueError:
+        return False
+    if origin_port is None:
+        origin_port = 443 if scheme == "https" else 80
+    if host_header.strip():
+        host_parsed = _parse_host_port(host_header)
+        if host_parsed is None:
+            return False
+        _host_name, host_port = host_parsed
+        expected_port = host_port if host_port is not None else 80
+        if origin_port != expected_port:
+            return False
+    return True
 
 
 def _run_ids() -> list[str]:
@@ -1462,26 +1535,37 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
         pass
 
     def _deny_foreign_origin(self) -> bool:
-        """Reject non-local requests. Ported from superpowers-kanban.
+        """Reject non-local or cross-site requests. Ported from superpowers-kanban.
 
-        Host header must be local for every request. Origin header, when
-        present, must parse to a local hostname. Prefix-matching is not
-        used: http://localhost.evil.example must be rejected.
+        Host header must be local for every request. Sec-Fetch-Site: cross-site
+        is rejected. Origin header, when present, must parse to a local
+        http/https origin whose port matches the Host header's port (default 80).
+        Prefix-matching is not used: http://localhost.evil.example must be rejected.
         """
         host = self.headers.get("Host", "")
         if not _host_is_local(host):
             self._send(403, b"forbidden host", "text/plain")
             return True
+        if self.headers.get("Sec-Fetch-Site", "").strip().lower() == "cross-site":
+            self._send(403, b"forbidden origin", "text/plain")
+            return True
         origin = self.headers.get("Origin", "")
-        if origin and not _origin_is_local(origin):
+        if origin and not _origin_is_local(origin, host):
             self._send(403, b"forbidden origin", "text/plain")
             return True
         return False
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", _CSP)
 
     def _send(self, status: int, body: bytes, ctype: str) -> bool:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
         return True
@@ -1489,19 +1573,34 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
     def _json(self, status: int, obj) -> bool:
         return self._send(status, (json.dumps(obj) + "\n").encode("utf-8"), "application/json")
 
-    def _json_body(self):
+    def _json_body(self, max_bytes: int = 1_048_576):
         """The POST body as a dict, or a named refusal.
 
-        Every answer route refuses an unparseable or non-object body the same
-        way. Returns (payload, None) or (None, (status, body)).
+        Validates non-negative Content-Length <= max_bytes (413 if exceeded),
+        parses JSON, and requires a JSON object. Returns (payload, None) or
+        (None, (status, body)).
         """
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or not raw_len.strip():
+            length = 0
+        else:
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                return None, (400, b"unparseable body")
+        if length < 0:
+            return None, (400, b"unparseable body")
+        if length > max_bytes:
+            return None, (413, b"body too large")
+        raw = self.rfile.read(length) if length > 0 else b""
+        if not raw:
+            return {}, None
         try:
-            payload = json.loads(self.rfile.read(
-                int(self.headers.get("Content-Length", "0"))) or b"{}")
+            payload = json.loads(raw)
         except ValueError:
             return None, (400, b"unparseable body")
         if not isinstance(payload, dict):
-            return None, (400, b"unparseable body")
+            return None, (400, b"unparseable body: must be a JSON object")
         return payload, None
 
     # ---- GET -------------------------------------------------------------
@@ -1517,10 +1616,12 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
             # One safe segment per path component (static/js/*.js); never a
             # dot segment, empty segment or anything _SAFE rejects.
             parts = name.split("/")
-            if (not name or any(p in ("", ".", "..") for p in parts)
-                    or not all(_SAFE.match(p) for p in parts)):
+            if not name or not all(_SAFE.match(p) for p in parts):
                 return self._send(400, b"bad path", "text/plain")
-            return self._file(STATIC / name, mimetypes.guess_type(name)[0] or "application/octet-stream")
+            target = safe_child_path(STATIC, *parts)
+            if target is None:
+                return self._send(400, b"bad path", "text/plain")
+            return self._file(target, mimetypes.guess_type(name)[0] or "application/octet-stream")
 
         api = sys.modules[__name__]
         for routes in (routes_autopilot, routes_proposals, routes_landings,
@@ -1552,6 +1653,7 @@ class ForemanRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(path.stat().st_size))
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(path.read_bytes())
         return True

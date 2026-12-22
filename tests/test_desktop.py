@@ -344,6 +344,162 @@ def _proc_state(pid: int) -> str | None:
     return rest[0] if rest else None
 
 
+class NavigationPolicyTest(unittest.TestCase):
+    def test_classify_navigation_allows_only_same_origin_and_ignores_dangerous_schemes(self):
+        import desktop
+
+        origin = "http://127.0.0.1:8766"
+        for uri in (
+            "http://127.0.0.1:8766",
+            "http://127.0.0.1:8766/",
+            "http://127.0.0.1:8766/api/runs",
+            "http://127.0.0.1:8766?tab=runs#top",
+        ):
+            self.assertEqual(desktop.classify_navigation(uri, origin), "allow", uri)
+        for uri in (
+            "http://127.0.0.1:3000/",
+            "http://localhost:8766/",
+            "http://127.0.0.1:8766.evil.example/",
+            "http://user@127.0.0.1:8766/",
+            "https://example.com/",
+            "mailto:ops@example.com",
+        ):
+            self.assertEqual(desktop.classify_navigation(uri, origin), "external", uri)
+        for uri in (
+            "",
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+        ):
+            self.assertEqual(desktop.classify_navigation(uri, origin), "ignore", uri)
+
+    def test_run_app_wires_decide_policy_on_main_and_popup_views(self):
+        import types
+        import desktop
+
+        launched: list[str] = []
+        views: list = []
+
+        class FakeSignalObject:
+            def __init__(self, *_args, **_kwargs):
+                self.signals: dict[str, list] = {}
+
+            def connect(self, name, fn):
+                self.signals.setdefault(name, []).append(fn)
+
+        class FakeWebView(FakeSignalObject):
+            def __init__(self):
+                super().__init__()
+                views.append(self)
+
+            def get_title(self):
+                return "Foreman"
+
+            def load_uri(self, uri):
+                self.loaded = uri
+
+        class FakeWindow(FakeSignalObject):
+            def set_title(self, *_args):
+                pass
+
+            def set_default_size(self, *_args):
+                pass
+
+            def set_icon_name(self, *_args):
+                pass
+
+            def set_child(self, child):
+                self.child = child
+
+            def present(self):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeApp(FakeSignalObject):
+            def run(self, _argv):
+                for fn in self.signals.get("activate", []):
+                    fn(self)
+                return 0
+
+            def quit(self):
+                pass
+
+        class FakeDecision:
+            def __init__(self, uri):
+                self._uri = uri
+                self.ignored = False
+
+            def get_navigation_action(self):
+                req = types.SimpleNamespace(get_uri=lambda: self._uri)
+                return types.SimpleNamespace(get_request=lambda: req)
+
+            def ignore(self):
+                self.ignored = True
+
+        fake_gtk = types.SimpleNamespace(
+            Application=FakeApp,
+            ApplicationWindow=FakeWindow,
+        )
+        fake_webkit = types.SimpleNamespace(
+            WebView=FakeWebView,
+            PolicyDecisionType=types.SimpleNamespace(
+                NAVIGATION_ACTION="nav",
+                NEW_WINDOW_ACTION="new_window",
+            ),
+        )
+        fake_gio = types.SimpleNamespace(
+            AppInfo=types.SimpleNamespace(
+                launch_default_for_uri=lambda uri, _ctx: launched.append(uri),
+            ),
+        )
+        fake_glib = types.SimpleNamespace(
+            Error=RuntimeError,
+            PRIORITY_DEFAULT=0,
+            unix_signal_add=lambda *_args: None,
+        )
+        fake_repo = types.SimpleNamespace(
+            Gio=fake_gio, GLib=fake_glib, Gtk=fake_gtk, WebKit=fake_webkit,
+        )
+        fake_gi = types.SimpleNamespace(
+            require_version=lambda *_args: None,
+            repository=fake_repo,
+        )
+
+        plan = desktop.LaunchPlan("127.0.0.1", 8766, "http://127.0.0.1:8766/", spawn=False)
+        with patch.object(desktop, "_has_gtk", return_value=True), \
+             patch.object(desktop, "plan_launch", return_value=plan), \
+             patch.dict(sys.modules, {"gi": fake_gi, "gi.repository": fake_repo}):
+            rc = desktop.run_app("127.0.0.1", 8766)
+
+        self.assertEqual(rc, 0)
+        main_view = views[0]
+        self.assertIn("decide-policy", main_view.signals)
+        popup_view = main_view.signals["create"][0](main_view, None)
+        self.assertIn("decide-policy", popup_view.signals)
+
+        for view in (main_view, popup_view):
+            handler = view.signals["decide-policy"][0]
+            same = FakeDecision("http://127.0.0.1:8766/api/status")
+            self.assertFalse(handler(view, same, "nav"))
+            self.assertFalse(same.ignored)
+
+            for bad in ("file:///etc/passwd", "data:text/html,hi", "javascript:alert(1)"):
+                dec = FakeDecision(bad)
+                self.assertTrue(handler(view, dec, "nav"), bad)
+                self.assertTrue(dec.ignored, bad)
+
+            self.assertEqual(launched, [])
+            ext = FakeDecision("https://example.com/")
+            self.assertTrue(handler(view, ext, "nav"))
+            self.assertTrue(ext.ignored)
+            self.assertEqual(launched, ["https://example.com/"])
+            launched.clear()
+
+
 def wait_gone(pid: int, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

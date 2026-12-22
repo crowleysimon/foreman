@@ -80,6 +80,23 @@ def _url(host: str, port: int) -> str:
     return f"http://{browse_host}:{port}/"
 
 
+def classify_navigation(uri: str, origin: str) -> str:
+    """Classify a WebKit navigation URI as 'allow', 'external', or 'ignore'."""
+    if not uri:
+        return "ignore"
+    target = urlsplit(uri)
+    base = urlsplit(origin)
+    scheme = target.scheme.lower()
+    if (scheme == base.scheme.lower()
+            and target.username is None
+            and target.password is None
+            and target.netloc.lower() == base.netloc.lower()):
+        return "allow"
+    if scheme in ("http", "https", "mailto"):
+        return "external"
+    return "ignore"
+
+
 def plan_launch(host: str, port: int) -> LaunchPlan:
     """Attach to an existing Foreman, else spawn on a usable port."""
     if is_foreman_running(host, port):
@@ -367,25 +384,29 @@ def run_app(host: str = HOST_DEFAULT, port: int = PORT_DEFAULT) -> int:
         origin = f"{parts.scheme}://{parts.netloc}"
 
         def on_decide_policy(_view, decision, decision_type):
-            if decision_type != WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+            if decision_type not in (
+                WebKit.PolicyDecisionType.NAVIGATION_ACTION,
+                WebKit.PolicyDecisionType.NEW_WINDOW_ACTION,
+            ):
                 return False
             nav = decision.get_navigation_action()
-            uri = nav.get_request().get_uri()
-            if not uri or uri == origin or uri.startswith(origin + "/"):
-                return False
-            if not uri.startswith(("http://", "https://", "mailto:")):
+            uri = nav.get_request().get_uri() or ""
+            action = classify_navigation(uri, origin)
+            if action == "allow":
                 return False
             decision.ignore()
-            try:
-                Gio.AppInfo.launch_default_for_uri(uri, None)
-            except GLib.Error:
-                pass
+            if action == "external":
+                try:
+                    Gio.AppInfo.launch_default_for_uri(uri, None)
+                except GLib.Error:
+                    pass
             return True
 
         view.connect("decide-policy", on_decide_policy)
 
         def on_create(_view, _nav):
             popup_view = WebKit.WebView()
+            popup_view.connect("decide-policy", on_decide_policy)
             popup = Gtk.ApplicationWindow(application=app)
             popup.set_title("Foreman")
             popup.set_default_size(960, 720)

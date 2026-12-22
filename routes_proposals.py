@@ -28,7 +28,11 @@ def handle_get(req, api, path):
             return req._send(400, str(exc).encode("utf-8"), "text/plain")
     m = api._CRITIQUE_LIVE_RE.match(path)
     if m:
-        c, refusal = api._critique_for_live(m.group(1))
+        cid = m.group(1)
+        if (not api._SAFE.match(cid)
+                or api.safe_child_path(api.critique.CRITIQUE_DIR, f"{cid}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
+        c, refusal = api._critique_for_live(cid)
         if refusal is not None:
             return req._send(*refusal, "text/plain")
         payload, refusal = api._live_payload(c.session_id, c.status)
@@ -37,7 +41,11 @@ def handle_get(req, api, path):
         return req._json(200, payload)
     m = api._PROBE_LIVE_RE.match(path)
     if m:
-        p, refusal = api._probe_for_live(m.group(1))
+        pid = m.group(1)
+        if (not api._SAFE.match(pid)
+                or api.safe_child_path(api.probe.PROBES_DIR, f"{pid}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
+        p, refusal = api._probe_for_live(pid)
         if refusal is not None:
             return req._send(*refusal, "text/plain")
         payload, refusal = api._live_payload(p.session_id, p.status)
@@ -49,11 +57,9 @@ def handle_get(req, api, path):
 
 def handle_post(req, api, path):
     if path == "/api/proposals/sync":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         requested = str(payload.get("repo", "")).strip()
         reg = api._registry()
         if requested and requested not in reg.names():
@@ -75,13 +81,9 @@ def handle_post(req, api, path):
             return req._send(400, str(exc).encode("utf-8"), "text/plain")
         return req._json(200, body)
     if path == "/api/probes/start":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
-        if not isinstance(payload, dict):
-            return req._send(400, b"body must be an object", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         repo = str(payload.get("repo", ""))
         reg = api._registry()
         if repo not in reg.names():
@@ -187,11 +189,9 @@ def handle_post(req, api, path):
             "probe": p.id, "serial": serial, "fallback": fell_back,
         })
     if path == "/api/critiques/start":
-        try:
-            payload = api.json.loads(req.rfile.read(
-                int(req.headers.get("Content-Length", "0"))) or b"{}")
-        except ValueError:
-            return req._send(400, b"unparseable body", "text/plain")
+        payload, refusal = req._json_body()
+        if refusal is not None:
+            return req._send(*refusal, "text/plain")
         repo = str(payload.get("repo", ""))
         reg = api._registry()
         if repo not in reg.names():
@@ -263,11 +263,9 @@ def handle_post(req, api, path):
         action = m.group(2)
         reason = ""
         if action in ("deny", "promote"):
-            try:
-                payload = api.json.loads(req.rfile.read(
-                    int(req.headers.get("Content-Length", "0"))) or b"{}")
-            except ValueError:
-                return req._send(400, b"unparseable body", "text/plain")
+            payload, refusal = req._json_body()
+            if refusal is not None:
+                return req._send(*refusal, "text/plain")
             reason = str(payload.get("reason", "")).strip()
             if action == "deny" and not reason:
                 return req._send(400, b"deny requires a reason", "text/plain")
@@ -317,10 +315,14 @@ def handle_post(req, api, path):
         return req._json(200, {"ok": True})
     m = api._CRITIQUE_ANSWER_RE.match(path)
     if m:
+        cid = m.group(1)
+        if (not api._SAFE.match(cid)
+                or api.safe_child_path(api.critique.CRITIQUE_DIR, f"{cid}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
         payload, refusal = req._json_body()
         if refusal is not None:
             return req._send(*refusal, "text/plain")
-        c, refusal = api._critique_for_live(m.group(1))
+        c, refusal = api._critique_for_live(cid)
         if refusal is not None:
             return req._send(*refusal, "text/plain")
         resp, refusal = api._answer_payload(c.session_id, payload)
@@ -341,10 +343,14 @@ def handle_post(req, api, path):
         return req._json(200, resp)
     m = api._PROBE_ANSWER_RE.match(path)
     if m:
+        pid = m.group(1)
+        if (not api._SAFE.match(pid)
+                or api.safe_child_path(api.probe.PROBES_DIR, f"{pid}.json") is None):
+            return req._send(400, b"bad path", "text/plain")
         payload, refusal = req._json_body()
         if refusal is not None:
             return req._send(*refusal, "text/plain")
-        p, refusal = api._probe_for_live(m.group(1))
+        p, refusal = api._probe_for_live(pid)
         if refusal is not None:
             return req._send(*refusal, "text/plain")
         resp, refusal = api._answer_payload(p.session_id, payload)
