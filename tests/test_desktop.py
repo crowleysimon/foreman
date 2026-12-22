@@ -312,12 +312,46 @@ ThreadingHTTPServer((host, port), H).serve_forever()
 """
 
 
+class WaitGoneTest(unittest.TestCase):
+    def test_treats_zombie_and_dead_proc_states_as_terminated(self):
+        for stat_line in (
+            "1234 (sleep (1)) Z 1 1234 1234 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0",
+            "1234 (worker) X 1 1234 1234 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0",
+        ):
+            with patch("os.kill") as mock_kill, \
+                 patch.object(Path, "read_text", return_value=stat_line):
+                self.assertTrue(wait_gone(1234, timeout=0.1))
+                mock_kill.assert_called_once_with(1234, 0)
+
+    def test_returns_false_when_process_remains_running(self):
+        stat_line = "1234 (sleep) S 1 1234 1234 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0"
+        with patch("os.kill"), \
+             patch.object(Path, "read_text", return_value=stat_line):
+            self.assertFalse(wait_gone(1234, timeout=0.05))
+
+
+def _proc_state(pid: int) -> str | None:
+    """Return the single-character /proc/<pid>/stat state, or None if unavailable."""
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        stat = stat_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = stat.rfind(")")
+    if rparen == -1:
+        return None
+    rest = stat[rparen + 1:].lstrip()
+    return rest[0] if rest else None
+
+
 def wait_gone(pid: int, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
+            return True
+        if _proc_state(pid) in ("Z", "X"):
             return True
         time.sleep(0.05)
     return False
