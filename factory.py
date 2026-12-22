@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import re
 import subprocess
@@ -31,6 +30,7 @@ import registry as registry_mod
 import repair
 from runner import GIT_TIMEOUT_S, Refusal, ensure_worktree
 import session_runner
+import store
 import usage
 from sweepbridge import Evidence, Finding, RepoLock
 
@@ -52,11 +52,11 @@ def _guidelines_path() -> Path:
 
 
 def _stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.utc_stamp()
 
 
 def _uid() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return store.utc_uid_stamp()
 
 
 @dataclass(frozen=True)
@@ -76,38 +76,33 @@ class FactoryJob:
         object.__setattr__(self, "queued_tasks", tuple(self.queued_tasks or ()))
 
 
+_STORE = store.JsonDirStore(
+    lambda: FACTORY_DIR,
+    FactoryJob,
+    label="factory job",
+    reverse=True,
+    skip_suffixes=("-plan", "-session"),
+    sort_key=lambda j: (j.started or "", j.id or ""),
+    sort_reverse=True,
+)
+
+
 def _job_path(jid: str) -> Path:
-    return FACTORY_DIR / f"{jid}.json"
+    return _STORE.path(jid)
 
 
 def save_job(job: FactoryJob) -> None:
-    appstate.write_json(_job_path(job.id), dataclasses.asdict(job))
+    _STORE.save(job)
 
 
 def load_job(jid: str) -> FactoryJob:
-    p = _job_path(jid)
-    raw = appstate.read_json(p, None, want=dict)
-    if raw is None:
-        raise ValueError(f"{p}: no such factory job")
-    try:
-        return FactoryJob(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{p}: malformed factory job ({exc})") from exc
+    rec = _STORE.load(jid)
+    assert rec is not None
+    return rec
 
 
 def list_jobs() -> list[FactoryJob]:
-    if not FACTORY_DIR.is_dir():
-        return []
-    out: list[FactoryJob] = []
-    for p in sorted(FACTORY_DIR.glob("[!.]*.json"), reverse=True):
-        if p.stem.endswith(("-plan", "-session")):
-            continue
-        try:
-            out.append(load_job(p.stem))
-        except (ValueError, OSError):
-            continue
-    out.sort(key=lambda j: (j.started or "", j.id or ""), reverse=True)
-    return out
+    return _STORE.load_all()[0]
 
 
 def reconcile_interrupted() -> int:

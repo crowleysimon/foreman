@@ -12,7 +12,6 @@ import subprocess
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
@@ -25,6 +24,7 @@ import registry
 import significance
 import kotlin_ast_lint
 import slop_lint
+import store
 from device import DeviceError, Refusal as DeviceRefusal, connect
 from gate import run_gate
 from runner import (GIT_TIMEOUT_S, Refusal, cleanup_worktree, ensure_worktree,
@@ -59,7 +59,7 @@ def _locked_run(run):
 
 
 def _stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.utc_stamp()
 
 
 def _resets_path() -> Path:
@@ -292,19 +292,6 @@ class Landing:
                                {**gate, "runs": tuple(gate["runs"])})
 
 
-def _path(lid: str) -> Path:
-    return LANDINGS_DIR / f"{lid}.json"
-
-
-def new_id(repo: str) -> str:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    return f"{repo}-{stamp}"
-
-
-def save(l: Landing) -> None:
-    appstate.write_json(_path(l.id), dataclasses.asdict(l))
-
-
 _STR_FIELDS = ("id", "repo", "base", "from_branch", "pre", "post", "status",
                "note", "started", "finished")
 _OPT_STR_FIELDS = {
@@ -320,46 +307,59 @@ _OPT_STR_FIELDS = {
 }
 
 
-def load(lid: str) -> Landing:
-    raw = appstate.read_json(_path(lid), None, want=dict)
-    if raw is None:
-        raise ValueError(f"{_path(lid)}: no such landing")
+def _prepare_landing(raw: dict, path: Path) -> dict:
     for field in _STR_FIELDS:
         if not isinstance(raw.get(field), str):
-            raise ValueError(f"{_path(lid)}: malformed landing "
+            raise ValueError(f"{path}: malformed landing "
                              f"({field} must be a string)")
     for field, default in _OPT_STR_FIELDS.items():
         raw.setdefault(field, default)
         if not isinstance(raw.get(field), str):
-            raise ValueError(f"{_path(lid)}: malformed landing "
+            raise ValueError(f"{path}: malformed landing "
                              f"({field} must be a string)")
     raw.setdefault("findings", [])
     if not isinstance(raw.get("commits"), list):
-        raise ValueError(f"{_path(lid)}: malformed landing "
+        raise ValueError(f"{path}: malformed landing "
                          f"(commits must be a list)")
     if not isinstance(raw.get("findings"), list):
-        raise ValueError(f"{_path(lid)}: malformed landing "
+        raise ValueError(f"{path}: malformed landing "
                          f"(findings must be a list)")
     if raw.get("gate") is not None and not isinstance(raw.get("gate"), dict):
-        raise ValueError(f"{_path(lid)}: malformed landing "
+        raise ValueError(f"{path}: malformed landing "
                          f"(gate must be an object or null)")
-    try:
-        return Landing(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{_path(lid)}: malformed landing ({exc})") from exc
+    return raw
 
 
-def list_landings() -> list[str]:
-    if not LANDINGS_DIR.is_dir():
-        return []
-    return sorted(
-        (
-            p.stem
-            for p in LANDINGS_DIR.glob("[!.]*.json")
-            if not p.name.startswith("_")
-        ),
-        reverse=True,
-    )
+_LANDINGS_STORE = store.JsonDirStore(
+    lambda: LANDINGS_DIR,
+    Landing,
+    label="landing",
+    skip_prefixes=("_",),
+    reverse=True,
+    prepare=_prepare_landing,
+)
+
+
+def _path(lid: str) -> Path:
+    return _LANDINGS_STORE.path(lid)
+
+
+def new_id(repo: str) -> str:
+    return f"{repo}-{store.utc_uid_stamp()}"
+
+
+def save(l: Landing) -> None:
+    _LANDINGS_STORE.save(l)
+
+
+def load(lid: str, *, landings_dir: Path | None = None) -> Landing:
+    rec = _LANDINGS_STORE.load(lid, directory=landings_dir)
+    assert rec is not None
+    return rec
+
+
+def list_landings(*, landings_dir: Path | None = None) -> list[str]:
+    return _LANDINGS_STORE.list_ids(directory=landings_dir)
 
 
 def latest_for(repo: str) -> Landing | None:
@@ -421,44 +421,48 @@ class Revert:
     revert_sha: str = ""
 
 
-def _revert_path(rid: str) -> Path:
-    return REVERTS_DIR / f"{rid}.json"
-
-
-def new_revert_id(repo: str) -> str:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    return f"{repo}-{stamp}"
-
-
-def save_revert(r: Revert) -> None:
-    appstate.write_json(_revert_path(r.id), dataclasses.asdict(r))
-
-
 _REVERT_STR_FIELDS = ("id", "repo", "sha", "subject", "status", "note", "at",
                       "revert_sha")
 
 
-def load_revert(rid: str) -> Revert:
-    raw = appstate.read_json(_revert_path(rid), None, want=dict)
-    if raw is None:
-        raise ValueError(f"{_revert_path(rid)}: no such revert")
+def _prepare_revert(raw: dict, path: Path) -> dict:
     raw.setdefault("revert_sha", "")
     for field in _REVERT_STR_FIELDS:
         if not isinstance(raw.get(field), str):
-            raise ValueError(f"{_revert_path(rid)}: malformed revert "
+            raise ValueError(f"{path}: malformed revert "
                              f"({field} must be a string)")
-    try:
-        return Revert(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{_revert_path(rid)}: malformed revert "
-                         f"({exc})") from exc
+    return raw
 
 
-def list_reverts() -> list[str]:
-    if not REVERTS_DIR.is_dir():
-        return []
-    ids = (p.stem for p in REVERTS_DIR.glob("[!.]*.json"))
-    return sorted(ids, reverse=True)
+_REVERTS_STORE = store.JsonDirStore(
+    lambda: REVERTS_DIR,
+    Revert,
+    label="revert",
+    reverse=True,
+    prepare=_prepare_revert,
+)
+
+
+def _revert_path(rid: str) -> Path:
+    return _REVERTS_STORE.path(rid)
+
+
+def new_revert_id(repo: str) -> str:
+    return f"{repo}-{store.utc_uid_stamp()}"
+
+
+def save_revert(r: Revert) -> None:
+    _REVERTS_STORE.save(r)
+
+
+def load_revert(rid: str, *, reverts_dir: Path | None = None) -> Revert:
+    rec = _REVERTS_STORE.load(rid, directory=reverts_dir)
+    assert rec is not None
+    return rec
+
+
+def list_reverts(*, reverts_dir: Path | None = None) -> list[str]:
+    return _REVERTS_STORE.list_ids(directory=reverts_dir)
 
 
 def _repo_reverts(repo: str) -> list[Revert]:

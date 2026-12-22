@@ -98,3 +98,32 @@ class SummariesTest(unittest.TestCase):
         self.assertEqual(prov["gate"], "passed")
         self.assertEqual(prov["source"], "static")
         self.assertIn("double-start", prov["notes"][0])
+
+    def test_load_tolerates_unknown_keys_while_rejecting_missing_required_fields(self):
+        summaries.SUMMARIES_DIR.mkdir(parents=True, exist_ok=True)
+        key = "rss-0123456789"
+        payload = {
+            "repo": "rss",
+            "shas": ["507e733"],
+            "diff_sha256": "0123456789" + "0" * 54,
+            "status": "ready",
+            "text": {"what": "did a thing", "check": []},
+            "provenance": {"gate": "passed", "source": "static", "notes": []},
+            "meta": {"model": "deepseek-flash"},
+            "error": None,
+            "started_at": "2026-10-05T00:00:00Z",
+            "schema_version": 2,
+            "extra_metadata": {"foo": "bar"},
+        }
+        (summaries.SUMMARIES_DIR / f"{key}.json").write_text(json.dumps(payload), encoding="utf-8")
+        got = summaries.load(key)
+        self.assertIsNotNone(got)
+        self.assertEqual(got.repo, "rss")
+        self.assertEqual(got.status, "ready")
+
+        bad_key = "rss-missing"
+        (summaries.SUMMARIES_DIR / f"{bad_key}.json").write_text(
+            json.dumps({"repo": "rss", "extra": 1}), encoding="utf-8"
+        )
+        with self.assertRaises(ValueError):
+            summaries.load(bad_key)

@@ -6,24 +6,23 @@ what shipped and what to verify on hardware.
 """
 from __future__ import annotations
 
-import dataclasses
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 import appstate
 import install
+import store
 
 FIELD_NOTES_DIR: Path = appstate.data_path("field_notes")
 
 
 def _stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.utc_stamp()
 
 
 def _note_path(nid: str) -> Path:
-    return FIELD_NOTES_DIR / f"{nid}.json"
+    return _STORE.path(nid)
 
 
 def _sync_path() -> Path:
@@ -53,48 +52,42 @@ class FieldNote:
         object.__setattr__(self, "decisions", tuple(self.decisions or ()))
 
 
-def save(note: FieldNote) -> None:
-    appstate.write_json(_note_path(note.id), dataclasses.asdict(note))
-
-
-def load(nid: str) -> FieldNote:
-    path = _note_path(nid)
-    raw = appstate.read_json(path, None, want=dict)
-    if raw is None:
-        raise ValueError(f"{path}: no such field note")
+def _prepare_note(raw: dict, _path: Path) -> dict:
     raw.setdefault("undone_sha", "")
     raw.setdefault("undone_at", "")
     raw.setdefault("decisions", [])
     raw.setdefault("bundle_id", "")
-    try:
-        return FieldNote(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{path}: malformed field note ({exc})") from exc
+    return raw
+
+
+_STORE = store.JsonDirStore(
+    lambda: FIELD_NOTES_DIR,
+    FieldNote,
+    label="field note",
+    skip_prefixes=("_",),
+    reverse=True,
+    prepare=_prepare_note,
+    sort_key=lambda n: (n.landed_at or "", n.id or ""),
+    sort_reverse=True,
+)
+
+
+def save(note: FieldNote) -> None:
+    _STORE.save(note)
+
+
+def load(nid: str) -> FieldNote:
+    rec = _STORE.load(nid)
+    assert rec is not None
+    return rec
 
 
 def list_ids() -> list[str]:
-    if not FIELD_NOTES_DIR.is_dir():
-        return []
-    return sorted(
-        (
-            p.stem
-            for p in FIELD_NOTES_DIR.glob("[!.]*.json")
-            if not p.name.startswith("_")
-        ),
-        reverse=True,
-    )
+    return _STORE.list_ids()
 
 
 def load_all() -> tuple[list[FieldNote], list[str]]:
-    good: list[FieldNote] = []
-    bad: list[str] = []
-    for nid in list_ids():
-        try:
-            good.append(load(nid))
-        except (ValueError, OSError):
-            bad.append(nid)
-    good.sort(key=lambda n: (n.landed_at or "", n.id or ""), reverse=True)
-    return good, bad
+    return _STORE.load_all()
 
 
 def _watermarks() -> dict[str, str]:

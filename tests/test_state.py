@@ -291,3 +291,73 @@ class PermissionsTest(unittest.TestCase):
         )
         no_pkg_allow = {r["resource"] for r in no_pkg if r.get("action") == "shell" and r.get("effect") == "allow"}
         self.assertFalse(any("pm grant" in res or "appops set" in res for res in no_pkg_allow))
+
+
+class StoreModuleTest(unittest.TestCase):
+    def test_timestamp_and_numeric_coercion_helpers(self):
+        from datetime import datetime, timedelta, timezone
+        import store
+
+        dt = datetime(2026, 10, 5, 12, 30, 45, tzinfo=timezone(timedelta(hours=2)))
+        self.assertEqual(store.utc_stamp(dt), "2026-10-05T10:30:45Z")
+        self.assertRegex(store.utc_stamp(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+        self.assertEqual(store.parse_iso("2026-10-05T10:30:45Z"), datetime(2026, 10, 5, 10, 30, 45, tzinfo=timezone.utc))
+        self.assertEqual(store.parse_iso("2026-10-05T12:30:45+02:00"), datetime(2026, 10, 5, 10, 30, 45, tzinfo=timezone.utc))
+        self.assertEqual(store.parse_iso("2026-10-05T10:30:45"), datetime(2026, 10, 5, 10, 30, 45, tzinfo=timezone.utc))
+        self.assertIsNone(store.parse_iso(""))
+        self.assertIsNone(store.parse_iso("not-a-timestamp"))
+
+        self.assertEqual(store.iso_from_ms(1700000000000), "2023-11-14T22:13:20Z")
+        self.assertEqual(store.iso_from_ms(0), "")
+        self.assertEqual(store.iso_from_ms("bad"), "")
+
+        self.assertEqual(store.safe_int(42), 42)
+        self.assertEqual(store.safe_int(-5), 0)
+        self.assertEqual(store.safe_int(True), 0)
+        self.assertEqual(store.safe_int("bad"), 0)
+
+        self.assertEqual(store.safe_float(12.5), 12.5)
+        self.assertEqual(store.safe_float(150.0, max_value=100.0), 100.0)
+        self.assertEqual(store.safe_float(-1.0), 0.0)
+        self.assertEqual(store.safe_float(float("nan")), 0.0)
+        self.assertEqual(store.safe_float(True), 0.0)
+
+    def test_json_dir_store_resolves_dir_dynamically_and_filters_unknown_keys(self):
+        import dataclasses
+        import store
+
+        @dataclasses.dataclass(frozen=True)
+        class Rec:
+            id: str
+            val: int = 1
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            active_dir = root / "d1"
+            s = store.JsonDirStore(lambda: active_dir, Rec, label="rec", filter_unknown=True)
+
+            s.save(Rec(id="a", val=2))
+            self.assertTrue((root / "d1" / "a.json").is_file())
+            self.assertEqual(s.load("a"), Rec(id="a", val=2))
+
+            # Unknown extra keys are ignored when filter_unknown=True
+            (root / "d1" / "b.json").write_text('{"id": "b", "val": 3, "future_field": true}', encoding="utf-8")
+            self.assertEqual(s.load("b"), Rec(id="b", val=3))
+
+            # Corrupt JSON raises ValueError naming file; load_all collects into bad
+            (root / "d1" / "bad.json").write_text("{corrupt", encoding="utf-8")
+            (root / "d1" / ".tmp-x.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                s.load("bad")
+            good, bad = s.load_all()
+            self.assertEqual([r.id for r in good], ["a", "b"])
+            self.assertEqual(bad, ["bad"])
+
+            # Rebinding active_dir is picked up immediately at call time
+            active_dir = root / "d2"
+            self.assertEqual(s.list_ids(), [])
+            s.save(Rec(id="c", val=9))
+            self.assertEqual(s.list_ids(), ["c"])
+            self.assertEqual(s.list_ids(directory=root / "d1"), ["a", "b", "bad"])
+            self.assertEqual(s.load("a", directory=root / "d1"), Rec(id="a", val=2))

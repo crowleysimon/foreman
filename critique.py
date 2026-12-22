@@ -8,13 +8,11 @@ automatically.
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import shutil
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 
 import appstate
@@ -22,6 +20,7 @@ import feature_map
 import proposals
 from bundle import read_bundle
 from opencode_client import ServiceError, ServiceUnavailable, idle_state
+import store
 import usage
 
 CRITIQUE_DIR: Path = appstate.data_path("critiques")
@@ -63,43 +62,46 @@ class Critique:
     error_kind: str = ""
 
 
-def _stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _path(cid: str) -> Path:
-    return CRITIQUE_DIR / f"{cid}.json"
-
-
-def new_id(repo: str) -> str:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    return f"{repo}-{stamp}"
-
-
-def save(c: Critique) -> None:
-    appstate.write_json(_path(c.id), dataclasses.asdict(c))
-
-
-def load(cid: str) -> Critique:
-    raw = appstate.read_json(_path(cid), None, want=dict)
-    if raw is None:
-        raise ValueError(f"{_path(cid)}: no such critique")
-    raw = dict(raw)
+def _prepare_critique(raw: dict, _path: Path) -> dict:
     if "tried_free" in raw:
         tf = raw["tried_free"]
         raw["tried_free"] = tuple(str(x) for x in tf if x) if isinstance(tf, (list, tuple)) else ()
-    allowed = {f.name for f in dataclasses.fields(Critique)}
-    raw = {k: v for k, v in raw.items() if k in allowed}
-    try:
-        return Critique(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{_path(cid)}: malformed critique ({exc})") from exc
+    return raw
+
+
+_STORE = store.JsonDirStore(
+    lambda: CRITIQUE_DIR,
+    Critique,
+    label="critique",
+    prepare=_prepare_critique,
+    filter_unknown=True,
+)
+
+
+def _stamp() -> str:
+    return store.utc_stamp()
+
+
+def _path(cid: str) -> Path:
+    return _STORE.path(cid)
+
+
+def new_id(repo: str) -> str:
+    return f"{repo}-{store.utc_uid_stamp()}"
+
+
+def save(c: Critique) -> None:
+    _STORE.save(c)
+
+
+def load(cid: str) -> Critique:
+    rec = _STORE.load(cid)
+    assert rec is not None
+    return rec
 
 
 def list_critiques() -> list[str]:
-    if not CRITIQUE_DIR.is_dir():
-        return []
-    return sorted(p.stem for p in CRITIQUE_DIR.glob("[!.]*.json"))
+    return _STORE.list_ids()
 
 
 def load_all() -> tuple[list[Critique], list[str]]:
@@ -109,14 +111,7 @@ def load_all() -> tuple[list[Critique], list[str]]:
     proofs and auto-dispatch; `load` keeps the strict-read contract for any
     caller that asked for a specific record.
     """
-    good: list[Critique] = []
-    bad: list[str] = []
-    for cid in list_critiques():
-        try:
-            good.append(load(cid))
-        except (ValueError, OSError):
-            bad.append(cid)
-    return good, bad
+    return _STORE.load_all()
 
 
 def active_for(repo: str) -> Critique | None:

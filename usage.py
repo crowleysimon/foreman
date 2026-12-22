@@ -22,13 +22,13 @@ swallows those errors and returns None.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import appstate
 import registry
+import store
 
 UTC = timezone.utc
 
@@ -36,8 +36,6 @@ UTC = timezone.utc
 # at a temporary directory so running the suite never writes into the
 # checkout.
 USAGE_DIR: Path | None = None
-
-_STAMP = "%Y-%m-%dT%H:%M:%SZ"
 
 
 @dataclass(frozen=True)
@@ -76,53 +74,32 @@ def usage_dir() -> Path:
     return Path(USAGE_DIR) if USAGE_DIR is not None else appstate.data_path("usage")
 
 
+def _safe_stem(session_id: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_." else "-" for c in session_id)
+
+
 def _path(session_id: str) -> Path:
-    safe = "".join(c if c.isalnum() or c in "-_." else "-" for c in session_id)
-    return usage_dir() / f"{safe}.json"
+    return _STORE.path(session_id)
 
 
 def _int(value) -> int:
-    if isinstance(value, bool):
-        return 0
-    try:
-        n = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return n if n > 0 else 0
+    return store.safe_int(value, default=0, min_value=0)
 
 
 def _float(value) -> float:
-    if isinstance(value, bool):
-        return 0.0
-    try:
-        n = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    return n if math.isfinite(n) and n > 0 else 0.0
+    return store.safe_float(value, default=0.0, min_value=0.0)
 
 
 def _ms(value) -> int:
-    if isinstance(value, bool):
-        return 0
-    try:
-        n = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return n if n > 0 else 0
+    return store.safe_int(value, default=0, min_value=0)
 
 
 def _iso_ms(value) -> str:
-    ms = _ms(value)
-    if not ms:
-        return ""
-    try:
-        return datetime.fromtimestamp(ms / 1000, UTC).strftime(_STAMP)
-    except (OverflowError, OSError, ValueError):
-        return ""
+    return store.iso_from_ms(value)
 
 
 def _now() -> str:
-    return datetime.now(UTC).strftime(_STAMP)
+    return store.utc_stamp()
 
 
 def _infer_tier(model: str) -> str:
@@ -140,14 +117,6 @@ def _infer_tier(model: str) -> str:
         return "free" if model_pool.is_free_model(reg, model) else "paid"
     except Exception:                                      # noqa: BLE001
         return ""
-
-
-def _write(rec: Usage) -> Usage | None:
-    try:
-        appstate.write_json(_path(rec.session_id), _to_dict(rec))
-    except OSError:
-        return None
-    return rec
 
 
 def _to_dict(rec: Usage) -> dict:
@@ -173,6 +142,25 @@ def _to_dict(rec: Usage) -> dict:
         "duration_ms": rec.duration_ms,
         "extra": rec.extra or {},
     }
+
+
+_STORE = store.JsonDirStore(
+    usage_dir,
+    Usage,
+    label="usage record",
+    key_fn=lambda r: r.session_id,
+    stem_fn=_safe_stem,
+    missing_ok=True,
+    to_dict=_to_dict,
+)
+
+
+def _write(rec: Usage) -> Usage | None:
+    try:
+        _STORE.save(rec)
+    except OSError:
+        return None
+    return rec
 
 
 def record(session: dict, *, role: str, repo: str = "", task_id: str = "",
@@ -296,32 +284,12 @@ def load(session_id: str) -> Usage | None:
     Strict like the other stores: a present but malformed file raises, so a
     corrupt record cannot silently read as "no usage".
     """
-    path = _path(session_id)
-    raw = appstate.read_json(path, None, want=dict)
-    if raw is None:
-        return None
-    try:
-        return Usage(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{path}: malformed usage record ({exc})") from exc
+    return _STORE.load(session_id)
 
 
 def load_all() -> tuple[list[Usage], list[str]]:
     """Every readable record plus the ids of unreadable ones."""
-    d = usage_dir()
-    if not d.is_dir():
-        return [], []
-    good: list[Usage] = []
-    bad: list[str] = []
-    for path in sorted(d.glob("[!.]*.json")):
-        try:
-            rec = load(path.stem)
-        except (ValueError, OSError):
-            bad.append(path.stem)
-            continue
-        if rec is not None:
-            good.append(rec)
-    return good, bad
+    return _STORE.load_all()
 
 
 def _zero() -> dict:

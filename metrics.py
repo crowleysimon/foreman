@@ -10,19 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import landing
-
-
-def _parse_iso(raw: str) -> datetime | None:
-    if not raw:
-        return None
-    try:
-        s = raw.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+import store
 
 
 def compute(
@@ -33,43 +21,31 @@ def compute(
     reverts_dir: Path | None = None,
 ) -> dict:
     """Aggregate fleet-wide and per-repo landing trust metrics over `days` (0 = all time)."""
-    orig_l = landing.LANDINGS_DIR
-    orig_r = landing.REVERTS_DIR
-    if landings_dir is not None:
-        landing.LANDINGS_DIR = Path(landings_dir)
-    if reverts_dir is not None:
-        landing.REVERTS_DIR = Path(reverts_dir)
-    try:
-        when = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        cutoff = (when - timedelta(days=days)) if days > 0 else None
+    when = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff = (when - timedelta(days=days)) if days > 0 else None
 
-        records = []
-        for lid in landing.list_landings():
-            try:
-                rec = landing.load(lid)
-            except ValueError:
-                continue
-            dt = _parse_iso(rec.finished or rec.started)
-            if cutoff is not None and dt is not None and dt < cutoff:
-                continue
-            records.append(rec)
+    records = []
+    for lid in landing.list_landings(landings_dir=landings_dir):
+        try:
+            rec = landing.load(lid, landings_dir=landings_dir)
+        except ValueError:
+            continue
+        dt = store.parse_iso(rec.finished or rec.started)
+        if cutoff is not None and dt is not None and dt < cutoff:
+            continue
+        records.append(rec)
 
-        reverts = []
-        rdir = landing.REVERTS_DIR
-        if rdir.is_dir():
-            for p in sorted(rdir.glob("[!.]*.json")):
-                try:
-                    rv = landing.load_revert(p.stem)
-                except ValueError:
-                    continue
-                dt = _parse_iso(rv.at)
-                if cutoff is not None and dt is not None and dt < cutoff:
-                    continue
-                if rv.status == "reverted":
-                    reverts.append(rv)
-    finally:
-        landing.LANDINGS_DIR = orig_l
-        landing.REVERTS_DIR = orig_r
+    discards = []
+    for rid in landing.list_reverts(reverts_dir=reverts_dir):
+        try:
+            rv = landing.load_revert(rid, reverts_dir=reverts_dir)
+        except ValueError:
+            continue
+        dt = store.parse_iso(rv.at)
+        if cutoff is not None and dt is not None and dt < cutoff:
+            continue
+        if rv.status == "reverted":
+            discards.append(rv)
 
     passed = 0
     auto_passed = 0
@@ -90,6 +66,7 @@ def compute(
             "failed": 0,
             "held": 0,
             "reverts": 0,
+            "discards": 0,
             "slop_blocks": 0,
             "revert_rate_pct": 0.0,
         })
@@ -128,15 +105,10 @@ def compute(
                     rid = str(f.get("rule_id") or "slop")
                     slop_by_rule[rid] = slop_by_rule.get(rid, 0) + 1
 
-    # Count standalone revert records not already counted via undone_sha
-    extra_reverts = max(0, len(reverts) - undone_landings)
-    total_reverts = undone_landings + extra_reverts
-    for rv in reverts:
-        rb = _repo_bucket(rv.repo)
-        if rb["reverts"] < sum(1 for r in reverts if r.repo == rv.repo):
-            rb["reverts"] += 1
+    for rv in discards:
+        _repo_bucket(rv.repo)["discards"] += 1
 
-    revert_rate_pct = round((total_reverts / passed) * 100.0, 2) if passed else 0.0
+    revert_rate_pct = round((undone_landings / passed) * 100.0, 2) if passed else 0.0
     auto_share_pct = round((auto_passed / passed) * 100.0, 1) if passed else 0.0
 
     for rb in by_repo.values():
@@ -155,7 +127,8 @@ def compute(
         "held": held,
         "exhausted": exhausted,
         "infra_failed": infra_failed,
-        "reverts": total_reverts,
+        "reverts": undone_landings,
+        "discards": len(discards),
         "revert_rate_pct": revert_rate_pct,
         "slop_blocks": slop_blocks,
         "slop_by_rule": dict(sorted(slop_by_rule.items(), key=lambda kv: (-kv[1], kv[0]))),
@@ -169,7 +142,7 @@ def format_report(data: dict) -> str:
     lines = [
         f"Foreman Trust Metrics ({window})",
         f"  Landed:       {data['passed']} ({data['auto_passed']} auto / {data['manual_passed']} manual, {data['auto_share_pct']}% auto)",
-        f"  Revert rate:  {data['revert_rate_pct']}% ({data['reverts']} revert(s))",
+        f"  Revert rate:  {data['revert_rate_pct']}% ({data['reverts']} revert(s), {data.get('discards', 0)} discard(s))",
         f"  Blocked:      {data['failed']} failed, {data['exhausted']} exhausted, {data['held']} held, {data['infra_failed']} infra",
         f"  Slop caught:  {data['slop_blocks']} landing(s)",
     ]

@@ -183,6 +183,74 @@ class MetricsTest(unittest.TestCase):
             self.assertIn("Revert rate:", txt)
             self.assertIn("layer-boundary-ui-db=1", txt)
 
+    def test_compute_does_not_mutate_landing_globals_and_separates_discards_from_undos(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ldir = tmp / "landings"
+            rdir = tmp / "reverts"
+            ldir.mkdir()
+            rdir.mkdir()
+            now = datetime(2026, 12, 6, 0, 0, tzinfo=timezone.utc)
+            ts = "2026-12-05T12:00:00Z"
+
+            (ldir / "Clock-1.json").write_text(json.dumps({
+                "id": "Clock-1", "repo": "Clock", "base": "main", "from_branch": "foreman/work",
+                "pre": "aaa", "post": "bbb", "commits": [{"sha": "bbb", "subject": "feat: a"}],
+                "status": "passed", "note": "", "gate": None,
+                "started": ts, "finished": ts, "mode": "auto", "undone_sha": "",
+            }), encoding="utf-8")
+            (ldir / "Clock-2.json").write_text(json.dumps({
+                "id": "Clock-2", "repo": "Clock", "base": "main", "from_branch": "foreman/work",
+                "pre": "bbb", "post": "ccc", "commits": [{"sha": "ccc", "subject": "feat: b"}],
+                "status": "passed", "note": "", "gate": None,
+                "started": ts, "finished": ts, "mode": "auto", "undone_sha": "rev_trunk_1",
+            }), encoding="utf-8")
+            # Two pre-land commit discards in reverts/
+            for idx in (1, 2):
+                (rdir / f"Clock-d{idx}.json").write_text(json.dumps({
+                    "id": f"Clock-d{idx}", "repo": "Clock", "sha": f"sha{idx}",
+                    "subject": "wip", "status": "reverted", "note": "", "at": ts,
+                }), encoding="utf-8")
+
+            sentinel_l = tmp / "sentinel_landings"
+            sentinel_r = tmp / "sentinel_reverts"
+            orig_l, orig_r = landing.LANDINGS_DIR, landing.REVERTS_DIR
+            landing.LANDINGS_DIR = sentinel_l
+            landing.REVERTS_DIR = sentinel_r
+            try:
+                # Mutate check: passing landings_dir/reverts_dir must NOT touch globals
+                observed_globals = []
+                orig_load = landing.load
+
+                def spy_load(lid, **kw):
+                    observed_globals.append((landing.LANDINGS_DIR, landing.REVERTS_DIR))
+                    return orig_load(lid, **kw)
+
+                landing.load = spy_load
+                try:
+                    data = metrics.compute(days=30, now=now, landings_dir=ldir, reverts_dir=rdir)
+                finally:
+                    landing.load = orig_load
+
+                self.assertEqual(landing.LANDINGS_DIR, sentinel_l)
+                self.assertEqual(landing.REVERTS_DIR, sentinel_r)
+                self.assertTrue(observed_globals)
+                for l_seen, r_seen in observed_globals:
+                    self.assertEqual(l_seen, sentinel_l)
+                    self.assertEqual(r_seen, sentinel_r)
+
+                # Post-land undos (1) vs pre-land discards (2) are tracked separately
+                self.assertEqual(data["passed"], 2)
+                self.assertEqual(data["reverts"], 1)
+                self.assertEqual(data["discards"], 2)
+                self.assertAlmostEqual(data["revert_rate_pct"], 50.0, places=2)
+                self.assertEqual(data["by_repo"]["Clock"]["reverts"], 1)
+                self.assertEqual(data["by_repo"]["Clock"]["discards"], 2)
+                self.assertAlmostEqual(data["by_repo"]["Clock"]["revert_rate_pct"], 50.0, places=2)
+            finally:
+                landing.LANDINGS_DIR = orig_l
+                landing.REVERTS_DIR = orig_r
+
 
 if __name__ == "__main__":
     unittest.main()

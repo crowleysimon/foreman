@@ -16,11 +16,16 @@ catalog, with the checked date recorded in the file.
 """
 from __future__ import annotations
 
-import math
+import logging
+import os
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import appstate
+import store
+
+_log = logging.getLogger(__name__)
 
 UTC = timezone.utc
 BEIJING = timezone(timedelta(hours=8))
@@ -28,25 +33,27 @@ BEIJING = timezone(timedelta(hours=8))
 # Minutes since midnight UTC, [start, end).
 PEAK_WINDOWS = ((60, 240), (360, 600))
 
-# The State Council's 2026 public holidays (rest days), as published: New
-# Year, Spring Festival, Qingming, Labour Day, Dragon Boat, Mid-Autumn,
-# National Day. Weekends inside a range are harmless (off-peak anyway), and
-# so are the make-up workdays on weekends: the docs keep weekends off-peak
-# in full. 2027's calendar lands around late November 2026 -- add each
-# year's ranges here once announced.
-HOLIDAY_RANGES = (
-    ("2026-01-01", "2026-01-03"),
-    ("2026-02-15", "2026-02-23"),
-    ("2026-04-04", "2026-04-06"),
-    ("2026-05-01", "2026-05-05"),
-    ("2026-06-19", "2026-06-21"),
-    ("2026-09-25", "2026-09-27"),
-    ("2026-10-01", "2026-10-07"),
-)
+# The State Council's public holidays (rest days), keyed by year: New Year,
+# Spring Festival, Qingming, Labour Day, Dragon Boat, Mid-Autumn, National Day.
+# Weekends inside a range are harmless (off-peak anyway), and so are make-up
+# workdays on weekends: the docs keep weekends off-peak in full.
+HOLIDAY_RANGES_BY_YEAR: dict[int, tuple[tuple[str, str], ...]] = {
+    2026: (
+        ("2026-01-01", "2026-01-03"),
+        ("2026-02-15", "2026-02-23"),
+        ("2026-04-04", "2026-04-06"),
+        ("2026-05-01", "2026-05-05"),
+        ("2026-06-19", "2026-06-21"),
+        ("2026-09-25", "2026-09-27"),
+        ("2026-10-01", "2026-10-07"),
+    ),
+}
+HOLIDAY_RANGES = HOLIDAY_RANGES_BY_YEAR[2026]
+HOLIDAYS_PATH: Path | None = None
 
 
-def _expand(ranges) -> frozenset:
-    days = set()
+def _expand(ranges) -> frozenset[date]:
+    days: set[date] = set()
     for start, end in ranges:
         day = date.fromisoformat(start)
         last = date.fromisoformat(end)
@@ -57,6 +64,73 @@ def _expand(ranges) -> frozenset:
 
 
 HOLIDAYS = _expand(HOLIDAY_RANGES)
+
+# The rail polls every 2-10 s and the state can only turn on a minute
+# boundary, so one memo per wall-clock minute keeps the scan off the poll.
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict[tuple[datetime, tuple], tuple[str, datetime]] = {}
+_WARN_LOCK = threading.Lock()
+_WARNED_UNKNOWN_YEARS: set[int] = set()
+
+
+def _holidays_file_path() -> Path | None:
+    if HOLIDAYS_PATH is not None:
+        return Path(HOLIDAYS_PATH)
+    env = os.environ.get("FOREMAN_HOLIDAYS_PATH", "").strip()
+    return Path(env).expanduser() if env else None
+
+
+def _configured_holiday_ranges() -> dict[int, tuple[tuple[str, str], ...]]:
+    table = dict(HOLIDAY_RANGES_BY_YEAR)
+    path = _holidays_file_path()
+    if path is not None:
+        try:
+            raw = appstate.read_json(path, None, want=dict)
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict):
+            for k, ranges in raw.items():
+                try:
+                    yr = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(ranges, list):
+                    pairs = tuple(
+                        (str(pair[0]), str(pair[1]))
+                        for pair in ranges
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2
+                    )
+                    table[yr] = pairs
+    return table
+
+
+def _beijing_year(when: datetime | date | None = None) -> int:
+    if when is None:
+        return datetime.now(UTC).astimezone(BEIJING).year
+    if isinstance(when, datetime):
+        return when.astimezone(BEIJING).year
+    return when.year
+
+
+def holiday_calendar_known(when: datetime | date | None = None) -> bool:
+    """True when the holiday table covers the Beijing calendar year of `when`."""
+    return _beijing_year(when) in _configured_holiday_ranges()
+
+
+def _holidays_for_year(year: int) -> frozenset[date]:
+    table = _configured_holiday_ranges()
+    ranges = table.get(year)
+    if ranges is None:
+        with _WARN_LOCK:
+            if year not in _WARNED_UNKNOWN_YEARS:
+                _WARNED_UNKNOWN_YEARS.add(year)
+                _log.warning(
+                    "pricing: no Chinese public holiday calendar configured for %d; "
+                    "weekday holidays will be treated as peak",
+                    year,
+                )
+        return frozenset()
+    return _expand(ranges)
 
 
 def is_peak(when: datetime) -> bool:
@@ -69,23 +143,25 @@ def is_peak(when: datetime) -> bool:
     # weekday always equal the UTC ones (both are 09:00-18:00 over there),
     # so the workday test reads the Beijing calendar either way.
     beijing = utc.astimezone(BEIJING)
-    return beijing.weekday() < 5 and beijing.date() not in HOLIDAYS
-
-
-# The rail polls every 2-10 s and the state can only turn on a minute
-# boundary, so one memo per wall-clock minute keeps the scan off the poll.
-_CACHE: dict[datetime, tuple[str, datetime]] = {}
+    return beijing.weekday() < 5 and beijing.date() not in _holidays_for_year(beijing.year)
 
 
 def state_at(when: datetime) -> tuple[str, datetime]:
     """("working" | "overtime", the UTC minute the state next flips)."""
     minute = when.astimezone(UTC).replace(second=0, microsecond=0)
-    hit = _CACHE.get(minute)
-    if hit is None:
-        hit = _scan(minute)
-        _CACHE.clear()   # one beat is all the rail ever needs
-        _CACHE[minute] = hit
-    return hit
+    cache_key = (minute, tuple(sorted(_configured_holiday_ranges().items())))
+    with _CACHE_LOCK:
+        hit = _CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+    computed = _scan(minute)
+    with _CACHE_LOCK:
+        hit = _CACHE.get(cache_key)
+        if hit is None:
+            _CACHE.clear()   # one beat is all the rail ever needs
+            _CACHE[cache_key] = computed
+            hit = computed
+        return hit
 
 
 def _scan(minute: datetime) -> tuple[str, datetime]:
@@ -100,8 +176,17 @@ def _scan(minute: datetime) -> tuple[str, datetime]:
 
 def block(when: datetime | None = None) -> dict:
     """The overview's pricing field: the state and the minute it flips."""
-    state, until = state_at(when or datetime.now(UTC))
-    return {"state": state, "until": until.isoformat().replace("+00:00", "Z")}
+    dt = when or datetime.now(UTC)
+    state, until = state_at(dt)
+    out: dict = {"state": state, "until": store.utc_stamp(until)}
+    if not holiday_calendar_known(dt):
+        year = _beijing_year(dt)
+        out["holiday_calendar_known"] = False
+        out["warning"] = (
+            f"No Chinese public holiday calendar configured for {year}; "
+            "weekday holidays may be treated as peak."
+        )
+    return out
 
 
 # None means the bundled reference file next to this module; tests point
@@ -116,13 +201,7 @@ def reference_path() -> Path:
 
 
 def _rate(value) -> float:
-    if isinstance(value, bool):
-        return 0.0
-    try:
-        n = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    return n if math.isfinite(n) and n >= 0 else 0.0
+    return store.safe_float(value, default=0.0, min_value=0.0)
 
 
 def reference_catalog(*, now: datetime | None = None) -> tuple[dict, dict]:

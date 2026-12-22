@@ -8,7 +8,6 @@ items, and low-value nitpicks.
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import time
 from dataclasses import dataclass, replace
@@ -19,6 +18,7 @@ import appstate
 import critique
 import proposals
 from opencode_client import ServiceError, ServiceUnavailable, idle_state, session_alive
+import store
 import usage
 
 CRITIQUE_REVIEWS_DIR: Path = appstate.data_path("critique_reviews")
@@ -45,20 +45,11 @@ def _now_utc(now: datetime | None = None) -> datetime:
 
 
 def _stamp() -> str:
-    return _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.utc_stamp()
 
 
 def _parse_iso(raw: str) -> datetime | None:
-    if not raw:
-        return None
-    try:
-        s = raw.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    return store.parse_iso(raw)
 
 
 def _guidelines_path() -> Path:
@@ -85,24 +76,28 @@ class CritiqueReview:
         object.__setattr__(self, "auto_approved_titles", tuple(self.auto_approved_titles or ()))
 
 
+_STORE = store.JsonDirStore(
+    lambda: CRITIQUE_REVIEWS_DIR,
+    CritiqueReview,
+    label="critique review",
+    key_fn=lambda rec: rec.critique_id,
+    filter_unknown=True,
+    missing_ok=True,
+    return_none_on_type_error=True,
+    skip_suffixes=("-verdicts",),
+)
+
+
 def _path(cid: str) -> Path:
-    return CRITIQUE_REVIEWS_DIR / f"{cid}.json"
+    return _STORE.path(cid)
 
 
 def save(rec: CritiqueReview) -> None:
-    appstate.write_json(_path(rec.critique_id), dataclasses.asdict(rec))
+    _STORE.save(rec)
 
 
 def load(cid: str) -> CritiqueReview | None:
-    raw = appstate.read_json(_path(cid), None, want=dict)
-    if raw is None:
-        return None
-    allowed = {f.name for f in dataclasses.fields(CritiqueReview)}
-    clean = {k: v for k, v in raw.items() if k in allowed}
-    try:
-        return CritiqueReview(**clean)
-    except TypeError:
-        return None
+    return _STORE.load(cid)
 
 
 def is_retryable_review_error(error_kind: str) -> bool:

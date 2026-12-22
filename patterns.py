@@ -12,12 +12,12 @@ import dataclasses
 import re
 import threading
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 import appstate
 import proposals
+import store
 
 PATTERNS_DIR: Path = appstate.data_path("patterns")
 _LOCK = threading.Lock()
@@ -25,7 +25,7 @@ _SAFE_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.utc_stamp()
 
 
 def derive_key(rule_id: str, title: str) -> str:
@@ -52,45 +52,48 @@ class Pattern:
         object.__setattr__(self, "denials", dict(self.denials or {}))
 
 
-def _path(key: str) -> Path:
+def _validate_key(key: str) -> None:
     if not key or not _SAFE_KEY.match(key):
         raise ValueError(f"invalid pattern key: {key!r}")
-    return PATTERNS_DIR / f"{key}.json"
+
+
+def _prepare_pattern(raw: dict, _path: Path) -> dict:
+    raw.setdefault("denials", {})
+    raw.setdefault("retired", False)
+    return raw
+
+
+_STORE = store.JsonDirStore(
+    lambda: PATTERNS_DIR,
+    Pattern,
+    label="pattern",
+    key_fn=lambda pat: pat.key,
+    validate_id=_validate_key,
+    prepare=_prepare_pattern,
+    sort_key=lambda pat: (pat.retired, pat.first_seen or "", pat.key),
+)
+
+
+def _path(key: str) -> Path:
+    return _STORE.path(key)
 
 
 def save(pattern: Pattern) -> None:
-    appstate.write_json(_path(pattern.key), dataclasses.asdict(pattern))
+    _STORE.save(pattern)
 
 
 def load(key: str) -> Pattern:
-    p = _path(key)
-    raw = appstate.read_json(p, None, want=dict)
-    if raw is None:
-        raise ValueError(f"{p}: no such pattern")
-    raw.setdefault("denials", {})
-    raw.setdefault("retired", False)
-    try:
-        return Pattern(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{p}: malformed pattern ({exc})") from exc
+    rec = _STORE.load(key)
+    assert rec is not None
+    return rec
 
 
 def list_patterns() -> list[str]:
-    if not PATTERNS_DIR.is_dir():
-        return []
-    return sorted(p.stem for p in PATTERNS_DIR.glob("[!.]*.json"))
+    return _STORE.list_ids()
 
 
 def load_all() -> tuple[list[Pattern], list[str]]:
-    good: list[Pattern] = []
-    bad: list[str] = []
-    for key in list_patterns():
-        try:
-            good.append(load(key))
-        except (ValueError, OSError):
-            bad.append(key)
-    good.sort(key=lambda pat: (pat.retired, pat.first_seen or "", pat.key))
-    return good, bad
+    return _STORE.load_all()
 
 
 def is_retired(key: str) -> bool:

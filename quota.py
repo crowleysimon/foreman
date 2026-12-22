@@ -8,7 +8,6 @@ time-scaled monthly/weekly reserve or flat 5-hour rolling headroom.
 from __future__ import annotations
 
 import dataclasses
-import math
 import threading
 import time
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from pathlib import Path
 
 import appstate
 from opencode_client import ServiceError, ServiceUnavailable
+import store
 
 STATE_PATH: Path = appstate.data_path("quota_state.json")
 CACHE_TTL_S: float = 30.0
@@ -60,42 +60,19 @@ def _local_now(now: datetime | None = None) -> datetime:
 
 
 def _utc_stamp(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.utc_stamp(dt)
 
 
 def _iso_from_ms(ms: object) -> str:
-    try:
-        v = int(ms)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        return ""
-    if v <= 0:
-        return ""
-    try:
-        return datetime.fromtimestamp(v / 1000.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    except (OverflowError, OSError, ValueError):
-        return ""
+    return store.iso_from_ms(ms)
 
 
 def _pct(val: object) -> float:
-    if isinstance(val, bool):
-        return 0.0
-    try:
-        f = float(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    if not math.isfinite(f):
-        return 0.0
-    return max(0.0, min(100.0, f))
+    return store.safe_float(val, default=0.0, min_value=0.0, max_value=100.0)
 
 
 def _ms_int(val: object) -> int:
-    if isinstance(val, bool):
-        return 0
-    try:
-        n = int(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return n if n > 0 else 0
+    return store.safe_int(val, default=0, min_value=0)
 
 
 def _valid_go(raw: object) -> dict | None:

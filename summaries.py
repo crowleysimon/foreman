@@ -6,13 +6,13 @@ generating -> ready | failed. `freshen` ages an interrupted generation out.
 """
 from __future__ import annotations
 
-import dataclasses
 import datetime, hashlib, json, os, time, urllib.request, urllib.error, uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import appstate
 from opencode_client import ServiceError, ServiceUnavailable, idle_state, session_alive
+import store
 import usage
 
 SUMMARIES_DIR = appstate.data_path("summaries")
@@ -37,13 +37,7 @@ class Summary:
 
 
 def _now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime(
-        "%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_stamp(text: str) -> datetime.datetime:
-    return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=datetime.timezone.utc)
+    return store.utc_stamp()
 
 
 def diff_sha(text: str) -> str:
@@ -54,29 +48,32 @@ def key_for(repo: str, sha: str) -> str:
     return f"{repo}-{sha[:10]}"
 
 
+_STORE = store.JsonDirStore(
+    lambda: SUMMARIES_DIR,
+    Summary,
+    label="summary",
+    key_fn=lambda s: key_for(s.repo, s.diff_sha256),
+    filter_unknown=True,
+    missing_ok=True,
+)
+
+
 def _path(key: str) -> Path:
-    return SUMMARIES_DIR / f"{key}.json"
+    return _STORE.path(key)
 
 
 def load(key: str) -> Summary | None:
     """The record at `key`, or None when it was never generated.
 
     Strict like the other stores: a file that exists but is unparseable or
-    malformed raises rather than reading as a missing record.
+    malformed raises rather than reading as a missing record. Unknown extra
+    fields are ignored so schema additions never break older records.
     """
-    path = _path(key)
-    raw = appstate.read_json(path, None, want=dict)
-    if raw is None:
-        return None
-    try:
-        return Summary(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{path}: malformed summary ({exc})") from exc
+    return _STORE.load(key)
 
 
 def save(s: Summary) -> None:
-    appstate.write_json(_path(key_for(s.repo, s.diff_sha256)),
-                        dataclasses.asdict(s))
+    _STORE.save(s)
 
 
 def notes() -> dict:
@@ -107,13 +104,13 @@ def freshen(s: Summary, now: str | None = None) -> Summary:
     """A `generating` record older than STALE_AFTER_S is a dead process."""
     if s.status != "generating":
         return s
-    try:
-        current = _parse_stamp(now) if now else datetime.datetime.now(
-            datetime.timezone.utc)
-        age = current - _parse_stamp(s.started_at)
-    except ValueError:
+    current = store.parse_iso(now) if now else datetime.datetime.now(
+        datetime.timezone.utc)
+    started = store.parse_iso(s.started_at)
+    if current is None or started is None:
         return replace(s, status="failed",
                        error="generation was interrupted")
+    age = current - started
     if age.total_seconds() > STALE_AFTER_S:
         return replace(s, status="failed",
                        error="generation was interrupted")

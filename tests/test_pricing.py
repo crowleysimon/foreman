@@ -110,6 +110,59 @@ class PeakStateTest(unittest.TestCase):
             pricing.block(utc(2026, 10, 14, 1, 30)),
             {"state": "overtime", "until": "2026-10-14T04:00:00Z"})
 
+    def test_cache_lock_protects_concurrent_state_at_calls(self):
+        import threading
+
+        self.assertTrue(hasattr(pricing, "_CACHE_LOCK"))
+        errors = []
+        results = []
+        moments = [
+            utc(2026, 10, 14, 1, 30),
+            utc(2026, 10, 14, 4, 30),
+            utc(2026, 10, 14, 7, 0),
+            utc(2026, 10, 17, 2, 0),
+        ]
+
+        def worker(idx):
+            try:
+                for step in range(40):
+                    dt = moments[(idx + step) % len(moments)]
+                    results.append((dt, pricing.state_at(dt)))
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 320)
+        for dt, got in results:
+            expected_state = "overtime" if pricing.is_peak(dt) else "working"
+            self.assertEqual(got[0], expected_state)
+
+    def test_holiday_calendar_extensibility_and_post_2026_warning(self):
+        self.assertTrue(pricing.holiday_calendar_known(utc(2026, 10, 14, 1, 30)))
+        self.assertFalse(pricing.holiday_calendar_known(utc(2027, 1, 1, 2, 0)))
+
+        blk_2027 = pricing.block(utc(2027, 1, 1, 2, 0))
+        self.assertFalse(blk_2027.get("holiday_calendar_known", True))
+        self.assertIn("2027", blk_2027.get("warning", ""))
+
+        # Registering 2027 holidays via HOLIDAY_RANGES_BY_YEAR updates lookup dynamically
+        orig = dict(pricing.HOLIDAY_RANGES_BY_YEAR)
+        try:
+            pricing.HOLIDAY_RANGES_BY_YEAR[2027] = (("2027-01-01", "2027-01-03"),)
+            self.assertTrue(pricing.holiday_calendar_known(utc(2027, 1, 1, 2, 0)))
+            self.assertFalse(pricing.is_peak(utc(2027, 1, 1, 2, 0)))
+            blk_known = pricing.block(utc(2027, 1, 1, 2, 0))
+            self.assertNotIn("warning", blk_known)
+        finally:
+            pricing.HOLIDAY_RANGES_BY_YEAR.clear()
+            pricing.HOLIDAY_RANGES_BY_YEAR.update(orig)
+
 
 class ReferencePricesTest(unittest.TestCase):
     def setUp(self):

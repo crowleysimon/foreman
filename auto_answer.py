@@ -16,16 +16,15 @@ escalates to `Needs You` carrying the Proposer draft and Verifier note.
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 import appstate
 from opencode_client import ServiceError, ServiceUnavailable, idle_state, session_alive
+import store
 import usage
 
 AUTO_ANSWERS_DIR: Path = appstate.data_path("auto_answers")
@@ -42,11 +41,11 @@ def _guidelines_path() -> Path:
 
 
 def _stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.utc_stamp()
 
 
 def _uid() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return store.utc_uid_stamp()
 
 
 @dataclass(frozen=True)
@@ -71,50 +70,44 @@ class AutoAnswerRecord:
     finished: str = ""
 
 
+def _prepare_auto_answer(raw: dict, _path: Path) -> dict:
+    raw.setdefault("proposer_answer", {})
+    raw.setdefault("finished", "")
+    return raw
+
+
+_STORE = store.JsonDirStore(
+    lambda: AUTO_ANSWERS_DIR,
+    AutoAnswerRecord,
+    label="auto-answer record",
+    reverse=True,
+    skip_suffixes=("-proposer", "-verifier"),
+    prepare=_prepare_auto_answer,
+    sort_key=lambda r: (r.started or "", r.id or ""),
+    sort_reverse=True,
+)
+
+
 def _path(rid: str) -> Path:
-    return AUTO_ANSWERS_DIR / f"{rid}.json"
+    return _STORE.path(rid)
 
 
 def save(rec: AutoAnswerRecord) -> None:
-    appstate.write_json(_path(rec.id), dataclasses.asdict(rec))
+    _STORE.save(rec)
 
 
 def load(rid: str) -> AutoAnswerRecord:
-    p = _path(rid)
-    raw = appstate.read_json(p, None, want=dict)
-    if raw is None:
-        raise ValueError(f"{p}: no such auto-answer record")
-    raw.setdefault("proposer_answer", {})
-    raw.setdefault("finished", "")
-    try:
-        return AutoAnswerRecord(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{p}: malformed auto-answer record ({exc})") from exc
+    rec = _STORE.load(rid)
+    assert rec is not None
+    return rec
 
 
 def list_ids() -> list[str]:
-    if not AUTO_ANSWERS_DIR.is_dir():
-        return []
-    return sorted(
-        (
-            p.stem
-            for p in AUTO_ANSWERS_DIR.glob("[!.]*.json")
-            if not p.stem.endswith("-proposer") and not p.stem.endswith("-verifier")
-        ),
-        reverse=True,
-    )
+    return _STORE.list_ids()
 
 
 def load_all() -> tuple[list[AutoAnswerRecord], list[str]]:
-    good: list[AutoAnswerRecord] = []
-    bad: list[str] = []
-    for rid in list_ids():
-        try:
-            good.append(load(rid))
-        except (ValueError, OSError):
-            bad.append(rid)
-    good.sort(key=lambda r: (r.started or "", r.id or ""), reverse=True)
-    return good, bad
+    return _STORE.load_all()
 
 
 def find_for_form(session_id: str, form_id: str) -> AutoAnswerRecord | None:

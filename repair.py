@@ -7,14 +7,13 @@ the updated branch tip.
 """
 from __future__ import annotations
 
-import dataclasses
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 
 import appstate
 from opencode_client import ServiceError, ServiceUnavailable, idle_state
 from runner import ensure_worktree, repo_scope
+import store
 import usage
 
 REPAIR_DIR: Path = appstate.data_path("repairs")
@@ -37,49 +36,47 @@ class Repair:
     lineage_id: str = ""
 
 
+def _prepare_repair(raw: dict, _path: Path) -> dict:
+    raw.setdefault("lineage_id", "")
+    return raw
+
+
+_STORE = store.JsonDirStore(
+    lambda: REPAIR_DIR,
+    Repair,
+    label="repair",
+    prepare=_prepare_repair,
+)
+
+
 def _stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.utc_stamp()
 
 
 def _path(rid: str) -> Path:
-    return REPAIR_DIR / f"{rid}.json"
+    return _STORE.path(rid)
 
 
 def new_id(repo: str) -> str:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    return f"{repo}-{stamp}"
+    return f"{repo}-{store.utc_uid_stamp()}"
 
 
 def save(r: Repair) -> None:
-    appstate.write_json(_path(r.id), dataclasses.asdict(r))
+    _STORE.save(r)
 
 
 def load(rid: str) -> Repair:
-    raw = appstate.read_json(_path(rid), None, want=dict)
-    if raw is None:
-        raise ValueError(f"{_path(rid)}: no such repair")
-    raw.setdefault("lineage_id", "")
-    try:
-        return Repair(**raw)
-    except TypeError as exc:
-        raise ValueError(f"{_path(rid)}: malformed repair ({exc})") from exc
+    rec = _STORE.load(rid)
+    assert rec is not None
+    return rec
 
 
 def list_repairs() -> list[str]:
-    if not REPAIR_DIR.is_dir():
-        return []
-    return sorted(p.stem for p in REPAIR_DIR.glob("[!.]*.json"))
+    return _STORE.list_ids()
 
 
 def load_all() -> tuple[list[Repair], list[str]]:
-    good: list[Repair] = []
-    bad: list[str] = []
-    for rid in list_repairs():
-        try:
-            good.append(load(rid))
-        except (ValueError, OSError):
-            bad.append(rid)
-    return good, bad
+    return _STORE.load_all()
 
 
 def active_for(repo: str) -> Repair | None:
