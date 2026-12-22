@@ -157,3 +157,71 @@ def test_settings_skips_inline_toggles_and_keeps_subscreens():
     keys = [k for _, k in ap.plan_actions(s1, depth=1)]
     assert ("1",) not in keys
     assert ("2",) in keys
+
+
+def test_run_app_probe_acquires_emulator_lease_and_refuses_when_busy(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import appstate
+    import emu_gate
+    import emulator
+    import harness
+    import probe
+    import registry
+    import pytest
+
+    monkeypatch.setattr(registry, "CONFIG_PATH", tmp_path / "foreman.json")
+    monkeypatch.setattr(probe, "PROBES_DIR", tmp_path / "probes")
+    orig_data = appstate.data_dir()
+    orig_runs = appstate.RUNS_DIR
+    appstate.set_data_dir(tmp_path / "data")
+    appstate.RUNS_DIR = tmp_path / "runs"
+    app_dir = tmp_path / "Clock"
+    app_dir.mkdir()
+    subprocess.run(["git", "-C", str(app_dir), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(app_dir), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(app_dir), "config", "user.name", "t"], check=True)
+    (app_dir / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(app_dir), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(app_dir), "commit", "-qm", "init"], check=True)
+    registry.CONFIG_PATH.write_text(json.dumps({
+        "apps": {"Clock": {"path": str(app_dir), "package": "com.crowleysimon.clock"}},
+    }), encoding="utf-8")
+
+    try:
+        # 1) Refuses when emulator-5554 lease is already held
+        explore_calls = []
+
+        def fake_explore(driver, pkg, **kwargs):
+            explore_calls.append(driver.out_dir)
+            harness.build_sample(driver.out_dir, app="Clock", source="probe")
+            return ["home"], 0
+
+        monkeypatch.setattr(ap, "explore_driver", fake_explore)
+        with emu_gate.acquire_emulator_lease(emulator.EMU_SERIAL, "other-owner", blocking=False):
+            with pytest.raises(BlockingIOError):
+                ap.run_app_probe("Clock", serial=emulator.EMU_SERIAL)
+        assert explore_calls == []
+
+        # 2) Acquires lease while exploring and releases afterward
+        lease_seen = []
+
+        def spy_explore(driver, pkg, **kwargs):
+            lease_seen.append((
+                emu_gate.EMU_LOCK.locked(),
+                emu_gate.emulator_busy(emulator.EMU_SERIAL),
+            ))
+            harness.build_sample(driver.out_dir, app="Clock", source="probe")
+            return ["home"], 0
+
+        monkeypatch.setattr(ap, "explore_driver", spy_explore)
+        res = ap.run_app_probe("Clock", serial=emulator.EMU_SERIAL)
+        assert res.app == "Clock"
+        assert len(lease_seen) == 1
+        assert lease_seen[0][0] is True
+        assert "adaptive_probe:Clock" in (lease_seen[0][1] or "")
+        assert emu_gate.EMU_LOCK.locked() is False
+        assert emu_gate.emulator_busy(emulator.EMU_SERIAL) is None
+    finally:
+        appstate.RUNS_DIR = orig_runs
+        appstate.set_data_dir(orig_data)

@@ -19,6 +19,7 @@ bundle layout, light+dark screenshots, XML dumps, and logcat).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import re
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from pathlib import Path
 
 import appstate
 import bundle
+import emu_gate
 import emulator
 import probe
 import registry
@@ -536,17 +538,23 @@ def run_app_probe(
     ).strip()
 
     t0 = time.monotonic()
-    out_dir = probe.new_run_dir(app)
-    driver = WalkctlDriver(out_dir, app, pkg, sha, serial, adb)
-    labels, oob_states = explore_driver(
-        driver, pkg, max_states=max_states, max_depth=max_depth,
-        max_seconds=max_seconds, dark=dark,
+    lease_cm = (
+        emu_gate.acquire_emulator_lease(serial, f"adaptive_probe:{app}", blocking=False)
+        if serial == emulator.EMU_SERIAL
+        else contextlib.nullcontext()
     )
+    with lease_cm:
+        out_dir = probe.new_run_dir(app)
+        driver = WalkctlDriver(out_dir, app, pkg, sha, serial, adb)
+        labels, oob_states = explore_driver(
+            driver, pkg, max_states=max_states, max_depth=max_depth,
+            max_seconds=max_seconds, dark=dark,
+        )
 
-    b = bundle.read_bundle(out_dir)
-    elapsed = round(time.monotonic() - t0, 1)
-    logcat = (out_dir / "logcat.txt").read_text(errors="ignore")
-    crash = "FATAL EXCEPTION" in logcat
+        b = bundle.read_bundle(out_dir)
+        elapsed = round(time.monotonic() - t0, 1)
+        logcat = (out_dir / "logcat.txt").read_text(errors="ignore")
+        crash = "FATAL EXCEPTION" in logcat
 
     declared = roam.declared_routes(app_path)
     pid = probe.new_id(app)
@@ -588,11 +596,15 @@ def main(argv: list[str] | None = None) -> int:
 
     for name in targets:
         print(f"=== Adaptive probe: {name} ===", flush=True)
-        res = run_app_probe(
-            name, serial=args.serial, adb=args.adb,
-            max_states=args.max_states, max_depth=args.max_depth,
-            max_seconds=args.max_seconds, dark=not args.no_dark,
-        )
+        try:
+            res = run_app_probe(
+                name, serial=args.serial, adb=args.adb,
+                max_states=args.max_states, max_depth=args.max_depth,
+                max_seconds=args.max_seconds, dark=not args.no_dark,
+            )
+        except BlockingIOError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
         print(
             f"  DONE {res.app:10s} | states={res.states_captured:2d} "
             f"(declared={res.declared_routes:2d}) | shots={res.shots_total:2d} | "

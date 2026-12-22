@@ -14,6 +14,7 @@ pixels -- deferred to a later build step.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import time
@@ -23,6 +24,8 @@ from pathlib import Path
 from typing import Sequence
 
 import appstate
+import emu_gate
+import emulator
 from capture import Recorder, load_keymap
 from device import DeviceError, Refusal, connect
 from explore import MAX_S, MAX_STEPS, Walk, explore, screen_key
@@ -243,54 +246,69 @@ def roam(app: str, app_root: Path, pkg: str, activity: str, out: Path,
         measured = set(load_keymap(keymap_path).values())
     if not Path(app_root).is_dir():
         raise Refusal(f"app root not found: {app_root}")
-    dev = connect(adb, serial)
-    if not dev.installed(pkg):
-        raise Refusal(f"{pkg} is not installed on {dev.serial}")
     out = Path(out)
     if out.resolve().parent != appstate.RUNS_DIR.resolve():
         raise Refusal(f"a run bundle is one directory under {appstate.RUNS_DIR}: {out}")
-    started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    t0 = time.monotonic()
-    # `time.sleep` is looked up at call time and handed to `explore`, so the
-    # run's waiting can stand aside for a test: the tests patch `time.sleep`
-    # globally (mock.patch("time.sleep")) and every wait vanishes.
-    # explore's own default was bound at def time and would not see that
-    # patch. Production behaviour is identical.
-    walk = explore(dev, pkg, activity, max_steps=max_steps, max_s=max_s,
-                   sleep=time.sleep)
-    rec = Recorder(app=app, device=dev.serial, source="roamer", out=out)
-    names = {screen_key(s): s.label for s in walk.states}
-    for s in walk.states:
-        rec.add_shot_bytes(s.label, s.png, names[screen_key(s)])
-    for s in walk.unmeasured:
-        # A capture with no app nodes is unmeasured evidence, not a state --
-        # and its screenshot is exactly what the evidence is (a crash
-        # dialog). Kept in the bundle, counted in the report, never among
-        # the screens.
-        rec.add_shot_bytes(s.label, s.png, s.label)
-    rec.add_keys([
-        json.dumps({"t": i * 0.25, "keyCode": st.code, "repeatCount": 0,
-                    "route": names.get(screen_key(st.screen),
-                                       st.screen.label)},
-                   sort_keys=True)
-        for i, st in enumerate(walk.steps, 1)
-    ])
-    git = subprocess.run(["git", "-C", str(app_root), "rev-parse", "--short", "HEAD"],
-                         capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
-    build_sha = git.stdout.strip() if git.returncode == 0 else ""
-    notes = ["build_sha is app_root's git HEAD; the roamer does not verify it "
-             "matches the installed build" if build_sha
-             else f"build_sha unknown: no git HEAD at {app_root}"]
-    try:
-        rec.add_logcat(dev.logcat())
-    except DeviceError as exc:
-        # adb died at the logcat step -- the same class of failure as a crash
-        # mid-walk, one call later. The walk is not the casualty: a bundle's
-        # logcat may be empty but must exist, and the report says why it is.
-        rec.add_logcat("")
-        notes.append(f"logcat unavailable: {exc}")
-    path = rec.finish(build_sha=build_sha, started=started,
-                      duration_s=time.monotonic() - t0)
+    with contextlib.ExitStack() as lease_stack:
+        if serial == emulator.EMU_SERIAL:
+            try:
+                lease_stack.enter_context(
+                    emu_gate.acquire_emulator_lease(serial, f"roam:{app}", blocking=False)
+                )
+            except BlockingIOError as exc:
+                raise Refusal(str(exc)) from exc
+        dev = connect(adb, serial)
+        if serial != emulator.EMU_SERIAL and dev.serial == emulator.EMU_SERIAL:
+            try:
+                lease_stack.enter_context(
+                    emu_gate.acquire_emulator_lease(dev.serial, f"roam:{app}", blocking=False)
+                )
+            except BlockingIOError as exc:
+                raise Refusal(str(exc)) from exc
+        if not dev.installed(pkg):
+            raise Refusal(f"{pkg} is not installed on {dev.serial}")
+        started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t0 = time.monotonic()
+        # `time.sleep` is looked up at call time and handed to `explore`, so the
+        # run's waiting can stand aside for a test: the tests patch `time.sleep`
+        # globally (mock.patch("time.sleep")) and every wait vanishes.
+        # explore's own default was bound at def time and would not see that
+        # patch. Production behaviour is identical.
+        walk = explore(dev, pkg, activity, max_steps=max_steps, max_s=max_s,
+                       sleep=time.sleep)
+        rec = Recorder(app=app, device=dev.serial, source="roamer", out=out)
+        names = {screen_key(s): s.label for s in walk.states}
+        for s in walk.states:
+            rec.add_shot_bytes(s.label, s.png, names[screen_key(s)])
+        for s in walk.unmeasured:
+            # A capture with no app nodes is unmeasured evidence, not a state --
+            # and its screenshot is exactly what the evidence is (a crash
+            # dialog). Kept in the bundle, counted in the report, never among
+            # the screens.
+            rec.add_shot_bytes(s.label, s.png, s.label)
+        rec.add_keys([
+            json.dumps({"t": i * 0.25, "keyCode": st.code, "repeatCount": 0,
+                        "route": names.get(screen_key(st.screen),
+                                           st.screen.label)},
+                       sort_keys=True)
+            for i, st in enumerate(walk.steps, 1)
+        ])
+        git = subprocess.run(["git", "-C", str(app_root), "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+        build_sha = git.stdout.strip() if git.returncode == 0 else ""
+        notes = ["build_sha is app_root's git HEAD; the roamer does not verify it "
+                 "matches the installed build" if build_sha
+                 else f"build_sha unknown: no git HEAD at {app_root}"]
+        try:
+            rec.add_logcat(dev.logcat())
+        except DeviceError as exc:
+            # adb died at the logcat step -- the same class of failure as a crash
+            # mid-walk, one call later. The walk is not the casualty: a bundle's
+            # logcat may be empty but must exist, and the report says why it is.
+            rec.add_logcat("")
+            notes.append(f"logcat unavailable: {exc}")
+        path = rec.finish(build_sha=build_sha, started=started,
+                          duration_s=time.monotonic() - t0)
     declared, unresolved = _routes(app_root)
     gap = coverage_gap(declared, walk, unresolved, app_root=app_root)
     if measured is None:

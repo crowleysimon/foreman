@@ -90,6 +90,7 @@ def handle_post(req, api, path):
             return req._send(404, b"unknown repo", "text/plain")
         if not api.ensure_service():
             return req._send(503, b"OpenCode service unavailable", "text/plain")
+        import contextlib
         import emu_gate
         import opencode_client
         # Check-and-start is one step: two POSTs racing the same app, or
@@ -107,6 +108,12 @@ def handle_post(req, api, path):
                 return req._send(
                     409, f"{repo}: {blocker} is already probing "
                          f"{serial}".encode(), "text/plain")
+            if serial == emu_serial:
+                busy_reason = emu_gate.emulator_busy(emu_serial)
+                if busy_reason:
+                    return req._send(
+                        409, f"{repo}: {emu_serial} is busy ({busy_reason})".encode(),
+                        "text/plain")
             if api._INSTALL_JOB["id"]:
                 return req._send(409, f"{repo}: done working is running "
                                       f"({api._INSTALL_JOB['id']})".encode(),
@@ -122,14 +129,18 @@ def handle_post(req, api, path):
             app_path = api.app_root(repo)
             pkg = api.registry.debug_package(entry.package)
             fell_back = False
-            emu_locked = False
-            if serial == emu_serial:
-                if not emu_gate.EMU_LOCK.acquire(blocking=False):
-                    return req._send(
-                        409, f"{repo}: {emu_serial} is busy with another "
-                             f"emulator walk".encode(), "text/plain")
-                emu_locked = True
-            try:
+            with contextlib.ExitStack() as lease_stack:
+                if serial == emu_serial:
+                    try:
+                        lease_stack.enter_context(
+                            emu_gate.acquire_emulator_lease(
+                                emu_serial, f"probe-start:{repo}", blocking=False
+                            )
+                        )
+                    except BlockingIOError as lease_exc:
+                        return req._send(
+                            409, f"{repo}: {emu_serial} is busy ({lease_exc})".encode(),
+                            "text/plain")
                 try:
                     pf = api.probe_preflight(repo, app_path, pkg, serial)
                 except api.DeviceRefusal as exc:
@@ -148,12 +159,17 @@ def handle_post(req, api, path):
                                 409, f"{repo}: handset unavailable and "
                                      f"{blocker} is already probing "
                                      f"{emu_serial}".encode(), "text/plain")
-                        if not emu_gate.EMU_LOCK.acquire(blocking=False):
+                        try:
+                            lease_stack.enter_context(
+                                emu_gate.acquire_emulator_lease(
+                                    emu_serial, f"probe-start:{repo}", blocking=False
+                                )
+                            )
+                        except BlockingIOError as lease_exc:
                             return req._send(
                                 409, f"{repo}: handset unavailable and "
-                                     f"{emu_serial} is busy with another "
-                                     f"emulator walk".encode(), "text/plain")
-                        emu_locked = True
+                                     f"{emu_serial} is busy ({lease_exc})".encode(),
+                                "text/plain")
                         serial = emu_serial
                         fell_back = True
                     try:
@@ -182,9 +198,6 @@ def handle_post(req, api, path):
                     return req._send(503, f"probe failed to start: {exc}".encode(),
                                       "text/plain")
                 api._ACTIVE_PROBE_SERIALS[p.id] = serial
-            finally:
-                if emu_locked:
-                    emu_gate.EMU_LOCK.release()
         return req._json(202, {
             "probe": p.id, "serial": serial, "fallback": fell_back,
         })

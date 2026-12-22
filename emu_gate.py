@@ -9,9 +9,12 @@ self-repair budget.
 """
 from __future__ import annotations
 
+import fcntl
+import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,8 +34,170 @@ from probe import PROBE_PERMISSIONS
 import usage
 
 EMU_LOCK = threading.Lock()
+_SERIAL_LOCKS_GUARD = threading.Lock()
+_SERIAL_LOCKS: dict[str, threading.Lock] = {}
+_LOCK_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 AUTOLAND_WALK_TIMEOUT_S = 600.0
 _XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+def _safe_serial(serial: str) -> str:
+    return _LOCK_NAME_RE.sub("_", (serial or emulator.EMU_SERIAL).strip()).strip(".") or "default"
+
+
+def _proc_lock_for(serial: str) -> threading.Lock:
+    if serial == emulator.EMU_SERIAL:
+        return EMU_LOCK
+    with _SERIAL_LOCKS_GUARD:
+        lock = _SERIAL_LOCKS.get(serial)
+        if lock is None:
+            lock = threading.Lock()
+            _SERIAL_LOCKS[serial] = lock
+        return lock
+
+
+def _lease_paths(serial: str) -> tuple[Path, Path]:
+    safe = _safe_serial(serial)
+    return (
+        appstate.data_path("locks", f"emu-{safe}.lock"),
+        appstate.data_path("locks", f"emu-{safe}.json"),
+    )
+
+
+def _read_lease_detail(meta_path: Path) -> str:
+    try:
+        raw = appstate.read_json(meta_path, None, want=dict)
+    except (OSError, ValueError):
+        return ""
+    if not raw:
+        return ""
+    owner = str(raw.get("owner") or "").strip()
+    pid = raw.get("pid")
+    if owner and isinstance(pid, int) and pid > 0:
+        return f"{owner} (pid {pid})"
+    if owner:
+        return owner
+    if isinstance(pid, int) and pid > 0:
+        return f"pid {pid}"
+    return ""
+
+
+def _active_probe_owner(serial: str) -> str | None:
+    import probe as probe_mod
+    reg = None
+    for p in probe_mod.load_all()[0]:
+        if p.status not in ("running", "parked"):
+            continue
+        p_serial = getattr(p, "serial", "") or ""
+        if not p_serial:
+            if reg is None:
+                try:
+                    reg = registry.load()
+                except (OSError, ValueError):
+                    reg = False
+            if reg:
+                p_serial = probe_mod.serial_for(p.app, reg)
+            else:
+                p_serial = probe_mod.DEFAULT_SERIAL
+        if p_serial == serial:
+            return f"active probe {p.id} ({p.app}, {p.status})"
+    return None
+
+
+def emulator_busy(serial: str | None = None) -> str | None:
+    """Return a blocker description if `serial` is locked or actively probed, else None."""
+    target = (serial or emulator.EMU_SERIAL).strip() or emulator.EMU_SERIAL
+    proc_lock = _proc_lock_for(target)
+    lock_path, meta_path = _lease_paths(target)
+    if proc_lock.locked():
+        detail = _read_lease_detail(meta_path)
+        return detail or f"{target} is locked in-process"
+    if lock_path.exists():
+        try:
+            with open(lock_path, "a+", encoding="utf-8") as fh:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    detail = _read_lease_detail(meta_path)
+                    return detail or f"{target} is locked by another process"
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+    return _active_probe_owner(target)
+
+
+@contextmanager
+def acquire_emulator_lease(serial: str, owner: str, *, blocking: bool = False):
+    """Acquire process-local + cross-process flock lease and write lease metadata JSON."""
+    target = (serial or emulator.EMU_SERIAL).strip() or emulator.EMU_SERIAL
+    proc_lock = _proc_lock_for(target)
+    lock_path, meta_path = _lease_paths(target)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    while True:
+        if not blocking:
+            probe_owner = _active_probe_owner(target)
+            if probe_owner:
+                raise BlockingIOError(f"{target} is busy: {probe_owner}")
+
+        acquired_proc = proc_lock.acquire(blocking=blocking)
+        if not acquired_proc:
+            detail = _read_lease_detail(meta_path)
+            suffix = f" ({detail})" if detail else ""
+            raise BlockingIOError(f"{target} is locked in-process{suffix}")
+
+        fh = None
+        acquired_flock = False
+        retry_for_probe = False
+        try:
+            fh = open(lock_path, "a+", encoding="utf-8")
+            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fh.fileno(), flags)
+                acquired_flock = True
+            except BlockingIOError as exc:
+                detail = _read_lease_detail(meta_path)
+                msg = f"{target} is locked by another process"
+                if detail:
+                    msg += f" ({detail})"
+                raise BlockingIOError(msg) from exc
+
+            probe_owner = _active_probe_owner(target)
+            if probe_owner:
+                if not blocking:
+                    raise BlockingIOError(f"{target} is busy: {probe_owner}")
+                retry_for_probe = True
+            else:
+                meta = {
+                    "serial": target,
+                    "owner": str(owner),
+                    "pid": os.getpid(),
+                    "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+                appstate.write_json(meta_path, meta)
+                try:
+                    yield meta
+                finally:
+                    try:
+                        meta_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return
+        finally:
+            if acquired_flock and fh is not None:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            proc_lock.release()
+
+        if retry_for_probe:
+            time.sleep(0.5)
 
 
 @dataclass(frozen=True)
@@ -222,7 +387,13 @@ def run_emu_gate(
     prepare_cb = prepare_fn or _default_prepare
     sanity_cb = sanity_fn or emulator.sanity
 
-    with EMU_LOCK:
+    try:
+        lease_cm = acquire_emulator_lease(serial, f"emu_gate:{repo}", blocking=False)
+        lease_cm.__enter__()
+    except BlockingIOError as exc:
+        return EmuOutcome("infra_failed", "", None, f"emulator busy: {exc}"[:300])
+
+    try:
         try:
             try:
                 dev = connect_cb(serial)
@@ -326,3 +497,5 @@ def run_emu_gate(
             report,
             f"{report.screens_checked} screen(s) verified on {serial}",
         )
+    finally:
+        lease_cm.__exit__(None, None, None)

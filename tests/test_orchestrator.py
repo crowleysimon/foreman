@@ -468,6 +468,129 @@ class OrchestratorTest(unittest.TestCase):
             landing.LANDINGS_DIR = orig_ldir
             repair.REPAIR_DIR = orig_rdir
 
+    def test_prove_loop_runs_distinct_repos_concurrently_and_serializes_same_repo(self):
+        import queue
+        import threading
+
+        class _StopLoop(BaseException):
+            pass
+
+        orig_q = orchestrator._PROVE_QUEUE
+        orig_set = orchestrator._PROVE_QUEUED
+        orig_repos = getattr(orchestrator, "_PROVE_REPOS", None)
+        test_q: queue.Queue = queue.Queue()
+        test_set: set = set()
+        orchestrator._PROVE_QUEUE = test_q
+        orchestrator._PROVE_QUEUED = test_set
+        if orig_repos is not None:
+            orchestrator._PROVE_REPOS = {}
+
+        registry.CONFIG_PATH.write_text(json.dumps({
+            "max_concurrent": 2,
+            "apps": {
+                "Clock": {"path": str(self.app_dir), "package": "com.crowleysimon.clock"},
+            },
+            "autopilot": {"enabled": False},
+        }), encoding="utf-8")
+
+        clock1_started = threading.Event()
+        notes_started = threading.Event()
+        clock1_can_finish = threading.Event()
+        all_done = threading.Event()
+        state_lock = threading.Lock()
+        repo_active = {"Clock": 0, "Notes": 0}
+        repo_max = {"Clock": 0, "Notes": 0}
+        order = []
+        done_count = {"n": 0}
+
+        def _enter(repo: str, tag: str) -> None:
+            with state_lock:
+                repo_active[repo] += 1
+                repo_max[repo] = max(repo_max[repo], repo_active[repo])
+                order.append(f"start:{tag}")
+
+        def _exit(repo: str, tag: str) -> None:
+            with state_lock:
+                repo_active[repo] -= 1
+                order.append(f"end:{tag}")
+                done_count["n"] += 1
+                if done_count["n"] == 3:
+                    all_done.set()
+
+        def job_clock1(_c):
+            _enter("Clock", "clock1")
+            clock1_started.set()
+            # Must overlap with notes1 even though max_concurrent == 2 and clock2 is queued ahead of notes1!
+            notes_started.wait(timeout=2)
+            clock1_can_finish.wait(timeout=2)
+            _exit("Clock", "clock1")
+
+        def job_clock2(_c):
+            _enter("Clock", "clock2")
+            _exit("Clock", "clock2")
+
+        def job_notes1(_c):
+            _enter("Notes", "notes1")
+            notes_started.set()
+            clock1_started.wait(timeout=2)
+            clock1_can_finish.set()
+            _exit("Notes", "notes1")
+
+        def stop_job(_c):
+            raise _StopLoop()
+
+        def _run_loop():
+            try:
+                orchestrator._prove_loop()
+            except _StopLoop:
+                pass
+
+        t = threading.Thread(target=_run_loop, daemon=True)
+        t.start()
+        try:
+            # Queue two jobs for Clock back-to-back, then one for Notes.
+            orchestrator._enqueue(("prove", "Clock", "t1"), job_clock1, needs_service=False)
+            orchestrator._enqueue(("prove", "Clock", "t2"), job_clock2, needs_service=False)
+            orchestrator._enqueue(("prove", "Notes", "t1"), job_notes1, needs_service=False)
+
+            self.assertTrue(clock1_started.wait(timeout=2), "clock1 never started")
+            self.assertTrue(notes_started.wait(timeout=2), "notes1 did not run concurrently with clock1")
+            self.assertTrue(all_done.wait(timeout=2), f"jobs did not complete: {order}")
+            self.assertEqual(repo_max["Clock"], 1, f"same-repo jobs overlapped: {order}")
+            self.assertLess(order.index("end:clock1"), order.index("start:clock2"), order)
+            self.assertEqual(test_set, set())
+        finally:
+            test_q.put((("__stop__",), stop_job, False))
+            t.join(timeout=2)
+            orchestrator._PROVE_QUEUE = orig_q
+            orchestrator._PROVE_QUEUED = orig_set
+            if orig_repos is not None:
+                orchestrator._PROVE_REPOS = orig_repos
+
+    def test_autopilot_hunt_skips_when_emulator_busy_due_to_active_probe(self):
+        import emu_gate
+        import emulator
+
+        registry.CONFIG_PATH.write_text(json.dumps({
+            "max_concurrent": 2,
+            "model": "p/m",
+            "apps": {
+                "Clock": {"path": str(self.app_dir), "package": "com.crowleysimon.clock"},
+                "Notes": {"path": str(self.app_dir), "package": "com.crowleysimon.notes"},
+            },
+            "autopilot": {"enabled": True, "critique_enabled": False, "hunt_enabled": True},
+        }), encoding="utf-8")
+        with patch.object(orchestrator, "_current_ap_mode",
+                          return_value=("full", "ok", autopilot.load_config(), None)), \
+                patch.object(autopilot, "prune_due", return_value=False), \
+                patch.object(autopilot, "budget_due", return_value=False), \
+                patch.object(autopilot, "pick_critique_candidate", return_value=None), \
+                patch.object(autopilot, "pick_hunt_candidate", return_value="Notes") as mock_pick, \
+                patch.object(emu_gate, "emulator_busy", return_value="active probe Clock-1", create=True):
+            done = orchestrator._autopilot_tick(object())
+        self.assertEqual(done, 0)
+        mock_pick.assert_not_called()
+
 
 class LatestBundleSelectionTest(unittest.TestCase):
     def setUp(self):

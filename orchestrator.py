@@ -7,6 +7,8 @@ test monkeypatches on `server.*` continue to work unchanged.
 """
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import queue
 import re
 import threading
@@ -91,6 +93,9 @@ _AUTO_ANSWER_ACTIVE: set[tuple[str, str]] = set()
 
 _PROVE_QUEUE: queue.Queue = queue.Queue()
 _PROVE_QUEUED: set = set()
+_PROVE_REPOS: dict = {}
+_REPO_WORKER_LOCKS_GUARD = threading.Lock()
+_REPO_WORKER_LOCKS: dict[str, threading.Lock] = {}
 
 _LIVE_ENTRY_STATES = ("starting", "running", "parked", "proving")
 _CONTRACT_RULE_RE = re.compile(r"^s\d+-")
@@ -908,7 +913,7 @@ def _enqueue_autoland(
                 _AUTOLAND_WAITING.discard(repo)
                 _LANDING.discard(repo)
 
-    _enqueue(("autoland", repo, work_tip, approve_significant_tip), job, needs_service=False)
+    _enqueue(("autoland", repo, work_tip, approve_significant_tip), job, needs_service=False, repo=repo)
     return record
 
 
@@ -1281,7 +1286,7 @@ def _autopilot_tick(c) -> int:
         return done
     import emu_gate
     import emulator
-    if emu_gate.EMU_LOCK.locked():
+    if emu_gate.emulator_busy(emulator.EMU_SERIAL):
         return done
     hunt_repo = autopilot.pick_hunt_candidate(reg, busy, st, cfg)
     if hunt_repo is None:
@@ -1302,7 +1307,12 @@ def _autopilot_tick(c) -> int:
             with _PROBE_LOCK:
                 if _INSTALL_JOB["id"] or _probe_count() > 0:
                     return
-                if not emu_gate.EMU_LOCK.acquire(blocking=False):
+                try:
+                    lease_cm = emu_gate.acquire_emulator_lease(
+                        emulator.EMU_SERIAL, f"hunt:{hunt_repo}", blocking=False
+                    )
+                    lease_cm.__enter__()
+                except BlockingIOError:
                     return
                 try:
                     cur_reg = _h("_registry", _default_registry)()
@@ -1328,7 +1338,7 @@ def _autopilot_tick(c) -> int:
                         probe.new_run_dir(hunt_repo), entry.path, pkg, pf.build_sha,
                     )
                 finally:
-                    emu_gate.EMU_LOCK.release()
+                    lease_cm.__exit__(None, None, None)
         except (DeviceRefusal, opencode_client.ServiceError,
                 opencode_client.ServiceUnavailable, OSError, ValueError):
             pass
@@ -1347,37 +1357,143 @@ def _autopilot_tick(c) -> int:
 
 # --- Background queues & loops ---
 
-def _enqueue(key, job, needs_service=False) -> None:
+def _repo_worker_lock(repo: str) -> threading.Lock:
+    with _REPO_WORKER_LOCKS_GUARD:
+        lock = _REPO_WORKER_LOCKS.get(repo)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_WORKER_LOCKS[repo] = lock
+        return lock
+
+
+def _infer_repo_from_key(key) -> str:
+    if isinstance(key, tuple) and len(key) >= 2 and key[0] in ("autoland", "prove"):
+        return str(key[1] or "")
+    return ""
+
+
+def _max_prover_workers() -> int:
+    try:
+        reg = _h("_registry", _default_registry)()
+        return max(2, int(getattr(reg, "max_concurrent", 2) or 2))
+    except (OSError, ValueError, TypeError):
+        return 2
+
+
+def _enqueue(key, job, needs_service=False, repo: str = "") -> None:
+    resolved_repo = str(repo or "") or _infer_repo_from_key(key)
     with _PROVE_LOCK:
         if key not in _PROVE_QUEUED:
             _PROVE_QUEUED.add(key)
+            if resolved_repo:
+                _PROVE_REPOS[key] = resolved_repo
             _PROVE_QUEUE.put((key, job, needs_service))
 
 
 def _enqueue_prove(batch_id: str, task_id: str) -> None:
     app_root_fn = _h("app_root", _default_app_root)
     prove_fn = _h("prove_run", None)
+    try:
+        repo = batch_mod.load(batch_id).repo
+    except (OSError, ValueError):
+        repo = ""
 
     def job(c) -> None:
         b = batch_mod.load(batch_id)
         dispatch.prove_entry(batch_id, task_id, c, prove_fn, app_root_fn(b.repo))
 
-    _enqueue((batch_id, task_id), job, needs_service=True)
+    _enqueue((batch_id, task_id), job, needs_service=True, repo=repo)
 
 
 def _prove_loop() -> None:
-    while True:
-        key, job, needs_service = _PROVE_QUEUE.get()
+    max_workers = _max_prover_workers()
+    q = _PROVE_QUEUE
+    sched_lock = threading.Lock()
+    running_repos: set[str] = set()
+    deferred: dict[str, deque] = {}
+    stop_holder: list[BaseException] = []
+    shutting_down = False
+    sentinel = object()
+
+    def _run_one(key, job, needs_service: bool, repo: str, pool: ThreadPoolExecutor) -> None:
+        dropped: list = []
+        nxt = None
         try:
             c = _h("safe_client", lambda: None)() if needs_service else None
             if needs_service and c is None:
-                continue
-            job(c)
+                return
+            if repo:
+                with _repo_worker_lock(repo):
+                    job(c)
+            else:
+                job(c)
         except Exception:                                 # noqa: BLE001
             traceback.print_exc()
+        except BaseException as exc:
+            with sched_lock:
+                if not stop_holder:
+                    stop_holder.append(exc)
+            q.put(sentinel)
         finally:
             with _PROVE_LOCK:
                 _PROVE_QUEUED.discard(key)
+                _PROVE_REPOS.pop(key, None)
+            if repo:
+                with sched_lock:
+                    if shutting_down or stop_holder:
+                        dq = deferred.pop(repo, None)
+                        if dq:
+                            dropped.extend(dq)
+                        running_repos.discard(repo)
+                    else:
+                        dq = deferred.get(repo)
+                        if dq:
+                            nxt = dq.popleft()
+                            if not dq:
+                                deferred.pop(repo, None)
+                        else:
+                            running_repos.discard(repo)
+        if dropped:
+            with _PROVE_LOCK:
+                for dkey, _, _ in dropped:
+                    _PROVE_QUEUED.discard(dkey)
+                    _PROVE_REPOS.pop(dkey, None)
+        if nxt is not None:
+            try:
+                pool.submit(_run_one, nxt[0], nxt[1], nxt[2], repo, pool)
+            except RuntimeError:
+                with _PROVE_LOCK:
+                    _PROVE_QUEUED.discard(nxt[0])
+                    _PROVE_REPOS.pop(nxt[0], None)
+                with sched_lock:
+                    running_repos.discard(repo)
+
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="foreman-prover") as pool:
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                with sched_lock:
+                    if stop_holder:
+                        break
+                key, job, needs_service = item
+                with _PROVE_LOCK:
+                    repo = _PROVE_REPOS.get(key, "")
+                if not repo:
+                    repo = _infer_repo_from_key(key)
+                if repo:
+                    with sched_lock:
+                        if repo in running_repos:
+                            deferred.setdefault(repo, deque()).append((key, job, needs_service))
+                            continue
+                        running_repos.add(repo)
+                pool.submit(_run_one, key, job, needs_service, repo, pool)
+        finally:
+            with sched_lock:
+                shutting_down = True
+    if stop_holder:
+        raise stop_holder[0]
 
 
 def _maybe_sync_free_pool() -> None:

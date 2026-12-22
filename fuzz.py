@@ -10,6 +10,7 @@ seed and asserts universal keypad invariants at regular checkpoints:
 """
 from __future__ import annotations
 
+import contextlib
 import random
 import re
 import time
@@ -17,6 +18,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Sequence
 
+import emu_gate
 import emulator
 
 _CRASH_RE = re.compile(r"(?:FATAL EXCEPTION|ANR in |Process: .* has died|SIGSEGV)", re.IGNORECASE)
@@ -134,61 +136,68 @@ def run_fuzz(
     rng = random.Random(seed)
     total_steps = max(1, int(steps))
     interval = max(1, int(check_every))
+    serial = getattr(dev, "serial", "") or ""
+    lease_cm = (
+        emu_gate.acquire_emulator_lease(serial, f"fuzz:{pkg}", blocking=False)
+        if serial == emulator.EMU_SERIAL
+        else contextlib.nullcontext()
+    )
 
-    try:
-        dev.run("logcat", "-c")
-    except Exception:  # noqa: BLE001
-        pass
-    _launch_app(dev, pkg, activity)
+    with lease_cm:
+        try:
+            dev.run("logcat", "-c")
+        except Exception:  # noqa: BLE001
+            pass
+        _launch_app(dev, pkg, activity)
 
-    keys_sent: list[str] = []
-    violations: list[FuzzViolation] = []
+        keys_sent: list[str] = []
+        violations: list[FuzzViolation] = []
 
-    for step in range(1, total_steps + 1):
-        key = _pick_key(rng, key_weights)
-        keys_sent.append(key)
-        _send_key(dev, key)
-        if settle_s > 0:
-            time.sleep(settle_s)
+        for step in range(1, total_steps + 1):
+            key = _pick_key(rng, key_weights)
+            keys_sent.append(key)
+            _send_key(dev, key)
+            if settle_s > 0:
+                time.sleep(settle_s)
 
-        if step % interval != 0 and step != total_steps:
-            continue
+            if step % interval != 0 and step != total_steps:
+                continue
 
-        crash = _check_logcat_crash(dev, pkg)
-        if crash:
-            violations.append(FuzzViolation(
-                step=step, rule_id="no-crash-or-anr", last_key=key, detail=crash,
-            ))
-            break
-
-        fg = _foreground_package(dev)
-        if fg and fg != pkg:
-            if key == "back":
-                # Back from root is allowed; verify clean relaunch recovery
-                _launch_app(dev, pkg, activity)
-                if settle_s > 0:
-                    time.sleep(settle_s)
-                crash_after = _check_logcat_crash(dev, pkg)
-                if crash_after:
-                    violations.append(FuzzViolation(
-                        step=step, rule_id="relaunch-crash", last_key=key, detail=crash_after,
-                    ))
-                    break
-            else:
+            crash = _check_logcat_crash(dev, pkg)
+            if crash:
                 violations.append(FuzzViolation(
-                    step=step,
-                    rule_id="unexpected-exit",
-                    last_key=key,
-                    detail=f"app {pkg} lost foreground to {fg} after non-Back key `{key}`",
+                    step=step, rule_id="no-crash-or-anr", last_key=key, detail=crash,
                 ))
                 break
 
-        ok_xml, xml_err = _valid_ui_xml(dev)
-        if not ok_xml:
-            violations.append(FuzzViolation(
-                step=step, rule_id="valid-ui-hierarchy", last_key=key, detail=xml_err,
-            ))
-            break
+            fg = _foreground_package(dev)
+            if fg and fg != pkg:
+                if key == "back":
+                    # Back from root is allowed; verify clean relaunch recovery
+                    _launch_app(dev, pkg, activity)
+                    if settle_s > 0:
+                        time.sleep(settle_s)
+                    crash_after = _check_logcat_crash(dev, pkg)
+                    if crash_after:
+                        violations.append(FuzzViolation(
+                            step=step, rule_id="relaunch-crash", last_key=key, detail=crash_after,
+                        ))
+                        break
+                else:
+                    violations.append(FuzzViolation(
+                        step=step,
+                        rule_id="unexpected-exit",
+                        last_key=key,
+                        detail=f"app {pkg} lost foreground to {fg} after non-Back key `{key}`",
+                    ))
+                    break
+
+            ok_xml, xml_err = _valid_ui_xml(dev)
+            if not ok_xml:
+                violations.append(FuzzViolation(
+                    step=step, rule_id="valid-ui-hierarchy", last_key=key, detail=xml_err,
+                ))
+                break
 
     passed = not violations
     if passed:

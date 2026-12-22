@@ -84,6 +84,7 @@ class Probe:
     error_kind: str = ""
     finished: str = ""
     build_sha: str = ""
+    serial: str = ""
 
 
 def _stamp() -> str:
@@ -374,7 +375,8 @@ def start(app: str, serial: str, client, model, out_dir: Path,
           app_path: Path, pkg: str, build_sha: str) -> Probe:
     p = Probe(id=new_id(app), app=app, session_id="", status="running",
               note="", question=None, started=_stamp(),
-              bundle=Path(out_dir).name, build_sha=str(build_sha or ""))
+              bundle=Path(out_dir).name, build_sha=str(build_sha or ""),
+              serial=str(serial or ""))
     sid = client.create_session(appstate.FOREMAN_ROOT, f"foreman: probe {app}",
                                 model=model,
                                 permissions=PROBE_PERMISSIONS(app_path))

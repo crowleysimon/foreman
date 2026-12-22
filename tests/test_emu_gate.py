@@ -386,6 +386,209 @@ class EmuGateTest(unittest.TestCase):
         self.assertEqual(out1.status, "infra_failed", out1.note)
         self.assertIn("bundle-valid", out1.note)
 
+    def test_acquire_emulator_lease_writes_and_cleans_metadata_and_syncs_emu_lock(self):
+        import json
+        import appstate
+
+        orig_data = appstate.data_dir()
+        appstate.set_data_dir(self.tmp / "data")
+        try:
+            meta_path = appstate.data_path("locks", "emu-emulator-5554.json")
+            self.assertIsNone(emu_gate.emulator_busy(emulator.EMU_SERIAL))
+            with emu_gate.acquire_emulator_lease(emulator.EMU_SERIAL, "unit-test", blocking=False):
+                self.assertTrue(emu_gate.EMU_LOCK.locked())
+                self.assertTrue(meta_path.is_file())
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                self.assertEqual(meta["owner"], "unit-test")
+                self.assertIsInstance(meta["pid"], int)
+                self.assertTrue(meta.get("started_at"))
+                self.assertIn("unit-test", emu_gate.emulator_busy(emulator.EMU_SERIAL) or "")
+                with self.assertRaises(BlockingIOError):
+                    with emu_gate.acquire_emulator_lease(emulator.EMU_SERIAL, "second", blocking=False):
+                        pass
+            self.assertFalse(emu_gate.EMU_LOCK.locked())
+            self.assertFalse(meta_path.exists())
+            self.assertIsNone(emu_gate.emulator_busy(emulator.EMU_SERIAL))
+
+            with emu_gate.EMU_LOCK:
+                self.assertIsNotNone(emu_gate.emulator_busy(emulator.EMU_SERIAL))
+                with self.assertRaises(BlockingIOError):
+                    with emu_gate.acquire_emulator_lease(emulator.EMU_SERIAL, "blocked", blocking=False):
+                        pass
+        finally:
+            appstate.set_data_dir(orig_data)
+
+    def test_run_emu_gate_refuses_with_infra_failed_when_active_probe_owns_emulator(self):
+        import appstate
+        import probe
+
+        orig_data = appstate.data_dir()
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        try:
+            probe.save(probe.Probe(
+                id="Clock-active",
+                app="Clock",
+                session_id="ses_probe",
+                status="running",
+                note="",
+                question=None,
+                started="2026-12-22T00:00:00Z",
+                bundle="probe-Clock-1",
+                serial=emulator.EMU_SERIAL,
+            ))
+            busy = emu_gate.emulator_busy(emulator.EMU_SERIAL)
+            self.assertIsNotNone(busy)
+            self.assertIn("Clock-active", busy)
+
+            connect_called = []
+            out = emu_gate.run_emu_gate(
+                "Files",
+                self.repo_path,
+                "com.crowleysimon.files",
+                _FakeClient(),
+                None,
+                self._ok_gradle,
+                commits=[{"sha": "111", "subject": "fix"}],
+                task_summaries=[],
+                files_changed=["Home.kt"],
+                runs_dir=self.tmp,
+                connect_fn=lambda s: connect_called.append(s),
+                boot_fn=lambda s: connect_called.append(("boot", s)),
+                prepare_fn=lambda s: connect_called.append(("prepare", s)),
+                sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+                poll_interval_s=0.01,
+            )
+            self.assertEqual(out.status, "infra_failed")
+            self.assertEqual(connect_called, [])
+            self.assertIn("Clock-active", out.note)
+        finally:
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
+    def test_run_emu_gate_refuses_with_infra_failed_when_external_flock_holds_emulator(self):
+        import json
+        import subprocess
+        import sys
+        import appstate
+
+        orig_data = appstate.data_dir()
+        import probe
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        lock_path = appstate.data_path("locks", "emu-emulator-5554.lock")
+        meta_path = appstate.data_path("locks", "emu-emulator-5554.json")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import fcntl, sys; "
+                    f"fh = open({str(lock_path)!r}, 'a+'); "
+                    "fcntl.flock(fh.fileno(), fcntl.LOCK_EX); "
+                    "print('LOCKED', flush=True); "
+                    "sys.stdin.readline()"
+                ),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert holder.stdout.readline().strip() == "LOCKED"
+            meta_path.write_text(
+                json.dumps({"owner": "cli-adaptive-probe", "pid": holder.pid, "started_at": "2026-12-22T00:00:00Z"}),
+                encoding="utf-8",
+            )
+            busy = emu_gate.emulator_busy(emulator.EMU_SERIAL)
+            self.assertIsNotNone(busy)
+            self.assertIn("cli-adaptive-probe", busy)
+
+            connect_called = []
+            out = emu_gate.run_emu_gate(
+                "Files",
+                self.repo_path,
+                "com.crowleysimon.files",
+                _FakeClient(),
+                None,
+                self._ok_gradle,
+                commits=[{"sha": "111", "subject": "fix"}],
+                task_summaries=[],
+                files_changed=["Home.kt"],
+                runs_dir=self.tmp,
+                connect_fn=lambda s: connect_called.append(s),
+                sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+                poll_interval_s=0.01,
+            )
+            self.assertEqual(out.status, "infra_failed")
+            self.assertEqual(connect_called, [])
+            self.assertIn("cli-adaptive-probe", out.note)
+        finally:
+            if holder.stdin:
+                holder.stdin.write("\n")
+                holder.stdin.flush()
+            holder.wait(timeout=5)
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
+    def test_landing_default_clean_skips_emulator_uninstall_when_busy(self):
+        from unittest.mock import patch
+        import appstate
+        import landing
+        import probe
+
+        orig_data = appstate.data_dir()
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        try:
+            probe.save(probe.Probe(
+                id="Notes-active",
+                app="Notes",
+                session_id="ses_n",
+                status="running",
+                note="",
+                question=None,
+                started="2026-12-22T00:00:00Z",
+                bundle="probe-Notes-1",
+                serial=emulator.EMU_SERIAL,
+            ))
+            with patch.object(landing, "connect", side_effect=AssertionError("must not touch emulator")):
+                landing.default_clean(self.repo_path, "com.crowleysimon.files")
+        finally:
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
+    def test_fuzz_and_roam_acquire_emulator_lease_when_targeting_emu_serial(self):
+        from unittest.mock import patch
+        import appstate
+        import fuzz
+        import roam
+
+        orig_data = appstate.data_dir()
+        orig_runs = appstate.RUNS_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        appstate.RUNS_DIR = self.tmp / "runs"
+        appstate.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            dev = _FakeDevice(serial=emulator.EMU_SERIAL)
+            with emu_gate.acquire_emulator_lease(emulator.EMU_SERIAL, "other", blocking=False):
+                with self.assertRaises(BlockingIOError):
+                    fuzz.run_fuzz(dev, "com.crowleysimon.files.debug", steps=1, settle_s=0)
+                with patch.object(roam, "connect", side_effect=AssertionError("must not connect")):
+                    with self.assertRaises(Refusal):
+                        roam.roam(
+                            "Files", self.repo_path, "com.crowleysimon.files.debug",
+                            "MainActivity", appstate.RUNS_DIR / "roam-1",
+                            Path("adb"), emulator.EMU_SERIAL, None,
+                        )
+        finally:
+            appstate.RUNS_DIR = orig_runs
+            appstate.set_data_dir(orig_data)
+
 
 if __name__ == "__main__":
     unittest.main()

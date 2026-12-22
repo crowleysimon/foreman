@@ -225,14 +225,19 @@ def default_clean(repo_path: Path, release_pkg: str = "") -> None:
             except (OSError, subprocess.SubprocessError):
                 pass
     if release_pkg:
-        with emu_gate.EMU_LOCK:
-            try:
-                dev = connect(Path(appstate.ADB_DEFAULT), emulator.EMU_SERIAL)
-                dbg = registry.debug_package(release_pkg)
-                if dev.installed(dbg):
-                    dev.uninstall(dbg)
-            except (DeviceRefusal, DeviceError, OSError):
-                pass
+        try:
+            with emu_gate.acquire_emulator_lease(
+                emulator.EMU_SERIAL, f"clean:{release_pkg}", blocking=False
+            ):
+                try:
+                    dev = connect(Path(appstate.ADB_DEFAULT), emulator.EMU_SERIAL)
+                    dbg = registry.debug_package(release_pkg)
+                    if dev.installed(dbg):
+                        dev.uninstall(dbg)
+                except (DeviceRefusal, DeviceError, OSError):
+                    pass
+        except BlockingIOError:
+            pass
 
 
 def status_for(path: Path) -> dict:
