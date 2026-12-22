@@ -42,6 +42,7 @@ EMU_W, EMU_H = 640, 960
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 _LABEL_RE = re.compile(r"[^a-z0-9]+")
 _SHELL_META = frozenset('\\"\'$`;&|()<>*?~!')
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 KEY_ALIASES: dict[str, int] = {
     **emulator.KEYCODES,
@@ -67,7 +68,13 @@ def _slug(label: str) -> str:
 
 
 def _shell_escape_input_text(text: str) -> str:
-    """Escape shell metacharacters and encode spaces for `adb shell input text`."""
+    """Escape shell metacharacters and encode spaces for `adb shell input text`.
+
+    Rejects ASCII control characters (including NUL, CR, and LF), because
+    POSIX `sh` treats newlines as command separators even when backslash-escaped.
+    """
+    if _CONTROL_CHAR_RE.search(text):
+        raise ValueError(f"walkctl: control characters are not allowed in input text: {text!r}")
     out: list[str] = []
     for ch in text:
         if ch == " ":

@@ -151,6 +151,49 @@ class WalkctlTest(unittest.TestCase):
         expected = r'a\\b\"c\'d\$e\`f\;g\&h\|i\(j\)k\<l\>m\*n\?o\~p\!q%sr'
         self.assertEqual(walkctl._shell_escape_input_text(raw), expected)
 
+    def test_shell_escape_input_text_rejects_control_chars(self):
+        for bad in ("hi\nid", "hi\rid", "hi\x00id", "hi\tid", "hi\x1b[31m", "hi\x7fid"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    walkctl._shell_escape_input_text(bad)
+
+    def test_type_command_rejects_control_chars_without_calling_adb(self):
+        sample_xml = (
+            '<hierarchy>'
+            '<node text="Clock" package="com.crowleysimon.clock.debug" bounds="[0,0][640,960]" />'
+            '</hierarchy>'
+        )
+        input_calls: list[tuple[str, ...]] = []
+
+        class _Proc:
+            def __init__(self, stdout: bytes = b"", returncode: int = 0, stderr: bytes = b""):
+                self.stdout = stdout
+                self.returncode = returncode
+                self.stderr = stderr
+
+        def fake_adb(adb, serial, *args, timeout=30, check=False):
+            if args[:3] == ("shell", "input", "text"):
+                input_calls.append(args)
+            if args[:2] == ("exec-out", "uiautomator"):
+                return _Proc(sample_xml.encode("utf-8"))
+            return _Proc(b"com.crowleysimon.clock.debug/.MainActivity\n")
+
+        with patch.object(walkctl, "_adb_run", side_effect=fake_adb):
+            walkctl.main([
+                "init", "--out", str(self.out), "--app", "Clock",
+                "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
+                "--delay", "0",
+            ])
+            for bad in ("hi\nid", "hi\rid", "hi\x00id"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        walkctl.main([
+                            "type", "--out", str(self.out), "--delay", "0", bad,
+                        ])
+
+        self.assertEqual(input_calls, [])
+        self.assertEqual((self.out / "keys.ndjson").read_text(), "")
+
     def test_type_command_escapes_shell_metacharacters(self):
         sample_xml = (
             '<hierarchy>'
