@@ -48,11 +48,20 @@ import hashlib
 import os
 import re
 import time
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import appstate
-from device import Device, DeviceError, Refusal, connect
+from device import (
+    EMU_H,
+    EMU_W as _EMU_WIDTH,
+    KEYCODES,
+    KEY_ALIASES,
+    Device,
+    DeviceError,
+    Refusal,
+    connect,
+    parse_ui_nodes,
+)
 
 # The IME, exactly as `ime list -s -a` spells it -- not the launcher package.
 TT9_PKG = "io.github.sspanak.tt9"
@@ -67,7 +76,7 @@ TT9_SHA256 = "4fe191d25a6c8fadab44abc018d44e40c0b21f6b4477e80f5a030dacff6786dd"
 # The family's F25 walk geometry (foreman README: 640x960 / 320 dpi). The
 # AVD itself boots with stale overrides (1280x800 @ 160) and must be reset
 # on every fresh boot.
-EMU_W, EMU_DPI = "640x960", 320
+EMU_W, EMU_DPI = f"{_EMU_WIDTH}x{EMU_H}", 320
 
 PREFS_PATH = f"/data/data/{TT9_PKG}/shared_prefs/{TT9_PKG}_preferences.xml"
 PREF_BACKSPACE = "key_backspace"
@@ -108,16 +117,6 @@ def _default_emu_bin() -> Path:
 EMU_BIN = _default_emu_bin()
 EMU_AVD = "F25"
 EMU_SERIAL = "emulator-5554"
-
-# Keycodes, one source for every agent-driven walk (framework KeyEvent).
-# Digits are KEYCODE_0..9 = 7..16; T9's other roles: Call=5, Back=4,
-# star=17, pound=18, D-pad=19..22, OK/center=23, space=62.
-KEYCODES = {
-    "0": 7, "1": 8, "2": 9, "3": 10, "4": 11,
-    "5": 12, "6": 13, "7": 14, "8": 15, "9": 16,
-    "star": 17, "pound": 18, "up": 19, "down": 20, "left": 21, "right": 22,
-    "ok": 23, "call": 5, "back": 4, "space": 62, "home": 3, "del": 67,
-}
 
 
 def compose(word: str) -> list[int]:
@@ -717,7 +716,7 @@ def _edittext_after_label(xml: str, label: str) -> str | None:
         if node.kind == "TextView" and label in node.text:
             for later in nodes[i + 1:i + 4]:
                 if later.kind == "EditText":
-                    return later.bounds
+                    return later.raw_bounds
     return None
 
 
@@ -734,27 +733,16 @@ def _field_text_at_bounds(dev: Device, bounds: str) -> str:
     bounds instead of "first non-empty": the numeric fields above keep
     earlier probe digits, and a composing word never moves the bounds."""
     for node in _nodes(_uiautomator(dev)):
-        if node.kind == "EditText" and node.bounds == bounds:
+        if node.kind == "EditText" and node.raw_bounds == bounds:
             return node.text
     return ""
 
 
-class _Node:
-    """One uiautomator node in the terms the smoke asks about."""
-    __slots__ = ("kind", "text", "bounds")
-
-    def __init__(self, el: ET.Element):
-        self.kind = el.get("class", "").rsplit(".", 1)[-1]
-        self.text = el.get("text", "")
-        self.bounds = el.get("bounds", "")
-
-
-def _nodes(xml: str) -> list[_Node]:
-    try:
-        root = ET.fromstring(xml)
-    except ET.ParseError as exc:
-        raise Refusal(f"uiautomator XML unparseable ({exc})") from None
-    return [_Node(el) for el in root.iter("node")]
+def _nodes(xml: str):
+    parsed = parse_ui_nodes(xml)
+    if parsed is None:
+        raise Refusal("uiautomator XML unparseable")
+    return parsed
 
 
 def _uiautomator(dev: Device) -> str:

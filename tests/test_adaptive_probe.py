@@ -225,3 +225,96 @@ def test_run_app_probe_acquires_emulator_lease_and_refuses_when_busy(tmp_path, m
     finally:
         appstate.RUNS_DIR = orig_runs
         appstate.set_data_dir(orig_data)
+
+
+def test_adaptive_probe_uses_device_and_public_walkctl_and_registry_debug_package(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import appstate
+    import harness
+    import probe
+    import registry
+    import walkctl
+
+    src = Path(ap.__file__).read_text(encoding="utf-8")
+    assert "walkctl._adb_run" not in src
+    assert "walkctl._dump_xml" not in src
+    assert "registry.debug_package(" in src
+
+    calls = []
+
+    class _FakeDev:
+        def __init__(self, serial, adb):
+            calls.append(("device", serial, str(adb)))
+
+        def force_stop(self, pkg):
+            calls.append(("force_stop", pkg))
+
+        def uiautomator_text(self):
+            calls.append(("uiautomator_text",))
+            return SAMPLE_CALENDAR_DAY_XML
+
+        def launch_monkey(self, pkg):
+            calls.append(("launch_monkey", pkg))
+
+    sub_calls = []
+
+    def fake_call(self, *args):
+        sub_calls.append(args)
+        return subprocess.CompletedProcess(["python3", "walkctl.py", *args], 0, "", "")
+
+    monkeypatch.setattr(ap, "Device", _FakeDev)
+    monkeypatch.setattr(ap.WalkctlDriver, "_call", fake_call)
+    monkeypatch.setattr(walkctl, "press_keys", lambda out_dir, keys: (calls.append(("press_keys", tuple(keys))), SAMPLE_CALENDAR_DAY_XML)[1])
+    monkeypatch.setattr(ap.time, "sleep", lambda _s: None)
+
+    drv = ap.WalkctlDriver(tmp_path / "run", "Calendar", "com.crowleysimon.calendar.debug", "abc", "EM1", "/bin/adb")
+    st = drv.init()
+    assert st.header_title == "Calendar (dev)"
+    drv.press("down")
+    drv.capture("day-view", "Day view captured", dark=True)
+    drv.relaunch()
+    drv.finish()
+
+    assert ("force_stop", "com.crowleysimon.calendar.debug") in calls
+    assert ("uiautomator_text",) in calls
+    assert ("press_keys", ("down",)) in calls
+    assert ("launch_monkey", "com.crowleysimon.calendar.debug") in calls
+    cap_call = next(c for c in sub_calls if c[0] == "capture")
+    assert "--route" in cap_call and "day-view" in cap_call
+
+    # Also verify run_app_probe delegates debug package naming to registry.debug_package
+    monkeypatch.setattr(registry, "CONFIG_PATH", tmp_path / "foreman.json")
+    monkeypatch.setattr(probe, "PROBES_DIR", tmp_path / "probes")
+    orig_data = appstate.data_dir()
+    orig_runs = appstate.RUNS_DIR
+    appstate.set_data_dir(tmp_path / "data")
+    appstate.RUNS_DIR = tmp_path / "runs"
+    app_dir = tmp_path / "Notes"
+    app_dir.mkdir()
+    subprocess.run(["git", "-C", str(app_dir), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(app_dir), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(app_dir), "config", "user.name", "t"], check=True)
+    (app_dir / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(app_dir), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(app_dir), "commit", "-qm", "init"], check=True)
+    registry.CONFIG_PATH.write_text(json.dumps({
+        "apps": {"Notes": {"path": str(app_dir), "package": "com.crowleysimon.notes"}},
+    }), encoding="utf-8")
+    seen_pkgs = []
+
+    def spy_dbg(pkg):
+        seen_pkgs.append(pkg)
+        return pkg + ".debug"
+
+    monkeypatch.setattr(registry, "debug_package", spy_dbg)
+    monkeypatch.setattr(
+        ap, "explore_driver",
+        lambda driver, pkg, **kw: (harness.build_sample(driver.out_dir, app="Notes", source="probe"), (["home"], 0))[1],
+    )
+    try:
+        ap.run_app_probe("Notes", serial="EM-OTHER")
+    finally:
+        appstate.RUNS_DIR = orig_runs
+        appstate.set_data_dir(orig_data)
+    assert seen_pkgs == ["com.crowleysimon.notes"]

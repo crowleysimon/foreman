@@ -47,6 +47,12 @@ class _FakeFuzzDevice:
             return '<hierarchy rotation="0"><node text="Clock" /></hierarchy>'
         return ""
 
+    def uiautomator_text(self) -> str:
+        self.commands.append(("uiautomator_text",))
+        if self.bad_xml:
+            return "<broken"
+        return '<hierarchy rotation="0"><node text="Clock" /></hierarchy>'
+
 
 class FeatureMapTest(unittest.TestCase):
     def test_auto_extracts_activities_screens_keys_and_injects_into_briefs(self):
@@ -140,6 +146,23 @@ class FuzzTest(unittest.TestCase):
         rep = fuzz.run_fuzz(dev, "com.example.clock.debug", steps=5, seed=1, check_every=5, settle_s=0)
         self.assertFalse(rep.passed)
         self.assertEqual(rep.violations[0].rule_id, "valid-ui-hierarchy")
+
+    def test_fuzz_normalizes_activity_component_and_uses_uiautomator_text(self):
+        dev = _FakeFuzzDevice()
+        rep = fuzz.run_fuzz(
+            dev, "com.example.clock.debug",
+            activity="MainActivity", steps=5, seed=1, check_every=5, settle_s=0,
+        )
+        self.assertTrue(rep.passed, rep.summary)
+        self.assertIn(
+            ("shell", "am", "start", "-W", "-n", "com.example.clock.debug/.MainActivity"),
+            dev.commands,
+        )
+        self.assertIn(("uiautomator_text",), dev.commands)
+        self.assertFalse(
+            any("/sdcard/foreman-fuzz.xml" in " ".join(c) for c in dev.commands),
+            dev.commands,
+        )
 
 
 class MetricsTest(unittest.TestCase):

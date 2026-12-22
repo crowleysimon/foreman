@@ -13,8 +13,134 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+
+EMU_W, EMU_H = 640, 960
+
+# Single canonical keycode table for agent-driven keypad walks (framework KeyEvent).
+# Digits are KEYCODE_0..9 = 7..16; T9's other roles: Call=5, Back=4,
+# star=17, pound=18, D-pad=19..22, OK/center=23, space=62.
+KEYCODES: dict[str, int] = {
+    "0": 7, "1": 8, "2": 9, "3": 10, "4": 11,
+    "5": 12, "6": 13, "7": 14, "8": 15, "9": 16,
+    "star": 17, "pound": 18, "up": 19, "down": 20, "left": 21, "right": 22,
+    "ok": 23, "call": 5, "back": 4, "space": 62, "home": 3, "del": 67,
+}
+
+# Lowercase alias table accepted by walkctl (preserves enter -> DPAD_CENTER).
+KEY_ALIASES: dict[str, int] = {
+    **KEYCODES,
+    "hash": KEYCODES["pound"],
+    "enter": KEYCODES["ok"],
+    "center": KEYCODES["ok"],
+    "dpad_up": KEYCODES["up"],
+    "dpad_down": KEYCODES["down"],
+    "dpad_left": KEYCODES["left"],
+    "dpad_right": KEYCODES["right"],
+    "dpad_center": KEYCODES["ok"],
+    "escape": 111,
+}
+
+# Android KeyEvent constant names used by getevent keymaps and explore.
+# Note: ENTER is KEYCODE_ENTER (66), distinct from walkctl's "enter" alias (23).
+ANDROID_KEYCODES: dict[str, int] = {
+    "DPAD_UP": KEYCODES["up"],
+    "DPAD_DOWN": KEYCODES["down"],
+    "DPAD_LEFT": KEYCODES["left"],
+    "DPAD_RIGHT": KEYCODES["right"],
+    "DPAD_CENTER": KEYCODES["ok"],
+    "BACK": KEYCODES["back"],
+    "ENTER": 66,
+    "CALL": KEYCODES["call"],
+    "ENDCALL": 6,
+    "STAR": KEYCODES["star"],
+    "HASH": KEYCODES["pound"],
+    "VOLUME_UP": 24,
+    "VOLUME_DOWN": 25,
+    **{f"KEY_{d}": KEYCODES[d] for d in "0123456789"},
+}
+
+_BOUNDS_RE = re.compile(r"^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$")
+
+
+@dataclass(frozen=True)
+class UiNode:
+    """One parsed `<node>` element from a uiautomator XML hierarchy dump."""
+    pkg: str
+    cls: str
+    text: str
+    desc: str
+    res_id: str
+    raw_bounds: str
+    bounds: tuple[int, int, int, int] | None
+    focused: bool
+    selected: bool
+    clickable: bool
+    checkable: bool
+    checked: bool
+
+    @property
+    def kind(self) -> str:
+        return self.cls.rsplit(".", 1)[-1]
+
+    @property
+    def short_id(self) -> str:
+        return self.res_id.split("/")[-1]
+
+
+def parse_bounds(raw: str) -> tuple[int, int, int, int] | None:
+    """Parse uiautomator `[x1,y1][x2,y2]` bounds, or None if invalid."""
+    m = _BOUNDS_RE.fullmatch((raw or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+
+
+def slice_xml_hierarchy(xml_text: str) -> str | None:
+    """Trim trailing uiautomator status lines after `</hierarchy>`, or None."""
+    end = (xml_text or "").rfind("</hierarchy>")
+    if end < 0:
+        return None
+    return xml_text[: end + len("</hierarchy>")]
+
+
+def parse_xml_hierarchy(xml_text: str) -> ET.Element | None:
+    """Parse a uiautomator XML dump into its root Element, or None if invalid."""
+    sliced = slice_xml_hierarchy(xml_text)
+    if sliced is None:
+        return None
+    try:
+        return ET.fromstring(sliced)
+    except ET.ParseError:
+        return None
+
+
+def parse_ui_nodes(xml_text: str) -> list[UiNode] | None:
+    """Parse a uiautomator XML dump into structured `UiNode` dataclasses."""
+    root = parse_xml_hierarchy(xml_text)
+    if root is None:
+        return None
+    out: list[UiNode] = []
+    for el in root.iter("node"):
+        raw_b = el.get("bounds", "")
+        out.append(UiNode(
+            pkg=el.get("package", ""),
+            cls=el.get("class", ""),
+            text=el.get("text", ""),
+            desc=el.get("content-desc", ""),
+            res_id=el.get("resource-id", ""),
+            raw_bounds=raw_b,
+            bounds=parse_bounds(raw_b),
+            focused=el.get("focused") == "true",
+            selected=el.get("selected") == "true",
+            clickable=el.get("clickable") == "true",
+            checkable=el.get("checkable") == "true",
+            checked=el.get("checked") == "true",
+        ))
+    return out
 
 
 class DeviceError(Exception):
@@ -131,24 +257,73 @@ class Device:
         """`adb uninstall <pkg>`: remove exactly the package named."""
         self.run("uninstall", pkg, timeout=120)
 
-    def screencap(self) -> bytes:
-        return self.run_bytes("exec-out", "screencap", "-p")
+    parse_ui_nodes = staticmethod(parse_ui_nodes)
 
-    def keyevent(self, code: int) -> None:
-        self.run("shell", "input", "keyevent", str(code))
+    def screencap(self, timeout: int = 60) -> bytes:
+        return self.run_bytes("exec-out", "screencap", "-p", timeout=timeout)
+
+    def keyevent(self, code: int, timeout: int = 60) -> None:
+        self.run("shell", "input", "keyevent", str(code), timeout=timeout)
+
+    def input_text(self, escaped: str, timeout: int = 15) -> None:
+        self.run("shell", "input", "text", escaped, timeout=timeout)
+
+    def logcat_clear(self, timeout: int = 10) -> None:
+        self.run("logcat", "-c", timeout=timeout)
+
+    def logcat_dump(self, *extra: str, timeout: int = 120) -> str:
+        return self.run("logcat", "-d", *extra, timeout=timeout)
 
     def logcat(self, since: str | None = None) -> str:
-        args = ["logcat", "-d"] if since is None else ["logcat", "-d", "-t", since]
-        return self.run(*args, timeout=120)
+        return self.logcat_dump() if since is None else self.logcat_dump("-t", since)
 
-    def uiautomator_text(self) -> str:
-        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-        return self.run("shell", "cat", "/sdcard/ui.xml")
+    def set_night_mode(self, enabled: bool, timeout: int = 10) -> None:
+        self.run("shell", "cmd", "uimode", "night", "yes" if enabled else "no", timeout=timeout)
+
+    def resolve_launcher_activity(self, pkg: str, timeout: int = 10) -> str:
+        out = self.run(
+            "shell", "cmd", "package", "resolve-activity", "--brief", pkg,
+            timeout=timeout,
+        )
+        lines = [ln.strip() for ln in out.splitlines() if "/" in ln]
+        return lines[-1] if lines else ""
+
+    def launch_monkey(self, pkg: str, timeout: int = 15) -> None:
+        self.run(
+            "shell", "monkey", "-p", pkg,
+            "-c", "android.intent.category.LAUNCHER", "1",
+            timeout=timeout,
+        )
+
+    def uiautomator_text(self, timeout: int = 20) -> str:
+        try:
+            raw = self.run("exec-out", "uiautomator", "dump", "/dev/tty", timeout=timeout)
+        except DeviceError as exc:
+            if "timed out" in str(exc):
+                raise
+            raw = ""
+        sliced = slice_xml_hierarchy(raw)
+        if sliced is not None:
+            return sliced
+        # Remove any stale /sdcard/ui.xml before dumping so a failed dump can
+        # never silently return an earlier screen.
+        self.run("shell", "rm", "-f", "/sdcard/ui.xml", timeout=10)
+        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml", timeout=timeout)
+        raw2 = self.run("shell", "cat", "/sdcard/ui.xml", timeout=15)
+        sliced2 = slice_xml_hierarchy(raw2)
+        return sliced2 if sliced2 is not None else raw2
 
     def force_stop(self, pkg: str) -> None:
         self.run("shell", "am", "force-stop", pkg)
 
-    def launch(self, pkg: str, activity: str) -> None:
+    def launch(
+        self,
+        pkg: str,
+        activity: str,
+        *,
+        settle_attempts: int = 4,
+        settle_delay_s: float = 0.5,
+    ) -> None:
         """Start pkg's activity and confirm it really came to the foreground.
 
         The confirmation is the point: `am start` exits 0 having started
@@ -160,13 +335,19 @@ class Device:
         component tried and what is actually resumed.
         """
         component = component_name(pkg, activity)
-        self.run("shell", "am", "start", "-n", component)
-        resumed = _resumed_component(
-            self.run("shell", "dumpsys", "activity", "activities"))
-        if not resumed.startswith(pkg + "/"):
-            raise Refusal(
-                f"launch refused: tried {component} but {pkg} is not in the "
-                f"foreground -- resumed activity is {resumed or 'unknown'}")
+        self.run("shell", "am", "start", "-W", "-n", component)
+        resumed = ""
+        attempts = max(1, int(settle_attempts))
+        for attempt in range(attempts):
+            resumed = _resumed_component(
+                self.run("shell", "dumpsys", "activity", "activities"))
+            if resumed.startswith(pkg + "/"):
+                return
+            if attempt + 1 < attempts and settle_delay_s > 0:
+                time.sleep(settle_delay_s)
+        raise Refusal(
+            f"launch refused: tried {component} but {pkg} is not in the "
+            f"foreground -- resumed activity is {resumed or 'unknown'}")
 
 
 def _probe(argv: list[str], adb: Path) -> subprocess.CompletedProcess:

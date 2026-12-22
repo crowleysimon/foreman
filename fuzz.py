@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Sequence
 
+import device
 import emu_gate
 import emulator
 
@@ -66,7 +67,7 @@ def _pick_key(rng: random.Random, weights: Sequence[tuple[str, int]]) -> str:
 
 
 def _send_key(dev, key_name: str) -> None:
-    code = emulator.KEYCODES.get(key_name)
+    code = device.KEYCODES.get(key_name)
     if code is None:
         raise ValueError(f"unknown keypad key: {key_name!r}")
     dev.run("shell", "input", "keyevent", str(code))
@@ -98,16 +99,21 @@ def _foreground_package(dev) -> str:
 
 def _valid_ui_xml(dev) -> tuple[bool, str]:
     try:
-        dev.run("shell", "uiautomator", "dump", "/sdcard/foreman-fuzz.xml")
-        xml_text = dev.run("shell", "cat", "/sdcard/foreman-fuzz.xml")
+        xml_text = dev.uiautomator_text()
     except Exception as exc:  # noqa: BLE001
         return False, f"uiautomator dump failed: {exc}"[:200]
     if not xml_text or not xml_text.strip():
         return False, "empty UI hierarchy XML"
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        return False, f"malformed UI hierarchy XML: {exc}"[:200]
+    root = device.parse_xml_hierarchy(xml_text)
+    if root is None:
+        sliced = device.slice_xml_hierarchy(xml_text)
+        if sliced is None:
+            return False, "malformed UI hierarchy XML: missing </hierarchy>"
+        try:
+            ET.fromstring(sliced)
+        except ET.ParseError as exc:
+            return False, f"malformed UI hierarchy XML: {exc}"[:200]
+        return False, "malformed UI hierarchy XML"
     if not list(root):
         return False, "UI hierarchy contains zero nodes"
     return True, ""
@@ -115,7 +121,7 @@ def _valid_ui_xml(dev) -> tuple[bool, str]:
 
 def _launch_app(dev, pkg: str, activity: str = "") -> None:
     if activity:
-        comp = f"{pkg}/{activity}" if "/" not in activity else activity
+        comp = activity if "/" in activity else device.component_name(pkg, activity)
         dev.run("shell", "am", "start", "-W", "-n", comp)
     else:
         dev.run("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")

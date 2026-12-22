@@ -20,38 +20,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bundle import write_bundle
+from device import ANDROID_KEYCODES, KEYCODES
 
 # getevent prints the Linux input event code in hex. EV_KEY is type 0001.
 _GETEVENT_RE = re.compile(
     r"^\[\s*[\d.]+\]\s+\S+\s*:\s+0001\s+([0-9a-fA-F]{4})\s+([0-9a-fA-F]{8})\s*$"
 )
-
-# Android KeyEvent constants. API contract: these do not vary by device.
-ANDROID_KEYCODES = {
-    "DPAD_UP": 19,
-    "DPAD_DOWN": 20,
-    "DPAD_LEFT": 21,
-    "DPAD_RIGHT": 22,
-    "DPAD_CENTER": 23,
-    "BACK": 4,
-    "ENTER": 66,
-    "CALL": 5,
-    "ENDCALL": 6,
-    "STAR": 17,
-    "HASH": 18,
-    "VOLUME_UP": 24,
-    "VOLUME_DOWN": 25,
-    "KEY_0": 7,
-    "KEY_1": 8,
-    "KEY_2": 9,
-    "KEY_3": 10,
-    "KEY_4": 11,
-    "KEY_5": 12,
-    "KEY_6": 13,
-    "KEY_7": 14,
-    "KEY_8": 15,
-    "KEY_9": 16,
-}
 
 
 class CaptureError(ValueError):

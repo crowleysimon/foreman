@@ -24,12 +24,13 @@ import re
 import subprocess
 import sys
 import time
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
 import appstate
 import bundle
+import device
+from device import Device
 import emu_gate
 import emulator
 import probe
@@ -37,7 +38,6 @@ import registry
 import roam
 import walkctl
 
-_BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 _NUMBERED_RE = re.compile(r"^([1-9])[\.\s]+(.+)$")
 _DESTRUCTIVE_RE = re.compile(
     r"\b(delete|clear all|reset|remove|discard|new game\?|erase|wipe|uninstall)\b",
@@ -76,8 +76,7 @@ def _slug(text: str) -> str:
 
 def parse_screen(xml_text: str, target_pkg: str) -> ScreenState:
     """Parse a uiautomator XML dump into a structured ScreenState."""
-    end = xml_text.rfind("</hierarchy>")
-    if end < 0:
+    if device.slice_xml_hierarchy(xml_text) is None:
         return ScreenState(
             pkg="", perm_dialog=False, is_dialog=False,
             is_destructive_dialog=False, header_title="", header_subtitle="",
@@ -85,9 +84,8 @@ def parse_screen(xml_text: str, target_pkg: str) -> ScreenState:
             up_to_tabs=False, oob_count=0, signature="unparseable",
             label="unparseable", all_texts=(),
         )
-    try:
-        root = ET.fromstring(xml_text[: end + len("</hierarchy>")])
-    except ET.ParseError:
+    parsed_nodes = device.parse_ui_nodes(xml_text)
+    if parsed_nodes is None:
         return ScreenState(
             pkg="", perm_dialog=False, is_dialog=False,
             is_destructive_dialog=False, header_title="", header_subtitle="",
@@ -104,8 +102,8 @@ def parse_screen(xml_text: str, target_pkg: str) -> ScreenState:
 
     nodes: list[tuple[str, str, str, str, bool, bool, tuple[int, int, int, int] | None]] = []
 
-    for el in root.iter("node"):
-        pkg = el.get("package", "")
+    for node in parsed_nodes:
+        pkg = node.pkg
         if pkg:
             pkgs[pkg] = pkgs.get(pkg, 0) + 1
         if pkg == emulator.TT9_PKG:
@@ -113,17 +111,16 @@ def parse_screen(xml_text: str, target_pkg: str) -> ScreenState:
         if "permissioncontroller" in pkg or "packageinstaller" in pkg:
             perm_dialog = True
 
-        text = (el.get("text") or "").strip()
-        desc = (el.get("content-desc") or "").strip()
-        res_id = (el.get("resource-id") or "").split("/")[-1]
-        focused = el.get("focused") == "true"
-        selected = el.get("selected") == "true"
-        m = _BOUNDS_RE.fullmatch(el.get("bounds", ""))
-        b = tuple(int(m.group(i)) for i in (1, 2, 3, 4)) if m else None
+        text = node.text.strip()
+        desc = node.desc.strip()
+        res_id = node.short_id
+        focused = node.focused
+        selected = node.selected
+        b = node.bounds
 
         if b and target_pkg and pkg == target_pkg:
             x1, y1, x2, y2 = b
-            if x1 < 0 or y1 < 0 or x2 > walkctl.EMU_W or y2 > walkctl.EMU_H:
+            if x1 < 0 or y1 < 0 or x2 > device.EMU_W or y2 > device.EMU_H:
                 oob_count += 1
 
         if res_id == "screen-header" and b:
@@ -344,6 +341,7 @@ class WalkctlDriver:
         self.sha = sha
         self.serial = serial
         self.adb = adb
+        self._dev = Device(serial=serial, adb=Path(adb))
         self._walkctl = str(Path(__file__).resolve().parent / "walkctl.py")
 
     def _call(self, *args: str) -> subprocess.CompletedProcess:
@@ -355,7 +353,7 @@ class WalkctlDriver:
     def init(self) -> ScreenState:
         # Force-stop so Android launches cleanly on the app's true Home screen
         # rather than resuming a stale back stack from an earlier run.
-        walkctl._adb_run(self.adb, self.serial, "shell", "am", "force-stop", self.pkg)
+        self._dev.force_stop(self.pkg)
         time.sleep(0.3)
         res = self._call(
             "init", "--out", str(self.out_dir), "--app", self.app,
@@ -367,7 +365,7 @@ class WalkctlDriver:
         return self.read()
 
     def read(self) -> ScreenState:
-        xml = walkctl._dump_xml(self.adb, self.serial)
+        xml = self._dev.uiautomator_text()
         return parse_screen(xml, self.pkg)
 
     def press(self, *keys: str) -> ScreenState:
@@ -375,16 +373,13 @@ class WalkctlDriver:
         return parse_screen(xml, self.pkg)
 
     def capture(self, label: str, note: str, *, dark: bool = True) -> None:
-        args = ["capture", "--out", str(self.out_dir), label, "--note", note]
+        args = ["capture", "--out", str(self.out_dir), label, "--note", note, "--route", label]
         if dark:
             args.append("--dark")
         self._call(*args)
 
     def relaunch(self) -> ScreenState:
-        walkctl._adb_run(
-            self.adb, self.serial, "shell", "monkey",
-            "-p", self.pkg, "-c", "android.intent.category.LAUNCHER", "1",
-        )
+        self._dev.launch_monkey(self.pkg)
         time.sleep(0.8)
         return self.read()
 
@@ -532,7 +527,7 @@ def run_app_probe(
         raise ValueError(f"Unknown app {app!r}; registered: {sorted(reg.apps)}")
     entry = reg.apps[app]
     app_path = Path(entry.path)
-    pkg = entry.package if entry.package.endswith(".debug") else f"{entry.package}.debug"
+    pkg = entry.package if entry.package.endswith(registry.DEBUG_SUFFIX) else registry.debug_package(entry.package)
     sha = subprocess.check_output(
         ["git", "-C", str(app_path), "rev-parse", "--short", "HEAD"], text=True,
     ).strip()

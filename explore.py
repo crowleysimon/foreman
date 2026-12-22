@@ -16,8 +16,7 @@ import re
 import time
 from dataclasses import dataclass
 
-from capture import ANDROID_KEYCODES
-from device import DeviceError
+from device import ANDROID_KEYCODES, KEYCODES, DeviceError, parse_ui_nodes
 
 
 @dataclass(frozen=True)
@@ -60,7 +59,12 @@ def derive_label(text: str, n: int = 0) -> str:
     status bar); nothing is decided on a label.
     """
     tokens: list[str] = []
-    for value in _TEXT_ATTR.findall(text):
+    nodes = parse_ui_nodes(text)
+    if nodes is not None:
+        values = [v for node in nodes for v in (node.desc, node.text) if v]
+    else:
+        values = _TEXT_ATTR.findall(text)
+    for value in values:
         for word in _WORD.findall(value):
             if word.lower() not in tokens:
                 tokens.append(word.lower())
@@ -176,15 +180,15 @@ def reset(dev, pkg: str, activity: str, settle_s: float = SETTLE_S,
 # Up/Down move, Left/Right switch tabs and filters, OK activates, Back goes up,
 # Call is the primary global action, `*` the screen menu, `#` the secondary.
 KEYS: tuple[tuple[str, int], ...] = (
-    ("DOWN", ANDROID_KEYCODES["DPAD_DOWN"]),
-    ("UP", ANDROID_KEYCODES["DPAD_UP"]),
-    ("RIGHT", ANDROID_KEYCODES["DPAD_RIGHT"]),
-    ("LEFT", ANDROID_KEYCODES["DPAD_LEFT"]),
-    ("OK", ANDROID_KEYCODES["DPAD_CENTER"]),
-    ("BACK", ANDROID_KEYCODES["BACK"]),
-    ("STAR", ANDROID_KEYCODES["STAR"]),
-    ("HASH", ANDROID_KEYCODES["HASH"]),
-    ("CALL", ANDROID_KEYCODES["CALL"]),
+    ("DOWN", KEYCODES["down"]),
+    ("UP", KEYCODES["up"]),
+    ("RIGHT", KEYCODES["right"]),
+    ("LEFT", KEYCODES["left"]),
+    ("OK", KEYCODES["ok"]),
+    ("BACK", KEYCODES["back"]),
+    ("STAR", KEYCODES["star"]),
+    ("HASH", KEYCODES["pound"]),
+    ("CALL", KEYCODES["call"]),
 )
 CODES: dict[str, int] = dict(KEYS)  # key name -> Android keycode, for replay
 

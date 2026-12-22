@@ -313,6 +313,8 @@ elif args[:1] == ["exec-out"]:
     sys.stdout.buffer.write(b"PNG-" + get().encode())
 elif args[:2] == ["shell", "uiautomator"]:
     print("UI hierarchy dumped to: /sdcard/ui.xml")
+elif args[:2] == ["shell", "rm"]:
+    pass
 elif args[:2] == ["shell", "cat"]:
     print(TEXTS[get()])
 elif args[:2] == ["shell", "input"]:

@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import json
+import shutil
 import struct
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import bundle
 import checker
+import device
+from device import Device, DeviceError
 import walkctl
 
 
@@ -26,10 +29,75 @@ def _png_bytes(w: int = 640, h: int = 960) -> bytes:
     )
 
 
+class _FakeWalkDevice:
+    """In-memory Device stub recording all ADB interactions from walkctl."""
+
+    def __init__(self, xml: str, png: bytes | None = None):
+        self.xml = xml
+        self.png = png if png is not None else _png_bytes(640, 960)
+        self.calls: list[tuple] = []
+        self.logcat_text = "I ActivityManager: Displayed com.crowleysimon.clock.debug\n"
+        self.fail_on: dict[str, Exception] = {}
+
+    def _maybe_fail(self, op: str) -> None:
+        exc = self.fail_on.get(op)
+        if exc is not None:
+            raise exc
+
+    def run(self, *args: str, timeout: int = 60) -> str:
+        self.calls.append(("run", args))
+        if args[:3] == ("shell", "cmd", "package"):
+            return "com.crowleysimon.clock.debug/.MainActivity\n"
+        if args[:3] == ("shell", "am", "start"):
+            self._maybe_fail("am_start")
+        return ""
+
+    def uiautomator_text(self, timeout: int = 20) -> str:
+        self.calls.append(("uiautomator_text",))
+        return self.xml
+
+    def screencap(self, timeout: int = 60) -> bytes:
+        self.calls.append(("screencap",))
+        self._maybe_fail("screencap")
+        return self.png
+
+    def keyevent(self, code: int, timeout: int = 60) -> None:
+        self.calls.append(("keyevent", code))
+        self._maybe_fail("keyevent")
+
+    def input_text(self, escaped: str, timeout: int = 15) -> None:
+        self.calls.append(("input_text", escaped))
+        self._maybe_fail("input_text")
+
+    def logcat_clear(self, timeout: int = 10) -> None:
+        self.calls.append(("logcat_clear",))
+
+    def logcat_dump(self, *extra: str, timeout: int = 120) -> str:
+        self.calls.append(("logcat_dump", extra))
+        return self.logcat_text
+
+    def set_night_mode(self, enabled: bool, timeout: int = 10) -> None:
+        self.calls.append(("set_night_mode", enabled))
+        self._maybe_fail(f"night_{enabled}")
+
+    def resolve_launcher_activity(self, pkg: str, timeout: int = 10) -> str:
+        self.calls.append(("resolve_launcher_activity", pkg))
+        return f"{pkg}/.MainActivity"
+
+    def launch_monkey(self, pkg: str, timeout: int = 15) -> None:
+        self.calls.append(("launch_monkey", pkg))
+
+
 class WalkctlTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.out = self.tmp / "autoland-Clock-1"
+        self.sample_xml = (
+            '<hierarchy>'
+            '<node text="Clock" package="com.crowleysimon.clock.debug" bounds="[0,0][640,960]" />'
+            '</hierarchy>'
+        )
 
     def test_summarize_xml_produces_compact_focused_and_tt9_summary(self):
         xml = (
@@ -48,31 +116,9 @@ class WalkctlTest(unittest.TestCase):
         self.assertLess(len(summary), 400)
 
     def test_full_walk_produces_checker_valid_bundle_and_monotonic_keys(self):
-        sample_xml = (
-            '<hierarchy>'
-            '<node text="Clock" package="com.crowleysimon.clock.debug" bounds="[0,0][640,960]" />'
-            '</hierarchy>'
-        )
-        png = _png_bytes(640, 960)
-        adb_calls: list[tuple[str, ...]] = []
-
-        class _Proc:
-            def __init__(self, stdout: bytes = b"", returncode: int = 0, stderr: bytes = b""):
-                self.stdout = stdout
-                self.returncode = returncode
-                self.stderr = stderr
-
-        def fake_adb(adb, serial, *args, timeout=30, check=False):
-            adb_calls.append(args)
-            if args[:2] == ("exec-out", "uiautomator"):
-                return _Proc(sample_xml.encode("utf-8"))
-            if args[:2] == ("exec-out", "screencap"):
-                return _Proc(png)
-            if args[:2] == ("logcat", "-d"):
-                return _Proc(b"I ActivityManager: Displayed com.crowleysimon.clock.debug\n")
-            return _Proc(b"com.crowleysimon.clock.debug/.MainActivity\n")
-
-        with patch.object(walkctl, "_adb_run", side_effect=fake_adb):
+        dev = _FakeWalkDevice(self.sample_xml, _png_bytes(640, 960))
+        with patch.object(walkctl, "_device", return_value=dev), \
+                patch.object(bundle, "write_bundle", wraps=bundle.write_bundle) as wb_spy:
             self.assertEqual(walkctl.main([
                 "init", "--out", str(self.out), "--app", "Clock",
                 "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
@@ -87,6 +133,13 @@ class WalkctlTest(unittest.TestCase):
             self.assertEqual(walkctl.main([
                 "finish", "--out", str(self.out),
             ]), 0)
+
+        wb_spy.assert_called_once()
+        # Night mode reset on init and finish
+        self.assertEqual(dev.calls[0], ("set_night_mode", False))
+        self.assertIn(("set_night_mode", False), dev.calls[1:])
+        self.assertFalse(hasattr(walkctl, "_adb_run"))
+        self.assertIs(walkctl.KEY_ALIASES, device.KEY_ALIASES)
 
         # Verify bundle passes checker.check_bundle cleanly
         rep = checker.check_bundle(
@@ -105,27 +158,63 @@ class WalkctlTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             walkctl.main(["press", "--out", str(self.out), "tap"])
 
-    def test_type_command_sends_input_text_and_logs_monotonic_keys(self):
-        sample_xml = (
-            '<hierarchy>'
-            '<node text="Clock" package="com.crowleysimon.clock.debug" bounds="[0,0][640,960]" />'
-            '</hierarchy>'
+    def test_route_tracking_records_step_routes_in_bundle(self):
+        dev = _FakeWalkDevice(self.sample_xml, _png_bytes(640, 960))
+        with patch.object(walkctl, "_device", return_value=dev):
+            walkctl.main([
+                "init", "--out", str(self.out), "--app", "Clock",
+                "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
+                "--route", "Home", "--delay", "0",
+            ])
+            walkctl.main([
+                "capture", "--out", str(self.out), "home", "--note", "Home screen",
+            ])
+            walkctl.main([
+                "press", "--out", str(self.out), "--route", "Settings", "--delay", "0", "down",
+            ])
+            walkctl.main([
+                "capture", "--out", str(self.out), "settings", "--note", "Settings screen",
+            ])
+            walkctl.main(["finish", "--out", str(self.out)])
+
+        b = bundle.read_bundle(self.out)
+        self.assertEqual(b.routes, ("Home", "Settings"))
+        self.assertEqual([s.route for s in b.shots], ["Home", "Settings"])
+        self.assertEqual([k.route for k in b.keys], ["Settings"])
+
+    def test_dark_capture_resets_night_mode_even_when_screencap_fails(self):
+        dev = _FakeWalkDevice(self.sample_xml, _png_bytes(640, 960))
+        with patch.object(walkctl, "_device", return_value=dev), \
+                patch("walkctl.time.sleep"):
+            walkctl.main([
+                "init", "--out", str(self.out), "--app", "Clock",
+                "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
+                "--delay", "0",
+            ])
+            dev.calls.clear()
+            orig_screencap = dev.screencap
+            calls = {"n": 0}
+
+            def fail_dark_cap(timeout=60):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise DeviceError("screencap died mid-dark")
+                return orig_screencap(timeout=timeout)
+
+            dev.screencap = fail_dark_cap
+            with self.assertRaises(DeviceError):
+                walkctl.main([
+                    "capture", "--out", str(self.out), "home", "--dark",
+                ])
+
+        self.assertEqual(
+            [c for c in dev.calls if c[0] == "set_night_mode"],
+            [("set_night_mode", True), ("set_night_mode", False)],
         )
-        adb_calls: list[tuple[str, ...]] = []
 
-        class _Proc:
-            def __init__(self, stdout: bytes = b"", returncode: int = 0, stderr: bytes = b""):
-                self.stdout = stdout
-                self.returncode = returncode
-                self.stderr = stderr
-
-        def fake_adb(adb, serial, *args, timeout=30, check=False):
-            adb_calls.append(args)
-            if args[:2] == ("exec-out", "uiautomator"):
-                return _Proc(sample_xml.encode("utf-8"))
-            return _Proc(b"com.crowleysimon.clock.debug/.MainActivity\n")
-
-        with patch.object(walkctl, "_adb_run", side_effect=fake_adb):
+    def test_type_command_sends_input_text_and_logs_monotonic_keys(self):
+        dev = _FakeWalkDevice(self.sample_xml)
+        with patch.object(walkctl, "_device", return_value=dev):
             self.assertEqual(walkctl.main([
                 "init", "--out", str(self.out), "--app", "Clock",
                 "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
@@ -138,10 +227,7 @@ class WalkctlTest(unittest.TestCase):
                 "type", "--out", str(self.out), "--delay", "0", "hello world",
             ]), 0)
 
-        self.assertTrue(
-            any(c[:3] == ("shell", "input", "text") and c[3] == "hello%sworld" for c in adb_calls),
-            adb_calls,
-        )
+        self.assertIn(("input_text", "hello%sworld"), dev.calls)
         events = [json.loads(ln) for ln in (self.out / "keys.ndjson").read_text().splitlines() if ln.strip()]
         self.assertEqual(len(events), 2)
         self.assertLessEqual(events[0]["t"], events[1]["t"])
@@ -158,27 +244,8 @@ class WalkctlTest(unittest.TestCase):
                     walkctl._shell_escape_input_text(bad)
 
     def test_type_command_rejects_control_chars_without_calling_adb(self):
-        sample_xml = (
-            '<hierarchy>'
-            '<node text="Clock" package="com.crowleysimon.clock.debug" bounds="[0,0][640,960]" />'
-            '</hierarchy>'
-        )
-        input_calls: list[tuple[str, ...]] = []
-
-        class _Proc:
-            def __init__(self, stdout: bytes = b"", returncode: int = 0, stderr: bytes = b""):
-                self.stdout = stdout
-                self.returncode = returncode
-                self.stderr = stderr
-
-        def fake_adb(adb, serial, *args, timeout=30, check=False):
-            if args[:3] == ("shell", "input", "text"):
-                input_calls.append(args)
-            if args[:2] == ("exec-out", "uiautomator"):
-                return _Proc(sample_xml.encode("utf-8"))
-            return _Proc(b"com.crowleysimon.clock.debug/.MainActivity\n")
-
-        with patch.object(walkctl, "_adb_run", side_effect=fake_adb):
+        dev = _FakeWalkDevice(self.sample_xml)
+        with patch.object(walkctl, "_device", return_value=dev):
             walkctl.main([
                 "init", "--out", str(self.out), "--app", "Clock",
                 "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
@@ -191,30 +258,12 @@ class WalkctlTest(unittest.TestCase):
                             "type", "--out", str(self.out), "--delay", "0", bad,
                         ])
 
-        self.assertEqual(input_calls, [])
+        self.assertFalse(any(c[0] == "input_text" for c in dev.calls))
         self.assertEqual((self.out / "keys.ndjson").read_text(), "")
 
     def test_type_command_escapes_shell_metacharacters(self):
-        sample_xml = (
-            '<hierarchy>'
-            '<node text="Clock" package="com.crowleysimon.clock.debug" bounds="[0,0][640,960]" />'
-            '</hierarchy>'
-        )
-        adb_calls: list[tuple[tuple[str, ...], bool]] = []
-
-        class _Proc:
-            def __init__(self, stdout: bytes = b"", returncode: int = 0, stderr: bytes = b""):
-                self.stdout = stdout
-                self.returncode = returncode
-                self.stderr = stderr
-
-        def fake_adb(adb, serial, *args, timeout=30, check=False):
-            adb_calls.append((args, check))
-            if args[:2] == ("exec-out", "uiautomator"):
-                return _Proc(sample_xml.encode("utf-8"))
-            return _Proc(b"com.crowleysimon.clock.debug/.MainActivity\n")
-
-        with patch.object(walkctl, "_adb_run", side_effect=fake_adb):
+        dev = _FakeWalkDevice(self.sample_xml)
+        with patch.object(walkctl, "_device", return_value=dev):
             walkctl.main([
                 "init", "--out", str(self.out), "--app", "Clock",
                 "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
@@ -224,81 +273,31 @@ class WalkctlTest(unittest.TestCase):
                 "type", "--out", str(self.out), "--delay", "0", "hi; $(id)",
             ])
 
-        self.assertTrue(
-            any(
-                args[:3] == ("shell", "input", "text")
-                and args[3] == r"hi\;%s\$\(id\)"
-                and check is True
-                for args, check in adb_calls
-            ),
-            adb_calls,
-        )
-
-    def test_adb_run_check_raises_on_nonzero_returncode(self):
-        fail_proc = subprocess.CompletedProcess(
-            ["adb", "-s", "EM1", "shell", "input", "keyevent", "20"],
-            returncode=1,
-            stdout=b"",
-            stderr=b"device offline",
-        )
-        with patch.object(walkctl.subprocess, "run", return_value=fail_proc):
-            res = walkctl._adb_run("adb", "EM1", "shell", "input", "keyevent", "20")
-            self.assertEqual(res.returncode, 1)
-            with self.assertRaises(RuntimeError) as ctx:
-                walkctl._adb_run("adb", "EM1", "shell", "input", "keyevent", "20", check=True)
-            self.assertIn("device offline", str(ctx.exception))
+        self.assertIn(("input_text", r"hi\;%s\$\(id\)"), dev.calls)
 
     def test_state_mutating_commands_fail_when_adb_errors(self):
-        class _Proc:
-            def __init__(self, stdout: bytes = b"", returncode: int = 0, stderr: bytes = b""):
-                self.stdout = stdout
-                self.returncode = returncode
-                self.stderr = stderr
-
-        sample_xml = (
-            '<hierarchy>'
-            '<node text="Clock" package="com.crowleysimon.clock.debug" bounds="[0,0][640,960]" />'
-            '</hierarchy>'
-        )
-
-        def fail_start(adb, serial, *args, timeout=30, check=False):
-            if args[:3] == ("shell", "am", "start"):
-                proc = _Proc(b"", returncode=1, stderr=b"start failed")
-                if check:
-                    raise RuntimeError("adb start failed")
-                return proc
-            if args[:2] == ("exec-out", "uiautomator"):
-                return _Proc(sample_xml.encode("utf-8"))
-            return _Proc(b"com.crowleysimon.clock.debug/.MainActivity\n")
-
-        with patch.object(walkctl, "_adb_run", side_effect=fail_start):
-            with self.assertRaises(RuntimeError):
+        dev_bad_start = _FakeWalkDevice(self.sample_xml)
+        dev_bad_start.fail_on["am_start"] = DeviceError("adb start failed")
+        with patch.object(walkctl, "_device", return_value=dev_bad_start):
+            with self.assertRaises(DeviceError):
                 walkctl.main([
                     "init", "--out", str(self.out), "--app", "Clock",
                     "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
                     "--delay", "0",
                 ])
 
-        def ok_init_then_fail_input(adb, serial, *args, timeout=30, check=False):
-            if args[:3] == ("shell", "input", "keyevent"):
-                self.assertTrue(check, "press_keys must pass check=True")
-                raise RuntimeError("keyevent failed")
-            if args[:3] == ("shell", "input", "text"):
-                self.assertTrue(check, "cmd_type must pass check=True")
-                raise RuntimeError("text failed")
-            if args[:2] == ("exec-out", "uiautomator"):
-                return _Proc(sample_xml.encode("utf-8"))
-            return _Proc(b"com.crowleysimon.clock.debug/.MainActivity\n")
-
-        with patch.object(walkctl, "_adb_run", side_effect=ok_init_then_fail_input):
+        dev = _FakeWalkDevice(self.sample_xml)
+        with patch.object(walkctl, "_device", return_value=dev):
             walkctl.main([
                 "init", "--out", str(self.out), "--app", "Clock",
                 "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
                 "--delay", "0",
             ])
-            with self.assertRaises(RuntimeError):
+            dev.fail_on["keyevent"] = DeviceError("keyevent failed")
+            dev.fail_on["input_text"] = DeviceError("text failed")
+            with self.assertRaises(DeviceError):
                 walkctl.press_keys(self.out, ["down"], delay=0)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(DeviceError):
                 walkctl.main([
                     "type", "--out", str(self.out), "--delay", "0", "abc",
                 ])

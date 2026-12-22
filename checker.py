@@ -8,15 +8,13 @@ from __future__ import annotations
 
 import re
 import struct
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 from bundle import BundleError, read_bundle
+from device import EMU_H, EMU_W, UiNode, parse_ui_nodes
 
-EMU_W = 640
-EMU_H = 960
 MAX_HEADER_HEIGHT_PX = 160
 TT9_PKG = "io.github.sspanak.tt9"
 PERMISSION_PKGS = (
@@ -25,7 +23,6 @@ PERMISSION_PKGS = (
 )
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
-_BOUNDS_RE = re.compile(r"^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$")
 _SHOT_STEM_RE = re.compile(r"^(.*?)(?:-(?:light|dark))?\.png$", re.IGNORECASE)
 
 
@@ -44,15 +41,6 @@ class CheckReport:
     screens_checked: int
 
 
-@dataclass(frozen=True)
-class _XmlNode:
-    pkg: str
-    res_id: str
-    text: str
-    raw_bounds: str
-    bounds: tuple[int, int, int, int] | None
-
-
 def _png_dimensions(path: Path) -> tuple[int, int] | None:
     try:
         header = path.read_bytes()[:24]
@@ -64,45 +52,18 @@ def _png_dimensions(path: Path) -> tuple[int, int] | None:
     return w, h
 
 
-def _parse_bounds(raw: str) -> tuple[int, int, int, int] | None:
-    m = _BOUNDS_RE.fullmatch((raw or "").strip())
-    if not m:
-        return None
-    return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-
-
 def _tag_matches(res_id: str, tag: str) -> bool:
     if not res_id:
         return False
     return res_id == tag or res_id.endswith(f"/{tag}") or res_id.endswith(f":{tag}")
 
 
-def _parse_hierarchy(xml_path: Path) -> list[_XmlNode] | None:
+def _parse_hierarchy(xml_path: Path) -> list[UiNode] | None:
     try:
         raw = xml_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    end = raw.rfind("</hierarchy>")
-    if end < 0:
-        return None
-    sliced = raw[: end + len("</hierarchy>")]
-    try:
-        root = ET.fromstring(sliced)
-    except ET.ParseError:
-        return None
-    out: list[_XmlNode] = []
-    for el in root.iter("node"):
-        raw_b = el.get("bounds", "")
-        out.append(
-            _XmlNode(
-                pkg=el.get("package", ""),
-                res_id=el.get("resource-id", ""),
-                text=el.get("text", ""),
-                raw_bounds=raw_b,
-                bounds=_parse_bounds(raw_b),
-            )
-        )
-    return out
+    return parse_ui_nodes(raw)
 
 
 def _shot_stems(shot_names: Sequence[str]) -> list[str]:
@@ -243,7 +204,7 @@ def check_bundle(
             continue
 
         app_screens += 1
-        valid_app_nodes: list[_XmlNode] = []
+        valid_app_nodes: list[UiNode] = []
         for n in app_nodes:
             if n.bounds is None:
                 findings.append(

@@ -159,6 +159,8 @@ elif args[:2] == ["shell", "uiautomator"]:
     STATE["dump_at"] = STATE["dump_at"] + 1
     save()
     print("UI hierchary dumped to: /sdcard/ui.xml")
+elif args[:2] == ["shell", "rm"]:
+    pass
 elif args[:2] == ["shell", "cat"] and "/sdcard/ui.xml" in cmd:
     texts = STATE["dump_texts"]
     text = ""

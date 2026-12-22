@@ -4,11 +4,14 @@ adb is injected as a path so nothing here needs a device. The fake prints
 what a real adb would, and the assertions are about what Device does with it.
 """
 import os
+import shutil
 import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import device
 from device import Device, DeviceError, Refusal, connect
 
 FAKE_ADB = """#!/usr/bin/env python3
@@ -37,8 +40,12 @@ elif args[:1] == ["logcat"]:
     print("09-30 10:00:01 I/ActivityManager: start")
 elif args[:2] == ["shell", "uiautomator"]:
     print("UI hierchary dumped to: /sdcard/ui.xml")
+elif args[:2] == ["shell", "rm"]:
+    pass
 elif args[:2] == ["shell", "cat"]:
     print('<node text="NowPlaying" />')
+elif args[:2] == ["shell", "cmd"]:
+    pass
 elif args[:2] == ["shell", "input"]:
     pass
 elif args[:2] == ["shell", "am"]:
@@ -96,6 +103,7 @@ else:
 class FakeDeviceTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.log = self.dir / "adb.log"
         self.adb = self.dir / "adb"
         self.write_fake()
@@ -233,7 +241,7 @@ class FakeDeviceTest(unittest.TestCase):
                 self.log.unlink(missing_ok=True)
                 d.launch("com.crowleysimon.clock", passed)
                 self.assertTrue(
-                    any(c == f"-s EM1 shell am start -n {want}"
+                    any(c == f"-s EM1 shell am start -W -n {want}"
                         for c in self.calls()), self.calls())
 
     def test_launch_refuses_when_the_app_does_not_come_to_the_foreground(self):
@@ -291,3 +299,151 @@ class FakeDeviceTest(unittest.TestCase):
         calls = self.calls()
         self.assertTrue(calls, "expected adb to have been called at all")
         self.assertTrue(all(c.startswith("-s EM1") for c in calls), calls)
+
+    def test_canonical_constants_and_key_tables(self):
+        self.assertEqual((device.EMU_W, device.EMU_H), (640, 960))
+        self.assertEqual(device.KEYCODES["down"], 20)
+        self.assertEqual(device.KEYCODES["ok"], 23)
+        self.assertEqual(device.KEYCODES["pound"], 18)
+        self.assertEqual(device.KEY_ALIASES["hash"], 18)
+        self.assertEqual(device.KEY_ALIASES["enter"], 23)
+        self.assertEqual(device.KEY_ALIASES["escape"], 111)
+        self.assertEqual(device.ANDROID_KEYCODES["ENTER"], 66)
+        self.assertEqual(device.ANDROID_KEYCODES["HASH"], 18)
+        self.assertEqual(device.ANDROID_KEYCODES["KEY_2"], 9)
+
+    def test_device_helper_methods_emit_expected_adb_commands(self):
+        d = connect(self.adb, "EM1")
+        d.input_text("hello%sworld")
+        d.logcat_clear()
+        self.assertIn("ActivityManager", d.logcat_dump())
+        d.set_night_mode(True)
+        d.set_night_mode(False)
+        calls = self.calls()
+        self.assertIn("-s EM1 shell input text hello%sworld", calls)
+        self.assertIn("-s EM1 logcat -c", calls)
+        self.assertIn("-s EM1 logcat -d", calls)
+        self.assertIn("-s EM1 shell cmd uimode night yes", calls)
+        self.assertIn("-s EM1 shell cmd uimode night no", calls)
+
+    def test_launch_retries_dumpsys_until_foreground_settles(self):
+        d = Device(serial="EM1", adb=self.adb)
+        responses = [
+            "  topResumedActivity=ActivityRecord{a u0 com.android.launcher3/.Launcher t1}",
+            "  ResumedActivity: ActivityRecord{b u0 com.crowleysimon.clock/.MainActivity t2}",
+        ]
+        seen = []
+
+        def fake_run(*args, timeout=60):
+            seen.append(args)
+            if args[:3] == ("shell", "dumpsys", "activity"):
+                return responses.pop(0)
+            return ""
+
+        with mock.patch.object(Device, "run", side_effect=fake_run), \
+                mock.patch("device.time.sleep") as sleep_mock:
+            d.launch("com.crowleysimon.clock", "MainActivity")
+
+        self.assertEqual(seen[0], ("shell", "am", "start", "-W", "-n", "com.crowleysimon.clock/.MainActivity"))
+        self.assertEqual(sum(1 for a in seen if a[:3] == ("shell", "dumpsys", "activity")), 2)
+        sleep_mock.assert_called_once()
+
+    def test_uiautomator_text_prefers_dev_tty_and_trims_status_line(self):
+        d = Device(serial="EM1", adb=self.adb)
+        xml = '<hierarchy><node text="Home" package="p" /></hierarchy>UI hierchary dumped to: /dev/tty\n'
+        seen = []
+
+        def fake_run(*args, timeout=60):
+            seen.append(args)
+            if args == ("exec-out", "uiautomator", "dump", "/dev/tty"):
+                return xml
+            raise AssertionError(f"unexpected fallback call: {args}")
+
+        with mock.patch.object(Device, "run", side_effect=fake_run):
+            out = d.uiautomator_text()
+
+        self.assertEqual(out, '<hierarchy><node text="Home" package="p" /></hierarchy>')
+        self.assertEqual(seen, [("exec-out", "uiautomator", "dump", "/dev/tty")])
+
+    def test_uiautomator_text_removes_stale_sdcard_xml_before_fallback_dump(self):
+        d = Device(serial="EM1", adb=self.adb)
+        seen = []
+
+        def fake_run(*args, timeout=60):
+            seen.append(args)
+            if args == ("exec-out", "uiautomator", "dump", "/dev/tty"):
+                return "ERROR: could not open /dev/tty"
+            if args == ("shell", "rm", "-f", "/sdcard/ui.xml"):
+                return ""
+            if args == ("shell", "uiautomator", "dump", "/sdcard/ui.xml"):
+                return "UI hierchary dumped to: /sdcard/ui.xml"
+            if args == ("shell", "cat", "/sdcard/ui.xml"):
+                return '<hierarchy><node text="Fresh" package="p" /></hierarchy>\n'
+            raise AssertionError(f"unexpected call: {args}")
+
+        with mock.patch.object(Device, "run", side_effect=fake_run):
+            out = d.uiautomator_text()
+
+        self.assertEqual(out, '<hierarchy><node text="Fresh" package="p" /></hierarchy>')
+        rm_idx = seen.index(("shell", "rm", "-f", "/sdcard/ui.xml"))
+        dump_idx = seen.index(("shell", "uiautomator", "dump", "/sdcard/ui.xml"))
+        cat_idx = seen.index(("shell", "cat", "/sdcard/ui.xml"))
+        self.assertLess(rm_idx, dump_idx)
+        self.assertLess(dump_idx, cat_idx)
+
+    def test_uiautomator_text_does_not_return_stale_xml_when_rm_or_dump_fails(self):
+        d = Device(serial="EM1", adb=self.adb)
+
+        def fail_rm(*args, timeout=60):
+            if args == ("exec-out", "uiautomator", "dump", "/dev/tty"):
+                raise DeviceError("no tty")
+            if args == ("shell", "rm", "-f", "/sdcard/ui.xml"):
+                raise DeviceError("read-only filesystem")
+            raise AssertionError(f"must not read stale xml after rm failure: {args}")
+
+        with mock.patch.object(Device, "run", side_effect=fail_rm):
+            with self.assertRaises(DeviceError):
+                d.uiautomator_text()
+
+        def fail_dump(*args, timeout=60):
+            if args == ("exec-out", "uiautomator", "dump", "/dev/tty"):
+                raise DeviceError("no tty")
+            if args == ("shell", "rm", "-f", "/sdcard/ui.xml"):
+                return ""
+            if args == ("shell", "uiautomator", "dump", "/sdcard/ui.xml"):
+                raise DeviceError("dump failed")
+            raise AssertionError(f"must not cat after dump failure: {args}")
+
+        with mock.patch.object(Device, "run", side_effect=fail_dump):
+            with self.assertRaises(DeviceError):
+                d.uiautomator_text()
+
+    def test_parse_ui_nodes_extracts_structured_fields_and_rejects_malformed(self):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<hierarchy rotation="0">'
+            '<node package="com.example" class="android.widget.CheckBox" '
+            'text="Alerts" content-desc="Toggle alerts" resource-id="id/alerts" '
+            'bounds="[10,20][300,80]" focused="true" selected="false" '
+            'clickable="true" checkable="true" checked="true" />'
+            '</hierarchy>UI hierchary dumped to: /dev/tty\n'
+        )
+        nodes = Device.parse_ui_nodes(xml)
+        self.assertIsNotNone(nodes)
+        self.assertEqual(len(nodes), 1)
+        n = nodes[0]
+        self.assertEqual(n.pkg, "com.example")
+        self.assertEqual(n.kind, "CheckBox")
+        self.assertEqual(n.text, "Alerts")
+        self.assertEqual(n.desc, "Toggle alerts")
+        self.assertEqual(n.short_id, "alerts")
+        self.assertEqual(n.raw_bounds, "[10,20][300,80]")
+        self.assertEqual(n.bounds, (10, 20, 300, 80))
+        self.assertTrue(n.focused)
+        self.assertFalse(n.selected)
+        self.assertTrue(n.clickable)
+        self.assertTrue(n.checkable)
+        self.assertTrue(n.checked)
+
+        self.assertIsNone(Device.parse_ui_nodes("<hierarchy><node"))
+        self.assertIsNone(Device.parse_ui_nodes("<hierarchy><bad></hierarchy>"))
