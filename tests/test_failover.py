@@ -329,3 +329,101 @@ def test_dispatch_start_entry_persists_tried_free_on_sync_failover(tmp_path, mon
         assert "opencode/ctx-small" in fresh.tried_free
     finally:
         runner.cleanup_worktree("App", repo_dir)
+
+
+def test_dispatch_start_entry_enforces_max_free_failovers_and_falls_back_to_paid(tmp_path, monkeypatch):
+    import runner
+    monkeypatch.setattr(batch_mod, "BATCH_DIR", tmp_path / "batches")
+    monkeypatch.setattr(model_pool, "STATE_PATH", tmp_path / "mp.json")
+    monkeypatch.setattr(sweep_state, "QUEUE_DIR", tmp_path / "queues")
+    repo_dir = tmp_path / "App"
+    _init_git_repo(repo_dir, branch="main")
+    try:
+        save_queue("App", [Task(
+            id="App:t1", repo="App", rule_id="sweep", finding_id="f1",
+            severity="S3", summary="Small fix", evidence=(),
+            status="pending", attempts=0,
+        )])
+        b = batch_mod.new_batch("App", ["App:t1"], "2026-12-03T00:00:00Z", origin="autopilot")
+        batch_mod.save(b)
+
+        free_pool = tuple(registry.parse_model(f"opencode/free-{i}") for i in range(5))
+        paid = registry.parse_model("paid/smart")
+        client = _AsyncFailClient(create_errors={
+            registry.format_model(m): opencode_client.ServiceError(429, "rate limit")
+            for m in free_pool
+        })
+        out = dispatch.start_entry(
+            b.id, "App:t1", client, repo_dir,
+            model=free_pool[0], model_tier="free",
+            free_pool=free_pool, paid_fallback=paid,
+        )
+        fresh = out.entries[0]
+        assert fresh.status == "running"
+        assert fresh.model == "paid/smart"
+        assert fresh.model_tier == "paid"
+        assert fresh.failover_count == model_pool.MAX_FREE_FAILOVERS
+        assert len(fresh.tried_free) == model_pool.MAX_FREE_FAILOVERS
+        assert len(client.created) == model_pool.MAX_FREE_FAILOVERS + 1
+    finally:
+        runner.cleanup_worktree("App", repo_dir)
+
+
+def test_autopilot_tick_enforces_max_free_failovers_on_critique_start(tmp_path, monkeypatch):
+    import appcontext
+    import appstate
+    import autopilot
+    import harness
+    import orchestrator
+    from bundle import read_bundle
+
+    monkeypatch.setattr(appstate, "FOREMAN_ROOT", tmp_path)
+    monkeypatch.setattr(appstate, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(registry, "CONFIG_PATH", tmp_path / "foreman.json")
+    monkeypatch.setattr(critique, "CRITIQUE_DIR", tmp_path / "critiques")
+    monkeypatch.setattr(autopilot, "AUTOPILOT_STATE_PATH", tmp_path / "autopilot_state.json")
+    monkeypatch.setattr(model_pool, "STATE_PATH", tmp_path / "mp.json")
+
+    app_dir = tmp_path / "Clock"
+    app_dir.mkdir()
+    free_models = [f"opencode/free-{i}" for i in range(5)]
+    registry.CONFIG_PATH.write_text(json.dumps({
+        "max_concurrent": 2,
+        "model": "paid/smart",
+        "free_pool": free_models,
+        "free_pool_mode": "manual",
+        "apps": {"Clock": {"path": str(app_dir), "package": "com.crowleysimon.clock"}},
+        "autopilot": {"enabled": True, "hunt_enabled": False, "schedule_budget": False},
+    }), encoding="utf-8")
+    harness.build_sample(appstate.RUNS_DIR / "run-1", app="Clock")
+    bnd = read_bundle(appstate.RUNS_DIR / "run-1")
+
+    attempts = []
+
+    def fake_crit_start(repo, path, rid, shots, routes, cli, model, perms,
+                        *, model_tier="", origin="", tried_free=(), failover_count=0):
+        key = registry.format_model(model)
+        attempts.append((key, model_tier, tried_free, failover_count))
+        if model_tier == "free":
+            raise opencode_client.ServiceError(429, "rate limit")
+        return critique.Critique(
+            id="Clock-ok", repo=repo, session_id="s1", status="running",
+            note="", question=None, started="2026-12-22T00:00:00Z", bundle=rid,
+            model=key, model_tier=model_tier, origin=origin,
+            tried_free=tried_free, failover_count=failover_count,
+        )
+
+    ctx = appcontext.AppContext()
+    orch = orchestrator.Orchestrator(ctx)
+    monkeypatch.setattr(orch, "current_ap_mode",
+                        lambda _r, _c: ("full", "ok", autopilot.load_config(), None))
+    monkeypatch.setattr(autopilot, "prune_due", lambda _st: False)
+    monkeypatch.setattr(autopilot, "pick_critique_candidate",
+                        lambda *a, **kw: ("Clock", "run-1", bnd))
+    monkeypatch.setattr(critique, "start", fake_crit_start)
+
+    done = orch.autopilot_tick(object())
+    assert done == 1
+    assert [a[1] for a in attempts] == ["free"] * model_pool.MAX_FREE_FAILOVERS + ["paid"]
+    assert attempts[-1][0] == "paid/smart"
+    assert attempts[-1][3] == model_pool.MAX_FREE_FAILOVERS

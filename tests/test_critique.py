@@ -348,3 +348,40 @@ class CritiqueTest(unittest.TestCase):
         c = self.start()
         (critique.CRITIQUE_DIR / ".tmp-x.json").write_text("{}")
         self.assertEqual(critique.list_critiques(), [c.id])
+
+    def test_start_raises_while_restart_queued_requeues_on_create_failover(self):
+        import model_pool
+        import opencode_client
+
+        orig_state = model_pool.STATE_PATH
+        model_pool.STATE_PATH = self.dir / "mp.json"
+        try:
+            class _FailCreateClient:
+                def create_session(self, *args, **kwargs):
+                    raise opencode_client.ServiceError(429, "rate limit")
+
+            free_model = {"providerID": "opencode", "id": "f1"}
+            with self.assertRaises(opencode_client.ServiceError):
+                critique.start(
+                    "Clock", Path("/tmp/Clock"), "run-1", ["0001-home.png"], {"Home": 1},
+                    _FailCreateClient(), free_model, [], model_tier="free",
+                )
+            self.assertTrue(model_pool.is_cooling_down("opencode/f1"))
+
+            model_pool.clear_cooldown()
+            queued = critique.Critique(
+                id="Clock-q-fail", repo="Clock", session_id="", status="queued",
+                note="", question=None, started="2026-12-22T00:00:00Z", bundle="run-1",
+            )
+            critique.save(queued)
+            out = critique.restart_queued(
+                queued, Path("/tmp/Clock"), ["0001-home.png"], {"Home": 1},
+                _FailCreateClient(), free_model, [], model_tier="free",
+            )
+            self.assertEqual(out.status, "queued")
+            self.assertEqual(out.failover_count, 1)
+            self.assertEqual(out.tried_free, ("opencode/f1",))
+            self.assertEqual(out.error_kind, "rate_limit")
+            self.assertTrue(model_pool.is_cooling_down("opencode/f1"))
+        finally:
+            model_pool.STATE_PATH = orig_state

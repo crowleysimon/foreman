@@ -468,40 +468,35 @@ def resolve_question(
             form=form, transcript=transcript, task_spec=task_spec,
         )
         import model_pool
-        import registry as registry_mod
-        active_prop = model
-        active_tier = proposer_tier
-        tried_free: set[str] = set()
-        failovers = 0
-        p_data, p_err = None, ""
-        while True:
-            p_data, p_err = _run_json_agent(
+
+        class _AgentError(Exception):
+            pass
+
+        def _attempt_proposer(active_prop, _active_tier, _tried, _failovers):
+            data, err = _run_json_agent(
                 client, Path(repo_path), f"foreman: auto-answer proposer {repo}",
                 p_brief, prop_path, active_prop,
                 repo=repo,
                 poll_interval_s=poll_interval_s, timeout_s=timeout_s,
                 role="auto_answer_proposer",
             )
-            if p_data is not None or active_tier != "free":
-                break
-            kind = model_pool.classify_error(p_err)
-            if not model_pool.is_failover_error(kind):
-                break
-            model_pool.record_failure(active_prop, p_err, kind=kind)
-            key = registry_mod.format_model(active_prop) if isinstance(active_prop, dict) else str(active_prop or "")
-            if key:
-                tried_free.add(key)
-            failovers += 1
-            nxt = (model_pool.pick_free(free_pool, exclude=tried_free)
-                   if failovers < model_pool.MAX_FREE_FAILOVERS and free_pool else None)
-            if nxt is not None:
-                active_prop = nxt
-                continue
-            if proposer_fallback is not None:
-                active_prop = proposer_fallback
-                active_tier = "paid"
-                continue
-            break
+            if data is None:
+                raise _AgentError(err)
+            return data
+
+        try:
+            res = model_pool.run_with_free_failover(
+                _attempt_proposer,
+                model=model,
+                tier=proposer_tier,
+                free_pool=free_pool,
+                paid_fallback=proposer_fallback,
+                error_types=(_AgentError,),
+            )
+            p_data = res.value
+            p_err = res.error_text
+        except _AgentError as exc:
+            p_data, p_err = None, str(exc)
         if p_data is None:
             return _finish(rec, "escalated", verifier_reason=f"proposer failed: {p_err}"[:300])
 

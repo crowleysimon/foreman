@@ -266,6 +266,38 @@ def uses_opencode_go(reg) -> bool:
     return False
 
 
+def _paid_block_reason(
+    cfg: AutopilotConfig,
+    reg=None,
+    *,
+    now: datetime | None = None,
+    free_gb: float | None = None,
+    quota_eval=None,
+    client=None,
+) -> tuple[str, str, datetime]:
+    """Return `(block_kind, reason, when)` for paid Autopilot execution.
+
+    `block_kind` is `""` when allowed, `"hard"` for disabled/low-disk pauses
+    that cannot shift to free-only, or `"paid"` for peak/quota pauses.
+    """
+    when = now or _now_utc()
+    if not cfg.enabled:
+        return "hard", "disabled", when
+    avail = disk_free_gb() if free_gb is None else float(free_gb)
+    if avail < cfg.min_free_gb:
+        return "hard", f"paused: low disk ({avail:.1f} GiB < {cfg.min_free_gb:.1f} GiB)", when
+    if cfg.off_peak_only and pricing.is_peak(when):
+        return "paid", "overtime peak hours", when
+    if uses_opencode_go(reg):
+        import quota
+        qev = quota_eval if quota_eval is not None else quota.current_evaluation(
+            client, user_reserve_pct=cfg.user_reserve_pct, now=when,
+        )
+        if not qev.paid_allowed:
+            return "paid", qev.reason, when
+    return "", "active", when
+
+
 def gate_status(
     cfg: AutopilotConfig,
     reg=None,
@@ -276,22 +308,14 @@ def gate_status(
     client=None,
 ) -> tuple[bool, str]:
     """Return `(allowed, reason)` for full (paid) Autopilot execution."""
-    if not cfg.enabled:
-        return False, "disabled"
-    when = now or _now_utc()
-    avail = disk_free_gb() if free_gb is None else float(free_gb)
-    if avail < cfg.min_free_gb:
-        return False, f"paused: low disk ({avail:.1f} GiB < {cfg.min_free_gb:.1f} GiB)"
-    if cfg.off_peak_only and pricing.is_peak(when):
-        return False, "paused: overtime peak hours"
-    if uses_opencode_go(reg):
-        import quota
-        qev = quota_eval if quota_eval is not None else quota.current_evaluation(
-            client, user_reserve_pct=cfg.user_reserve_pct, now=when,
-        )
-        if not qev.paid_allowed:
-            return False, f"paused: {qev.reason}"
-    return True, "active"
+    kind, reason, _ = _paid_block_reason(
+        cfg, reg, now=now, free_gb=free_gb, quota_eval=quota_eval, client=client,
+    )
+    if not kind:
+        return True, "active"
+    if kind == "hard":
+        return False, reason
+    return False, f"paused: {reason}"
 
 
 def shift_mode(
@@ -310,32 +334,18 @@ def shift_mode(
     is True), shifts to `"free_only"` if `free_peak_shift` is enabled and at least
     one free model is available.
     """
-    if not cfg.enabled:
-        return "paused", "disabled"
-    when = now or _now_utc()
-    avail = disk_free_gb() if free_gb is None else float(free_gb)
-    if avail < cfg.min_free_gb:
-        return "paused", f"paused: low disk ({avail:.1f} GiB < {cfg.min_free_gb:.1f} GiB)"
-
-    block_reason = ""
-    if cfg.off_peak_only and pricing.is_peak(when):
-        block_reason = "overtime peak hours"
-    elif uses_opencode_go(reg):
-        import quota
-        qev = quota_eval if quota_eval is not None else quota.current_evaluation(
-            client, user_reserve_pct=cfg.user_reserve_pct, now=when,
-        )
-        if not qev.paid_allowed:
-            block_reason = qev.reason
-
-    if block_reason:
-        import model_pool
-        pool = model_pool.effective_free_pool(reg) if reg is not None else ()
-        if cfg.free_peak_shift and model_pool.has_available_free(pool, now=when):
-            return "free_only", f"free-only: {block_reason}"
-        return "paused", f"paused: {block_reason}"
-
-    return "full", "active"
+    kind, reason, when = _paid_block_reason(
+        cfg, reg, now=now, free_gb=free_gb, quota_eval=quota_eval, client=client,
+    )
+    if not kind:
+        return "full", "active"
+    if kind == "hard":
+        return "paused", reason
+    import model_pool
+    pool = model_pool.effective_free_pool(reg) if reg is not None else ()
+    if cfg.free_peak_shift and model_pool.has_available_free(pool, now=when):
+        return "free_only", f"free-only: {reason}"
+    return "paused", f"paused: {reason}"
 
 
 def budget_period_key(bcfg, *, now: datetime | None = None) -> str:
@@ -360,8 +370,11 @@ def budget_due(bcfg, state: dict, *, now: datetime | None = None) -> bool:
     return when.weekday() == target_day
 
 
-def pick_bug_task(reg, busy: set[str]):
-    """Pick the highest-priority pending bug task (`S1` > `S2` > `S3`) for an idle app."""
+def _pick_bug_task(
+    reg,
+    busy: set[str],
+    predicate: Callable[[str, object], bool] | None = None,
+):
     candidates: list[tuple[int, str, object]] = []
     for repo in reg.names():
         entry = reg.apps.get(repo)
@@ -373,6 +386,8 @@ def pick_bug_task(reg, busy: set[str]):
             if t.attempts >= 3:
                 advance(repo, t.id, "blocked")
                 continue
+            if predicate is not None and not predicate(repo, t):
+                continue
             rank = _SEVERITY_RANK.get(str(t.severity or "S3"), 3)
             candidates.append((rank, repo, t))
     if not candidates:
@@ -380,6 +395,11 @@ def pick_bug_task(reg, busy: set[str]):
     candidates.sort(key=lambda item: (item[0], item[1], item[2].id))
     _, best_repo, best_task = candidates[0]
     return best_repo, best_task
+
+
+def pick_bug_task(reg, busy: set[str]):
+    """Pick the highest-priority pending bug task (`S1` > `S2` > `S3`) for an idle app."""
+    return _pick_bug_task(reg, busy)
 
 
 def pick_small_bug_task(reg, busy: set[str]):
@@ -388,29 +408,14 @@ def pick_small_bug_task(reg, busy: set[str]):
 
     if not getattr(reg, "free_dispatch", False):
         return None
-
-    candidates: list[tuple[int, str, object]] = []
-    for repo in reg.names():
-        entry = reg.apps.get(repo)
-        if entry is None or not entry.package or repo in busy:
-            continue
-        for t in load_queue(repo):
-            if t.status != "pending" or t.rule_id == proposals.PROPOSAL_RULE:
-                continue
-            if t.attempts >= 3:
-                advance(repo, t.id, "blocked")
-                continue
-            if not model_pool.is_small_task(repo, t):
-                continue
-            if model_pool.has_failed_free_attempt(repo, t.id):
-                continue
-            rank = _SEVERITY_RANK.get(str(t.severity or "S3"), 3)
-            candidates.append((rank, repo, t))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1], item[2].id))
-    _, best_repo, best_task = candidates[0]
-    return best_repo, best_task
+    return _pick_bug_task(
+        reg,
+        busy,
+        lambda repo, t: (
+            model_pool.is_small_task(repo, t)
+            and not model_pool.has_failed_free_attempt(repo, t.id)
+        ),
+    )
 
 
 MAX_HUNT_RETRIES_PER_SHA = 2

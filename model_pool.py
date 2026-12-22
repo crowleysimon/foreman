@@ -16,12 +16,17 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Sequence, TypeVar
 
 import appstate
 import registry
+import store
+
+T = TypeVar("T")
 
 STATE_PATH: Path = appstate.data_path("model_pool_state.json")
 DEFAULT_COOLDOWN_S: float = 1200.0          # 20 minutes for standard rate limits
@@ -30,6 +35,9 @@ FREE_LIMIT_COOLDOWN_S: float = 3600.0       # 1 hour for free-tier limit errors
 PROVIDER_FREE_LIMIT_COOLDOWN_S: float = 3600.0
 PROVIDER_FREE_LIMIT_WINDOW_S: float = 600.0
 MAX_FREE_FAILOVERS: int = 3
+STAT_HALF_LIFE_S: float = 7 * 86400.0        # 7-day exponential decay for outcome stats
+STAT_CHRONIC_FAIL_MIN: float = 1.5          # 2 recent fails stay chronic (~2.9d)
+STAT_NEUTRAL_FLOOR: float = 0.25            # decayed totals below this revert to neutral 0.5
 _LOCK = threading.Lock()
 
 CLASSIFIER_ROLES = frozenset({
@@ -59,18 +67,47 @@ FAILOVER_ERROR_KINDS = frozenset({
     "context_limit",
 })
 
+_HTTP_PREFIX = (
+    r"(?:http(?:/\d(?:\.\d)?)?|status(?:[\s_-]*code)?|opencode\s+service|error(?:[\s_-]*code)?)"
+    r"[\"']?[\s:=]+"
+)
 _FREE_LIMIT_RE = re.compile(
     r"(?i)(provider\.free-limit|FreeUsageLimitError|free usage limit reached)"
 )
 _UNAVAILABLE_RE = re.compile(
-    r"(?i)(provider\.no-route|model[\s_-]*(is[\s_-]*)?unavailable|unknown model"
-    r"|model[\s_-]*not[\s_-]*found|deprecated|decommissioned|\b403\b|forbidden"
-    r"|access denied|unauthorized|\bblocked\b"
-    r"|provider\.invalid-request.*(unavailable|not supported|invalid model))"
+    r"(?i)(provider\.no-route"
+    r"|model[\s_-]*(?:is[\s_-]*)?unavailable"
+    r"|unknown[\s_-]+model"
+    r"|model[\s_-]*not[\s_-]*found"
+    r"|model[\s_-]*(?:is[\s_-]*|has[\s_-]*been[\s_-]*)?(?:deprecated|decommissioned|blocked)"
+    r"|(?:deprecated|decommissioned)[\s_-]+model"
+    rf"|{_HTTP_PREFIX}(?:401|403|404)\b"
+    r"|\b(?:401|403)\s*[:=-]?\s*(?:unauthorized|forbidden)\b"
+    r"|\b404\s*[:=-]?\s*(?:not[\s_-]*found|model)\b"
+    r"|provider\.invalid-request.*(?:unavailable|not supported|invalid model|deprecated|decommissioned|blocked)"
+    r"|provider\.auth|invalid[\s_-]+api[\s_-]*key"
+    r"|unauthorized[\s_-]+(?:request|client|model|provider)"
+    r"|access[\s_-]+denied[\s_-]*(?:to|for)[\s_-]*(?:model|provider|endpoint)"
+    r"|forbidden[\s:=]*(?:model|provider|account|key))"
 )
 _RATE_LIMIT_RE = re.compile(
-    r"(?i)\b(429|rate[\s_-]*limit|too many requests|quota|resource[\s_-]*exhausted"
-    r"|requests per (minute|hour|day)|rpm|rpd|tpm|tpd|throttl|capacity|overloaded)\b"
+    r"(?i)("
+    rf"{_HTTP_PREFIX}(?:429|500|502|503)\b"
+    r"|\b429\b"
+    r"|\b(?:500|502|503)\s+(?:internal[\s_-]+server[\s_-]+error|bad[\s_-]+gateway|service[\s_-]+unavailable)\b"
+    r"|\b(?:rate[\s_-]*limit(?:ed|ing)?|too[\s_-]+many[\s_-]+requests"
+    r"|quota[\s_-]*(?:exceeded|reached|exhausted|limit)"
+    r"|insufficient[\s_-]*quota"
+    r"|daily[\s_-]*quota|api[\s_-]*quota"
+    r"|resource[\s_-]*exhausted"
+    r"|requests[\s_-]+per[\s_-]+(?:minute|hour|day)"
+    r"|rpm|rpd|tpm|tpd"
+    r"|throttl(?:ed|ing)"
+    r"|capacity[\s_-]*(?:exceeded|reached|exhausted|limit)"
+    r"|(?:at|over|out[\s_-]+of)[\s_-]+capacity"
+    r"|(?:server|model|service|provider|upstream|api)[\s_-]+overloaded"
+    r"|overloaded[\s_-]*(?:server|error|retry))\b"
+    r")"
 )
 _DAILY_LIMIT_RE = re.compile(
     r"(?i)\b(daily|per[\s_-]*day|rpd|tpd|today'?s?\s+(limit|quota)|24\s*h)\b"
@@ -264,13 +301,13 @@ def _load_state() -> dict:
         for key, value in stats_raw.items():
             if not isinstance(key, str) or not isinstance(value, dict):
                 continue
-            ok = value.get("ok", 0)
-            fail = value.get("fail", 0)
-            if isinstance(ok, bool) or not isinstance(ok, int) or ok < 0:
-                ok = 0
-            if isinstance(fail, bool) or not isinstance(fail, int) or fail < 0:
-                fail = 0
-            stats[key] = {"ok": ok, "fail": fail}
+            ok = store.safe_float(value.get("ok", 0), default=0.0, min_value=0.0)
+            fail = store.safe_float(value.get("fail", 0), default=0.0, min_value=0.0)
+            updated = str(value.get("updated") or "").strip()
+            entry: dict = {"ok": ok, "fail": fail}
+            if updated:
+                entry["updated"] = updated
+            stats[key] = entry
     rr = raw.get("rr_index", 0)
     if isinstance(rr, bool) or not isinstance(rr, int) or rr < 0:
         rr = 0
@@ -352,27 +389,53 @@ def effective_free_pool(reg: registry.Registry | None) -> tuple[dict, ...]:
     return tuple(m for m in base if isinstance(m, dict) and _model_key(m) and _model_key(m) not in excl)
 
 
-def _model_score(st: dict, key: str) -> float:
-    """Observed task/session success rate, with unknown and chronic cases pinned.
+def _decayed_counts(entry: dict | None, when: datetime) -> tuple[float, float]:
+    """Return exponentially time-decayed `(ok, fail)` counts as of `when`.
 
-    An unseen model is neutral (0.5) so it still gets a round-robin turn. A
-    model with at least two recorded failures and no success is a chronic
-    failer (-1.0) and is skipped while any better model remains.
+    Legacy entries without an `updated` timestamp are returned un-decayed so
+    existing state files stay backward-compatible until their next update.
+    """
+    if not isinstance(entry, dict):
+        return 0.0, 0.0
+    ok = store.safe_float(entry.get("ok", 0), default=0.0, min_value=0.0)
+    fail = store.safe_float(entry.get("fail", 0), default=0.0, min_value=0.0)
+    updated = _parse_iso(str(entry.get("updated") or ""))
+    if updated is None:
+        return ok, fail
+    elapsed = (when - updated).total_seconds()
+    if elapsed <= 0:
+        return ok, fail
+    factor = 0.5 ** (elapsed / STAT_HALF_LIFE_S)
+    return ok * factor, fail * factor
+
+
+def _model_score(st: dict, key: str, now: datetime | None = None) -> float:
+    """Time-decayed task/session success rate, with unknown and chronic cases pinned.
+
+    An unseen (or fully decayed) model is neutral (0.5) so it still gets a
+    round-robin turn. A model with at least two recent failures and no success
+    is a chronic failer (-1.0) and is skipped while any better model remains;
+    as elapsed time decays the count below `STAT_CHRONIC_FAIL_MIN` (~2.9 days
+    for 2 failures), it becomes eligible again.
     """
     entry = (st.get("stats") or {}).get(key)
     if not isinstance(entry, dict):
         return 0.5
-    ok = int(entry.get("ok", 0) or 0)
-    fail = int(entry.get("fail", 0) or 0)
+    ok, fail = _decayed_counts(entry, _now_utc(now))
     total = ok + fail
-    if total <= 0:
+    if total < STAT_NEUTRAL_FLOOR:
         return 0.5
-    if total >= 2 and ok == 0:
+    if total >= STAT_CHRONIC_FAIL_MIN and ok == 0.0:
         return -1.0
     return ok / total
 
 
-def record_outcome(model_ref: dict | str, ok: bool) -> None:
+def record_outcome(
+    model_ref: dict | str,
+    ok: bool,
+    *,
+    now: datetime | None = None,
+) -> None:
     """Record one completed task/session outcome for pool ranking.
 
     Deliberately separate from `record_failure`: transport/quota errors are
@@ -381,15 +444,143 @@ def record_outcome(model_ref: dict | str, ok: bool) -> None:
     key = _model_key(model_ref)
     if not key:
         return
+    when = _now_utc(now)
     with _LOCK:
         st = _load_state()
-        entry = st["stats"].get(key)
-        if not isinstance(entry, dict):
-            entry = {"ok": 0, "fail": 0}
-        field = "ok" if ok else "fail"
-        entry[field] = int(entry.get(field, 0) or 0) + 1
-        st["stats"][key] = entry
+        eff_ok, eff_fail = _decayed_counts(st["stats"].get(key), when)
+        if ok:
+            eff_ok += 1.0
+        else:
+            eff_fail += 1.0
+        st["stats"][key] = {
+            "ok": round(eff_ok, 4),
+            "fail": round(eff_fail, 4),
+            "updated": _stamp(when),
+        }
         _save_state(st)
+
+
+@dataclass(frozen=True)
+class FailoverResult:
+    """Structured outcome returned by `run_with_free_failover`."""
+    value: object
+    model: dict | None
+    tier: str
+    tried_free: tuple[str, ...]
+    failovers: int
+    exhausted: bool = False
+    aborted: bool = False
+    error_kind: str = ""
+    error_text: str = ""
+
+
+def run_with_free_failover(
+    attempt: Callable[[dict | None, str, tuple[str, ...], int], T],
+    *,
+    model: dict | None,
+    tier: str,
+    free_pool: Sequence[dict] = (),
+    paid_fallback: dict | None = None,
+    tried_free: Iterable[str] = (),
+    failovers: int = 0,
+    max_failovers: int = MAX_FREE_FAILOVERS,
+    pick_next: Callable[[set[str], int], tuple[dict | None, str]] | None = None,
+    on_failover: Callable[[str, str, tuple[str, ...], int], bool | None] | None = None,
+    on_exhausted: Callable[[str, str, tuple[str, ...], int], T] | None = None,
+    error_types: tuple[type[BaseException], ...] = (),
+    now: datetime | None = None,
+) -> FailoverResult:
+    """Execute `attempt(active_model, active_tier, tried_free, failovers)` with free-model failover.
+
+    On a failover-eligible error while `active_tier == "free"`, records a
+    cooldown via `record_failure`, adds the model to `tried_free`, increments
+    `failovers`, enforces `max_failovers`, and transitions to the next free
+    model or `paid_fallback`. Non-failover errors and non-free tiers re-raise.
+    """
+    if not error_types:
+        from opencode_client import ServiceError
+        error_types = (ServiceError,)
+
+    active_model = model
+    active_tier = tier
+    tried: set[str] = {str(k).strip() for k in (tried_free or ()) if str(k).strip()}
+    count = int(failovers or 0)
+
+    while True:
+        cur_tried = tuple(sorted(tried))
+        try:
+            value = attempt(active_model, active_tier, cur_tried, count)
+            return FailoverResult(
+                value=value,
+                model=active_model,
+                tier=active_tier,
+                tried_free=cur_tried,
+                failovers=count,
+            )
+        except error_types as exc:
+            err_text = str(exc)
+            kind = classify_error(err_text)
+            if active_tier != "free" or not is_failover_error(kind):
+                raise
+            record_failure(active_model, err_text, kind=kind, now=now)
+            key = _model_key(active_model)
+            if key:
+                tried.add(key)
+            count += 1
+            next_tried = tuple(sorted(tried))
+
+            nxt: dict | None = None
+            nxt_tier = ""
+            if count < max_failovers:
+                if pick_next is not None:
+                    cand, cand_tier = pick_next(tried, count)
+                    if cand is not None and _model_key(cand) != key:
+                        nxt, nxt_tier = cand, cand_tier
+                elif free_pool:
+                    cand = pick_free(free_pool, exclude=tried, now=now)
+                    if cand is not None and _model_key(cand) != key:
+                        nxt, nxt_tier = cand, "free"
+            if nxt is None and paid_fallback is not None and _model_key(paid_fallback) != key:
+                nxt, nxt_tier = paid_fallback, "paid"
+
+            if nxt is not None:
+                if on_failover is not None and on_failover(kind, err_text, next_tried, count) is False:
+                    return FailoverResult(
+                        value=None,
+                        model=active_model,
+                        tier=active_tier,
+                        tried_free=next_tried,
+                        failovers=count,
+                        aborted=True,
+                        error_kind=kind,
+                        error_text=err_text,
+                    )
+                active_model = nxt
+                active_tier = nxt_tier
+                continue
+
+            if on_exhausted is not None:
+                val = on_exhausted(kind, err_text, next_tried, count)
+                return FailoverResult(
+                    value=val,
+                    model=active_model,
+                    tier=active_tier,
+                    tried_free=next_tried,
+                    failovers=count,
+                    exhausted=True,
+                    error_kind=kind,
+                    error_text=err_text,
+                )
+            return FailoverResult(
+                value=None,
+                model=active_model,
+                tier=active_tier,
+                tried_free=next_tried,
+                failovers=count,
+                exhausted=True,
+                error_kind=kind,
+                error_text=err_text,
+            )
 
 
 def mark_cooldown(
@@ -562,7 +753,7 @@ def pick_free(
             cooling, _, _ = _is_entry_cooling(st, key, when)
             if cooling:
                 continue
-            score = _model_score(st, key)
+            score = _model_score(st, key, when)
             if best_score is None or score > best_score:
                 best_score = score
         # Every available model is a chronic failer: the pool is exhausted
@@ -577,7 +768,7 @@ def pick_free(
                 cooling, _, _ = _is_entry_cooling(st, key, when)
                 if cooling:
                     continue
-                if _model_score(st, key) < best_score - 1e-9:
+                if _model_score(st, key, when) < best_score - 1e-9:
                     continue
                 chosen = cand
                 chosen_idx = idx
@@ -601,7 +792,7 @@ def has_available_free(pool: Sequence[dict], *, now: datetime | None = None) -> 
         for cand in items:
             key = _model_key(cand)
             cooling, _, _ = _is_entry_cooling(st, key, when)
-            if not cooling and _model_score(st, key) >= 0:
+            if not cooling and _model_score(st, key, when) >= 0:
                 return True
     return False
 
@@ -618,16 +809,17 @@ def pool_status(pool: Sequence[dict], *, now: datetime | None = None) -> list[di
             continue
         cooling, entry, prov_level = _is_entry_cooling(st, key, when)
         until = _parse_iso(str(entry.get("until", ""))) if entry else None
-        stat = st["stats"].get(key) if isinstance(st["stats"].get(key), dict) else {}
+        ok_eff, fail_eff = _decayed_counts(st["stats"].get(key), when)
+        score = _model_score(st, key, when)
         out.append({
             "model": key,
-            "available": not cooling and _model_score(st, key) >= 0,
+            "available": not cooling and score >= 0,
             "cooldown_until": _stamp(until) if cooling and until is not None else "",
             "reason": str(entry.get("reason", "")) if cooling and entry else "",
             "provider_cooldown": bool(cooling and prov_level),
-            "score": round(_model_score(st, key), 4),
-            "ok": int(stat.get("ok", 0) or 0),
-            "fail": int(stat.get("fail", 0) or 0),
+            "score": round(score, 4),
+            "ok": round(ok_eff, 4),
+            "fail": round(fail_eff, 4),
         })
     return out
 

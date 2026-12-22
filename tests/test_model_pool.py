@@ -702,3 +702,190 @@ class ModelPoolDiscoveryAndClassificationTests(unittest.TestCase):
              "cost": [{"input": 0, "output": 0}]},
         ]
         self.assertEqual(model_pool.discover_from_catalog(catalog, providers=()), [])
+
+    def test_run_with_free_failover_rotates_enforces_max_and_falls_back(self) -> None:
+        pool = tuple(registry.parse_model(f"opencode/free-{i}") for i in range(5))
+        paid = registry.parse_model("paid/smart")
+        seen: list[tuple[str, str, tuple[str, ...], int]] = []
+
+        def fail_all_free(model, tier, tried, count):
+            key = registry.format_model(model)
+            seen.append((key, tier, tried, count))
+            if tier == "free":
+                raise opencode_client.ServiceError(429, f"rate limit on {key}")
+            return "ok-paid"
+
+        res = model_pool.run_with_free_failover(
+            fail_all_free,
+            model=pool[0],
+            tier="free",
+            free_pool=pool,
+            paid_fallback=paid,
+        )
+        self.assertEqual(res.value, "ok-paid")
+        self.assertEqual(res.tier, "paid")
+        self.assertEqual(res.failovers, model_pool.MAX_FREE_FAILOVERS)
+        self.assertEqual(len(res.tried_free), model_pool.MAX_FREE_FAILOVERS)
+        self.assertEqual(
+            [row[1] for row in seen],
+            ["free"] * model_pool.MAX_FREE_FAILOVERS + ["paid"],
+        )
+        for key in res.tried_free:
+            self.assertTrue(model_pool.is_cooling_down(key))
+
+        # Without paid_fallback, invokes on_exhausted after MAX_FREE_FAILOVERS
+        model_pool.clear_cooldown()
+        exhausted_calls = []
+
+        def always_fail_free(model, tier, tried, count):
+            raise opencode_client.ServiceError(429, "rate limit")
+
+        res_ex = model_pool.run_with_free_failover(
+            always_fail_free,
+            model=pool[0],
+            tier="free",
+            free_pool=pool,
+            paid_fallback=None,
+            on_exhausted=lambda kind, _txt, tried, count: (
+                exhausted_calls.append((kind, tried, count)) or "queued"
+            ),
+        )
+        self.assertTrue(res_ex.exhausted)
+        self.assertEqual(res_ex.value, "queued")
+        self.assertEqual(len(exhausted_calls), 1)
+        self.assertEqual(exhausted_calls[0][0], "rate_limit")
+        self.assertEqual(exhausted_calls[0][2], model_pool.MAX_FREE_FAILOVERS)
+
+        # Non-failover error re-raises immediately without cooldown
+        model_pool.clear_cooldown()
+        with self.assertRaises(opencode_client.ServiceError):
+            model_pool.run_with_free_failover(
+                lambda _m, _t, _tr, _c: (_ for _ in ()).throw(
+                    opencode_client.ServiceError(400, "invalid json payload")
+                ),
+                model=pool[0],
+                tier="free",
+                free_pool=pool,
+                paid_fallback=paid,
+            )
+        self.assertFalse(model_pool.is_cooling_down(pool[0]))
+
+        # on_failover returning False aborts cleanly without trying next model
+        tried_after_abort = []
+        res_abort = model_pool.run_with_free_failover(
+            lambda m, _t, _tr, _c: (
+                tried_after_abort.append(registry.format_model(m)),
+                (_ for _ in ()).throw(opencode_client.ServiceError(429, "429")),
+            ),
+            model=pool[0],
+            tier="free",
+            free_pool=pool,
+            paid_fallback=paid,
+            on_failover=lambda *_args: False,
+        )
+        self.assertTrue(res_abort.aborted)
+        self.assertEqual(len(tried_after_abort), 1)
+
+        # Non-free tier does not fail over even on 429
+        with self.assertRaises(opencode_client.ServiceError):
+            model_pool.run_with_free_failover(
+                always_fail_free,
+                model=paid,
+                tier="paid",
+                free_pool=pool,
+            )
+
+    def test_classify_error_tightened_regexes_match_http_and_ignore_incidental_text(self) -> None:
+        # Real HTTP / provider errors still match
+        for msg in (
+            "HTTP 401 Unauthorized",
+            "OpenCode service 403: forbidden",
+            "HTTP 404 Not Found",
+            '{"status": 401, "message": "bad key"}',
+            "status_code=403",
+            "404 not found",
+            "model deprecated",
+            "model has been decommissioned",
+            "HTTP 403 Forbidden: model blocked",
+        ):
+            self.assertEqual(model_pool.classify_error(msg), "model_unavailable", msg)
+
+        for msg in (
+            "HTTP 429 Too Many Requests",
+            "status: 429",
+            "OpenCode service 500: internal error",
+            "HTTP 502 Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "rate limit exceeded",
+            "quota exceeded",
+            "insufficient quota",
+            "capacity exceeded",
+            "server overloaded",
+        ):
+            self.assertEqual(model_pool.classify_error(msg), "rate_limit", msg)
+
+        # Incidental Gradle/app text must NOT classify or trigger 6h cooldown
+        now = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        m = registry.parse_model("opencode/safe-free")
+        for incidental in (
+            "test assert blocked",
+            "user blocked",
+            "function deprecated warning",
+            "disk capacity",
+            "expected 404 got 200",
+            "line 403 failed",
+            "port 500 timeout",
+        ):
+            self.assertEqual(model_pool.classify_error(incidental), "", incidental)
+            self.assertEqual(model_pool.record_failure(m, incidental, now=now), "")
+            self.assertFalse(model_pool.is_cooling_down(m, now=now), incidental)
+
+        # 503 is transient rate_limit cooldown (20m), NOT 6h unavailable cooldown
+        model_pool.record_failure(m, "HTTP 503 Service Unavailable", now=now)
+        self.assertTrue(model_pool.is_cooling_down(m, now=now + timedelta(minutes=10)))
+        self.assertFalse(model_pool.is_cooling_down(m, now=now + timedelta(minutes=30)))
+
+    def test_outcome_stats_decay_over_time_and_handle_legacy_entries(self) -> None:
+        t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+        a = registry.parse_model("free/model-a")
+        pool = (a,)
+
+        model_pool.record_outcome(a, ok=False, now=t0)
+        model_pool.record_outcome(a, ok=False, now=t0)
+
+        saved = json.loads(model_pool.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertIn("updated", saved["stats"]["free/model-a"])
+
+        # Recent chronic failer stays at -1.0 (exhausted)
+        self.assertFalse(model_pool.has_available_free(pool, now=t0 + timedelta(hours=1)))
+        self.assertEqual(model_pool.pool_status(pool, now=t0 + timedelta(hours=1))[0]["score"], -1.0)
+
+        # After 7 days (1 half-life), 2 fails decay to 1.0 -> no longer locked at -1.0
+        t_7d = t0 + timedelta(days=7)
+        st_7d = model_pool.pool_status(pool, now=t_7d)[0]
+        self.assertGreaterEqual(st_7d["score"], 0.0)
+        self.assertAlmostEqual(st_7d["fail"], 1.0, places=3)
+        self.assertTrue(model_pool.has_available_free(pool, now=t_7d))
+        self.assertIsNotNone(model_pool.pick_free(pool, now=t_7d))
+
+        # After 28 days (4 half-lives), decays to negligible -> neutral 0.5
+        t_28d = t0 + timedelta(days=28)
+        st_28d = model_pool.pool_status(pool, now=t_28d)[0]
+        self.assertEqual(st_28d["score"], 0.5)
+
+        # Recording a success after 7 days decays prior fail count before adding ok
+        model_pool.record_outcome(a, ok=True, now=t_7d)
+        st_after = model_pool.pool_status(pool, now=t_7d)[0]
+        self.assertAlmostEqual(st_after["fail"], 1.0, places=3)
+        self.assertAlmostEqual(st_after["ok"], 1.0, places=3)
+        self.assertAlmostEqual(st_after["score"], 0.5, places=3)
+
+        # Legacy entry without `updated` loads cleanly and stays backward compatible
+        model_pool.STATE_PATH.write_text(json.dumps({
+            "stats": {"free/model-a": {"ok": 0, "fail": 2}},
+        }), encoding="utf-8")
+        st_legacy = model_pool.pool_status(pool, now=t_28d)[0]
+        self.assertEqual(st_legacy["score"], -1.0)
+        model_pool.record_outcome(a, ok=True, now=t_28d)
+        saved_legacy = json.loads(model_pool.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertIn("updated", saved_legacy["stats"]["free/model-a"])

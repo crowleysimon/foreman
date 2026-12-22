@@ -260,8 +260,13 @@ def start_entry(batch_id: str, task_id: str, client, repo_path: Path,
             return b                       # aborted, moved on, or already claimed
 
     repo = b.repo
-    sid = e.session_id
-    created_sid = ""
+    state = {
+        "sid": e.session_id,
+        "created_sid": "",
+        "model_label": "",
+        "tier": model_tier,
+        "phase": "create",
+    }
     try:
         try:
             wt = ensure_worktree(repo, Path(repo_path))
@@ -274,146 +279,122 @@ def start_entry(batch_id: str, task_id: str, client, repo_path: Path,
                 return out
             return _current(batch_id)
 
-        active_model = model
-        active_tier = model_tier
-        tried_free: set[str] = set(getattr(e, "tried_free", ()) or ())
-        failovers = int(getattr(e, "failover_count", 0) or 0)
+        _started = object()
+        _aborted = object()
+        _unavail_create = object()
+        _unavail_prompt = object()
 
-        while True:
+        def _attempt(active_model, active_tier, cur_tried, cur_failovers):
             model_label = (registry_mod.format_model(active_model)
                            if isinstance(active_model, dict) else str(active_model or ""))
-            if not sid:
+            state["model_label"] = model_label
+            state["tier"] = active_tier
+            if not state["sid"]:
+                state["phase"] = "create"
                 try:
                     sid = client.create_session(wt,
                                                 f"foreman: {repo} {task_id}",
                                                 model=active_model,
                                                 permissions=appstate.coding_permissions(wt))
                 except ServiceUnavailable:
-                    out = _set_if(batch_id, task_id, "starting", status="queued")
-                    return out if out is not None else _current(batch_id)
-                except ServiceError as exc:
-                    kind = model_pool.classify_error(str(exc))
-                    if active_tier == "free" and model_pool.is_failover_error(kind):
-                        model_pool.record_failure(active_model, str(exc), kind=kind)
-                        if model_label:
-                            tried_free.add(model_label)
-                        failovers += 1
-                        nxt = (model_pool.pick_free(free_pool, exclude=tried_free)
-                               if failovers < model_pool.MAX_FREE_FAILOVERS else None)
-                        if nxt is not None:
-                            if _set_if(batch_id, task_id, "starting",
-                                       tried_free=tuple(sorted(tried_free)),
-                                       failover_count=failovers,
-                                       last_error_kind=kind) is None:
-                                return _current(batch_id)
-                            active_model = nxt
-                            continue
-                        if paid_fallback is not None:
-                            if _set_if(batch_id, task_id, "starting",
-                                       tried_free=tuple(sorted(tried_free)),
-                                       failover_count=failovers,
-                                       last_error_kind=kind) is None:
-                                return _current(batch_id)
-                            active_model = paid_fallback
-                            active_tier = "paid"
-                            continue
-                        out = _set_if(
-                            batch_id, task_id, "starting", status="queued",
-                            session_id="", question=None,
-                            tried_free=tuple(sorted(tried_free)),
-                            failover_count=failovers,
-                            last_error_kind=kind,
-                            note=f"waiting for free model or paid quota ({kind})"[:300],
-                        )
-                        return out if out is not None else _current(batch_id)
-                    out = _set_if(batch_id, task_id, "starting", status="failed",
-                                  note=f"no session: {exc}"[:300],
-                                  model=model_label, model_tier=active_tier)
-                    if out is not None:
-                        _bump_start_attempts(repo, task_id)
-                        return out
-                    return _current(batch_id)
-                created_sid = sid
+                    return _unavail_create
+                state["sid"] = sid
+                state["created_sid"] = sid
                 out = _set_if(batch_id, task_id, "starting", session_id=sid,
                               status="starting", model=model_label,
                               model_tier=active_tier,
-                              tried_free=tuple(sorted(tried_free)),
-                              failover_count=failovers)
+                              tried_free=cur_tried,
+                              failover_count=cur_failovers)
                 if out is None:
                     _interrupt_best_effort(client, sid)
-                    return _current(batch_id)
-                b = out
+                    return _aborted
             # Prompt only if the brief is not already in the session: a crash
             # between create and save, or between prompt and save, must not
             # double-brief.
+            state["phase"] = "prompt"
             try:
-                msgs = client.messages(sid)
+                msgs = client.messages(state["sid"])
                 if not any(m.get("type") == "user" for m in msgs):
-                    client.prompt(sid, brief_for(task, wt))
+                    client.prompt(state["sid"], brief_for(task, wt))
             except ServiceUnavailable:
-                out = _set_if(batch_id, task_id, "starting", status="starting")
-                return out if out is not None else _current(batch_id)
-            except ServiceError as exc:
-                kind = model_pool.classify_error(str(exc))
-                if active_tier == "free" and model_pool.is_failover_error(kind):
-                    model_pool.record_failure(active_model, str(exc), kind=kind)
-                    if model_label:
-                        tried_free.add(model_label)
-                    failovers += 1
-                    nxt = (model_pool.pick_free(free_pool, exclude=tried_free)
-                           if failovers < model_pool.MAX_FREE_FAILOVERS else None)
-                    if nxt is not None:
-                        if _set_if(batch_id, task_id, "starting", session_id="",
-                                   tried_free=tuple(sorted(tried_free)),
-                                   failover_count=failovers,
-                                   last_error_kind=kind) is None:
-                            return _current(batch_id)
-                        active_model = nxt
-                        sid = ""
-                        created_sid = ""
-                        continue
-                    if paid_fallback is not None:
-                        if _set_if(batch_id, task_id, "starting", session_id="",
-                                   tried_free=tuple(sorted(tried_free)),
-                                   failover_count=failovers,
-                                   last_error_kind=kind) is None:
-                            return _current(batch_id)
-                        active_model = paid_fallback
-                        active_tier = "paid"
-                        sid = ""
-                        created_sid = ""
-                        continue
-                    out = _set_if(
-                        batch_id, task_id, "starting", status="queued",
-                        session_id="", question=None,
-                        tried_free=tuple(sorted(tried_free)),
-                        failover_count=failovers,
-                        last_error_kind=kind,
-                        note=f"waiting for free model or paid quota ({kind})"[:300],
-                    )
-                    return out if out is not None else _current(batch_id)
+                return _unavail_prompt
+            return _started
+
+        def _on_failover(kind, _err_text, next_tried, next_failovers):
+            extra = {"session_id": ""} if state["phase"] == "prompt" else {}
+            if _set_if(batch_id, task_id, "starting",
+                       tried_free=next_tried,
+                       failover_count=next_failovers,
+                       last_error_kind=kind,
+                       **extra) is None:
+                return False
+            if state["phase"] == "prompt":
+                state["sid"] = ""
+                state["created_sid"] = ""
+            return True
+
+        def _on_exhausted(kind, _err_text, next_tried, next_failovers):
+            out = _set_if(
+                batch_id, task_id, "starting", status="queued",
+                session_id="", question=None,
+                tried_free=next_tried,
+                failover_count=next_failovers,
+                last_error_kind=kind,
+                note=f"waiting for free model or paid quota ({kind})"[:300],
+            )
+            return out if out is not None else _current(batch_id)
+
+        try:
+            res = model_pool.run_with_free_failover(
+                _attempt,
+                model=model,
+                tier=model_tier,
+                free_pool=free_pool,
+                paid_fallback=paid_fallback,
+                tried_free=getattr(e, "tried_free", ()) or (),
+                failovers=int(getattr(e, "failover_count", 0) or 0),
+                on_failover=_on_failover,
+                on_exhausted=_on_exhausted,
+                error_types=(ServiceError,),
+            )
+        except ServiceError as exc:
+            if state["phase"] == "create":
+                out = _set_if(batch_id, task_id, "starting", status="failed",
+                              note=f"no session: {exc}"[:300],
+                              model=state["model_label"], model_tier=state["tier"])
+            else:
                 out = _set_if(batch_id, task_id, "starting", status="failed",
                               note=f"no prompt: {exc}"[:300])
-                if out is not None:
-                    _bump_start_attempts(repo, task_id)
-                    return out
-                return _current(batch_id)
-            break
+            if out is not None:
+                _bump_start_attempts(repo, task_id)
+                return out
+            return _current(batch_id)
+
+        if res.exhausted:
+            return res.value
+        if res.aborted or res.value is _aborted:
+            return _current(batch_id)
+        if res.value is _unavail_create:
+            out = _set_if(batch_id, task_id, "starting", status="queued")
+            return out if out is not None else _current(batch_id)
+        if res.value is _unavail_prompt:
+            out = _set_if(batch_id, task_id, "starting", status="starting")
+            return out if out is not None else _current(batch_id)
         out = _set_if(batch_id, task_id, "starting", status="running", question=None,
-                      model=model_label or e.model,
-                      model_tier=active_tier or e.model_tier,
-                      tried_free=tuple(sorted(tried_free)),
-                      failover_count=failovers)
+                      model=state["model_label"] or e.model,
+                      model_tier=res.tier or e.model_tier,
+                      tried_free=res.tried_free,
+                      failover_count=res.failovers)
         if out is None:
-            _interrupt_best_effort(client, sid)
+            _interrupt_best_effort(client, state["sid"])
             return _current(batch_id)
         _advance(repo, task_id, "in_progress")
         return out
     except Exception as exc:                              # noqa: BLE001
         out = _set_if(batch_id, task_id, "starting", status="failed",
                       note=f"{type(exc).__name__}: {exc}"[:300])
-        if created_sid:
-            _interrupt_best_effort(client, created_sid)
+        if state["created_sid"]:
+            _interrupt_best_effort(client, state["created_sid"])
         return out if out is not None else _current(batch_id)
 
 

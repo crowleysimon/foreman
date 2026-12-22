@@ -235,60 +235,29 @@ def inbox_path(c: Critique) -> Path:
     return proposals.inbox_dir() / f"{c.id}.json"
 
 
-def start(repo: str, app_path: Path, bundle_id: str, shots: list[str],
-          routes: dict, client, model, permissions,
-          *, model_tier: str = "", origin: str = "",
-          tried_free: tuple[str, ...] = (), failover_count: int = 0) -> Critique:
-    import model_pool
-    import registry as registry_mod
-
-    model_label = registry_mod.format_model(model) if isinstance(model, dict) else str(model or "")
-    c = Critique(id=new_id(repo), repo=repo, session_id="", status="running",
-                 note="", question=None, started=_stamp(), bundle=bundle_id,
-                 model=model_label, model_tier=model_tier, origin=origin,
-                 tried_free=tuple(tried_free or ()),
-                 failover_count=int(failover_count or 0))
-    effective_perms = _effective_permissions(app_path, bundle_id, inbox_path(c), permissions)
-    try:
-        sid = client.create_session(appstate.FOREMAN_ROOT,
-                                    f"foreman: critique {repo}",
-                                    model=model, permissions=effective_perms)
-    except ServiceError as exc:
-        kind = model_pool.classify_error(str(exc))
-        if model_tier == "free" and model_pool.is_failover_error(kind):
-            model_pool.record_failure(model, str(exc), kind=kind)
-        raise
-    c = replace(c, session_id=sid)
-    save(c)
-    open_titles, approved_titles = _existing_titles(repo)
-    build_sha, commits_since = _recent_commits_since_bundle(app_path, bundle_id)
-    try:
-        client.prompt(sid, critique_brief(repo, app_path, bundle_id, shots,
-                                          routes, inbox_path(c),
-                                          denials=_recent_denials(repo),
-                                          open_titles=open_titles,
-                                          approved_titles=approved_titles,
-                                          build_sha=build_sha,
-                                          commits_since=commits_since))
-    except (ServiceError, ServiceUnavailable) as exc:
-        kind = model_pool.classify_error(str(exc))
-        if model_tier == "free" and model_pool.is_failover_error(kind):
-            model_pool.record_failure(model, str(exc), kind=kind)
-            return replace_and_save(
-                c, status="queued", session_id="", question=None,
-                tried_free=tuple(dict.fromkeys((*c.tried_free, model_label))) if model_label else c.tried_free,
-                failover_count=c.failover_count + 1,
-                error_kind=kind,
-                note=f"retrying after {kind} on {model_label}"[:300],
-            )
-        return replace_and_save(c, status="failed", error_kind=kind,
-                                note=f"prompt failed: {exc}"[:300])
-    return c
+def _requeue_critique(c: Critique, model_label: str, kind: str) -> Critique:
+    tried = tuple(dict.fromkeys((*c.tried_free, model_label))) if model_label else c.tried_free
+    return replace_and_save(
+        c, status="queued", session_id="", question=None,
+        tried_free=tried,
+        failover_count=c.failover_count + 1,
+        error_kind=kind,
+        note=f"retrying after {kind} on {model_label}"[:300],
+    )
 
 
-def restart_queued(c: Critique, app_path: Path, shots: list[str], routes: dict,
-                   client, model, permissions, *, model_tier: str = "") -> Critique:
-    """Restart a `queued` critique in place on a new OpenCode session/model."""
+def _launch_critique(
+    c: Critique,
+    app_path: Path,
+    shots: list[str],
+    routes: dict,
+    client,
+    model,
+    permissions,
+    *,
+    model_tier: str = "",
+    requeue_on_create_failover: bool = False,
+) -> Critique:
     import model_pool
     import registry as registry_mod
 
@@ -302,13 +271,8 @@ def restart_queued(c: Critique, app_path: Path, shots: list[str], routes: dict,
         kind = model_pool.classify_error(str(exc))
         if model_tier == "free" and model_pool.is_failover_error(kind):
             model_pool.record_failure(model, str(exc), kind=kind)
-            return replace_and_save(
-                c, status="queued", session_id="", question=None,
-                tried_free=tuple(dict.fromkeys((*c.tried_free, model_label))) if model_label else c.tried_free,
-                failover_count=c.failover_count + 1,
-                error_kind=kind,
-                note=f"retrying after {kind} on {model_label}"[:300],
-            )
+            if requeue_on_create_failover:
+                return _requeue_critique(c, model_label, kind)
         raise
     updated = replace_and_save(
         c, session_id=sid, status="running", question=None,
@@ -328,16 +292,37 @@ def restart_queued(c: Critique, app_path: Path, shots: list[str], routes: dict,
         kind = model_pool.classify_error(str(exc))
         if model_tier == "free" and model_pool.is_failover_error(kind):
             model_pool.record_failure(model, str(exc), kind=kind)
-            return replace_and_save(
-                updated, status="queued", session_id="", question=None,
-                tried_free=tuple(dict.fromkeys((*updated.tried_free, model_label))) if model_label else updated.tried_free,
-                failover_count=updated.failover_count + 1,
-                error_kind=kind,
-                note=f"retrying after {kind} on {model_label}"[:300],
-            )
+            return _requeue_critique(updated, model_label, kind)
         return replace_and_save(updated, status="failed", error_kind=kind,
                                 note=f"prompt failed: {exc}"[:300])
     return updated
+
+
+def start(repo: str, app_path: Path, bundle_id: str, shots: list[str],
+          routes: dict, client, model, permissions,
+          *, model_tier: str = "", origin: str = "",
+          tried_free: tuple[str, ...] = (), failover_count: int = 0) -> Critique:
+    import registry as registry_mod
+
+    model_label = registry_mod.format_model(model) if isinstance(model, dict) else str(model or "")
+    c = Critique(id=new_id(repo), repo=repo, session_id="", status="running",
+                 note="", question=None, started=_stamp(), bundle=bundle_id,
+                 model=model_label, model_tier=model_tier, origin=origin,
+                 tried_free=tuple(tried_free or ()),
+                 failover_count=int(failover_count or 0))
+    return _launch_critique(
+        c, app_path, shots, routes, client, model, permissions,
+        model_tier=model_tier, requeue_on_create_failover=False,
+    )
+
+
+def restart_queued(c: Critique, app_path: Path, shots: list[str], routes: dict,
+                   client, model, permissions, *, model_tier: str = "") -> Critique:
+    """Restart a `queued` critique in place on a new OpenCode session/model."""
+    return _launch_critique(
+        c, app_path, shots, routes, client, model, permissions,
+        model_tier=model_tier, requeue_on_create_failover=True,
+    )
 
 
 def _recent_denials(repo: str) -> tuple[tuple[str, str], ...]:
@@ -380,14 +365,7 @@ def poll(c: Critique, client) -> Critique:
         kind = res.error_kind
         if c.model_tier == "free" and c.model and model_pool.is_failover_error(kind):
             model_pool.record_failure(c.model, err_text, kind=kind)
-            next_tried = tuple(dict.fromkeys((*c.tried_free, c.model)))
-            return replace_and_save(
-                c, status="queued", session_id="", question=None,
-                tried_free=next_tried,
-                failover_count=c.failover_count + 1,
-                error_kind=kind,
-                note=f"retrying after {kind} on {c.model}"[:300],
-            )
+            return _requeue_critique(c, c.model, kind)
         return replace_and_save(c, status="failed", question=None,
                                 error_kind=kind, note=res.error_note)
     if not inbox_path(c).is_file():

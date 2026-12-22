@@ -1121,32 +1121,27 @@ class Orchestrator:
                     reg, "critique", allow_paid_fallback=allow_paid,
                 )
                 if crit_ref is not None or crit_tier != "exhausted":
-                    tried_free: set[str] = set()
-                    while True:
-                        try:
-                            critique.start(
+                    try:
+                        res = model_pool.run_with_free_failover(
+                            lambda active_ref, active_tier, cur_tried, cur_failovers: critique.start(
                                 c_repo, reg.path(c_repo), rid, [s.name for s in bnd.shots],
-                                routes, c, crit_ref, critique.CRITIQUE_PERMISSIONS(reg.path(c_repo)),
-                                model_tier=crit_tier, origin="autopilot",
-                                tried_free=tuple(sorted(tried_free)),
-                                failover_count=len(tried_free),
-                            )
-                            return done + 1
-                        except opencode_client.ServiceError as exc:
-                            kind = model_pool.classify_error(str(exc))
-                            if crit_tier == "free" and model_pool.is_failover_error(kind):
-                                key = registry.format_model(crit_ref)
-                                if key:
-                                    tried_free.add(key)
-                                nxt, nxt_tier = model_pool.resolve_for_role(
-                                    reg, "critique", allow_paid_fallback=allow_paid, exclude=tried_free,
-                                )
-                                if nxt is not None and registry.format_model(nxt) != key:
-                                    crit_ref, crit_tier = nxt, nxt_tier
-                                    continue
-                            return done
-                        except (opencode_client.ServiceUnavailable, OSError, ValueError):
-                            return done
+                                routes, c, active_ref, critique.CRITIQUE_PERMISSIONS(reg.path(c_repo)),
+                                model_tier=active_tier, origin="autopilot",
+                                tried_free=cur_tried,
+                                failover_count=cur_failovers,
+                            ),
+                            model=crit_ref,
+                            tier=crit_tier,
+                            paid_fallback=reg.model if allow_paid else None,
+                            pick_next=lambda excl, _n: model_pool.resolve_for_role(
+                                reg, "critique", allow_paid_fallback=allow_paid, exclude=excl,
+                            ),
+                            error_types=(opencode_client.ServiceError,),
+                        )
+                        return done + (0 if res.exhausted else 1)
+                    except (opencode_client.ServiceError, opencode_client.ServiceUnavailable,
+                            OSError, ValueError):
+                        return done
             finally:
                 with ctx.dispatch_lock:
                     ctx.critique_starting.discard(c_repo)

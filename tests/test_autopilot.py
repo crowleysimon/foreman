@@ -371,6 +371,69 @@ class AutopilotTest(unittest.TestCase):
             autopilot.prune_due(st, now=datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc))
         )
 
+    def test_gate_status_and_shift_mode_agree_on_hard_vs_paid_blocks(self):
+        import model_pool
+        import quota
+
+        orig_state = model_pool.STATE_PATH
+        model_pool.STATE_PATH = self.tmp / "mp.json"
+        try:
+            off_peak = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+            peak = datetime(2026, 11, 25, 2, 0, tzinfo=timezone.utc)
+            reg = registry.Registry(
+                apps={},
+                model=registry.parse_model("opencode-go/deepseek-v4.1-flash"),
+                free_pool=(registry.parse_model("opencode/free-a"),),
+                free_pool_mode="manual",
+            )
+            ok_q = quota.QuotaEvaluation(
+                available=True, paid_allowed=True, reason="ok", user_reserve_pct=40.0,
+                day="2026-11-28", rolling={}, weekly={}, monthly={},
+            )
+            blocked_q = quota.QuotaEvaluation(
+                available=True, paid_allowed=False, reason="monthly pace reached",
+                user_reserve_pct=40.0, day="2026-11-28", rolling={}, weekly={}, monthly={},
+            )
+
+            # Hard blocks stay paused even when free_peak_shift=True
+            disabled_cfg = autopilot.AutopilotConfig(enabled=False, free_peak_shift=True)
+            self.assertEqual(
+                autopilot.gate_status(disabled_cfg, reg, now=off_peak, free_gb=50.0, quota_eval=ok_q),
+                (False, "disabled"),
+            )
+            self.assertEqual(
+                autopilot.shift_mode(disabled_cfg, reg, now=off_peak, free_gb=50.0, quota_eval=ok_q),
+                ("paused", "disabled"),
+            )
+            low_disk_cfg = autopilot.AutopilotConfig(enabled=True, min_free_gb=10.0, free_peak_shift=True)
+            g_ok, g_reason = autopilot.gate_status(low_disk_cfg, reg, now=off_peak, free_gb=2.0, quota_eval=ok_q)
+            s_mode, s_reason = autopilot.shift_mode(low_disk_cfg, reg, now=off_peak, free_gb=2.0, quota_eval=ok_q)
+            self.assertFalse(g_ok)
+            self.assertEqual(s_mode, "paused")
+            self.assertEqual(g_reason, s_reason)
+
+            # Paid blocks shift to free_only when enabled, or match gate_status reason when disabled
+            peak_cfg = autopilot.AutopilotConfig(enabled=True, off_peak_only=True, free_peak_shift=False)
+            self.assertEqual(
+                autopilot.gate_status(peak_cfg, reg, now=peak, free_gb=50.0, quota_eval=ok_q),
+                (False, "paused: overtime peak hours"),
+            )
+            self.assertEqual(
+                autopilot.shift_mode(peak_cfg, reg, now=peak, free_gb=50.0, quota_eval=ok_q),
+                ("paused", "paused: overtime peak hours"),
+            )
+            quota_shift_cfg = autopilot.AutopilotConfig(enabled=True, free_peak_shift=True)
+            self.assertEqual(
+                autopilot.gate_status(quota_shift_cfg, reg, now=off_peak, free_gb=50.0, quota_eval=blocked_q),
+                (False, "paused: monthly pace reached"),
+            )
+            self.assertEqual(
+                autopilot.shift_mode(quota_shift_cfg, reg, now=off_peak, free_gb=50.0, quota_eval=blocked_q),
+                ("free_only", "free-only: monthly pace reached"),
+            )
+        finally:
+            model_pool.STATE_PATH = orig_state
+
 
 if __name__ == "__main__":
     unittest.main()
