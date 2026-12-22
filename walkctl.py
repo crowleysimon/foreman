@@ -25,7 +25,9 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import signal
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +44,7 @@ from device import (
     KEY_ALIASES,
     Device,
     DeviceError,
+    Refusal,
     parse_ui_nodes,
     slice_xml_hierarchy,
 )
@@ -340,23 +343,42 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
     extra = ""
     if args.dark:
-        try:
-            dev.set_night_mode(True, timeout=10)
-            time.sleep(0.6)
-            dark_png = f"{stem}-dark.png"
-            _screencap(dev, out_dir / "shots" / dark_png)
-            st["shots"][dark_png] = active_route
-            if args.note:
-                st["notes"][dark_png] = args.note.strip()
-            if "dark" not in st["modes"]:
-                st["modes"].append("dark")
-            extra = " +dark"
-        finally:
+        prev_sigterm = None
+        if threading.current_thread() is threading.main_thread():
+            def _handle_sigterm(_signum: int, _frame: object) -> None:
+                raise SystemExit(128 + signal.SIGTERM)
+
             try:
-                dev.set_night_mode(False, timeout=10)
-            except DeviceError:
-                pass
-            time.sleep(0.3)
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            except ValueError:
+                prev_sigterm = None
+        try:
+            try:
+                dev.set_night_mode(True, timeout=10)
+                time.sleep(0.6)
+                dark_png = f"{stem}-dark.png"
+                _screencap(dev, out_dir / "shots" / dark_png)
+                st["shots"][dark_png] = active_route
+                if args.note:
+                    st["notes"][dark_png] = args.note.strip()
+                if "dark" not in st["modes"]:
+                    st["modes"].append("dark")
+                extra = " +dark"
+            finally:
+                has_primary_exc = sys.exc_info()[0] is not None
+                try:
+                    dev.set_night_mode(False, timeout=10)
+                except (DeviceError, Refusal) as exc:
+                    print(
+                        f"walkctl: warning: failed to reset night mode: {exc}",
+                        file=sys.stderr,
+                    )
+                    if not has_primary_exc:
+                        raise SystemExit(1) from exc
+                time.sleep(0.3)
+        finally:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     _save_state(out_dir, st)
     print(f"captured {stem}{extra}")

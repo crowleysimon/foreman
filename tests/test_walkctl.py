@@ -1,10 +1,15 @@
 """Unit tests for the keypad-only walkctl driver (`walkctl.py`)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import shutil
+import signal
 import struct
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,7 +17,7 @@ from unittest.mock import patch
 import bundle
 import checker
 import device
-from device import Device, DeviceError
+from device import Device, DeviceError, Refusal
 import walkctl
 
 
@@ -211,6 +216,149 @@ class WalkctlTest(unittest.TestCase):
             [c for c in dev.calls if c[0] == "set_night_mode"],
             [("set_night_mode", True), ("set_night_mode", False)],
         )
+
+    def _init_walk(self, dev: _FakeWalkDevice) -> None:
+        with patch.object(walkctl, "_device", return_value=dev):
+            walkctl.main([
+                "init", "--out", str(self.out), "--app", "Clock",
+                "--pkg", "com.crowleysimon.clock.debug", "--sha", "abc1234",
+                "--delay", "0",
+            ])
+        dev.calls.clear()
+
+    def test_dark_capture_handles_sigterm_resets_night_mode_and_restores_handler(self):
+        dev = _FakeWalkDevice(self.sample_xml, _png_bytes(640, 960))
+        self._init_walk(dev)
+
+        def prev_handler(_signum, _frame):
+            pass
+
+        orig = signal.signal(signal.SIGTERM, prev_handler)
+        self.addCleanup(signal.signal, signal.SIGTERM, orig)
+
+        orig_screencap = dev.screencap
+        cap_count = {"n": 0}
+
+        def sigterm_on_dark(timeout=60):
+            cap_count["n"] += 1
+            if cap_count["n"] == 2:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return orig_screencap(timeout=timeout)
+
+        dev.screencap = sigterm_on_dark
+        with patch.object(walkctl, "_device", return_value=dev), \
+                patch("walkctl.time.sleep"):
+            with self.assertRaises(SystemExit) as cm:
+                walkctl.main([
+                    "capture", "--out", str(self.out), "home", "--dark",
+                ])
+
+        self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(
+            [c for c in dev.calls if c[0] == "set_night_mode"],
+            [("set_night_mode", True), ("set_night_mode", False)],
+        )
+        self.assertIs(signal.getsignal(signal.SIGTERM), prev_handler)
+
+    def test_dark_capture_resets_night_mode_on_keyboard_interrupt_and_off_main_thread(self):
+        dev = _FakeWalkDevice(self.sample_xml, _png_bytes(640, 960))
+        self._init_walk(dev)
+        orig_screencap = dev.screencap
+        cap_count = {"n": 0}
+
+        def kbd_on_dark(timeout=60):
+            cap_count["n"] += 1
+            if cap_count["n"] == 2:
+                raise KeyboardInterrupt()
+            return orig_screencap(timeout=timeout)
+
+        dev.screencap = kbd_on_dark
+        prev_sig = signal.getsignal(signal.SIGTERM)
+        with patch.object(walkctl, "_device", return_value=dev), \
+                patch("walkctl.time.sleep"):
+            with self.assertRaises(KeyboardInterrupt):
+                walkctl.main(["capture", "--out", str(self.out), "home", "--dark"])
+        self.assertEqual(
+            [c for c in dev.calls if c[0] == "set_night_mode"],
+            [("set_night_mode", True), ("set_night_mode", False)],
+        )
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sig)
+
+        # Off main thread: signal handler install is skipped cleanly
+        dev2 = _FakeWalkDevice(self.sample_xml, _png_bytes(640, 960))
+        dev2.calls.clear()
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                walkctl.main(["capture", "--out", str(self.out), "home2", "--dark"])
+            except BaseException as exc:  # pragma: no cover - asserted empty
+                errors.append(exc)
+
+        with patch.object(walkctl, "_device", return_value=dev2), \
+                patch("walkctl.time.sleep"):
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=5)
+        self.assertFalse(errors, errors)
+        self.assertEqual(
+            [c for c in dev2.calls if c[0] == "set_night_mode"],
+            [("set_night_mode", True), ("set_night_mode", False)],
+        )
+
+    def test_dark_capture_night_mode_reset_failure_fails_nonzero_and_warns_when_no_primary_error(self):
+        for exc_cls in (DeviceError, Refusal):
+            with self.subTest(exc_cls=exc_cls.__name__):
+                dev = _FakeWalkDevice(self.sample_xml, _png_bytes(640, 960))
+                self._init_walk(dev)
+                dev.fail_on["night_False"] = exc_cls("night mode reset broke")
+
+                err_buf = io.StringIO()
+                prev_sig = signal.getsignal(signal.SIGTERM)
+                with patch.object(walkctl, "_device", return_value=dev), \
+                        patch("walkctl.time.sleep"), \
+                        contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        walkctl.main([
+                            "capture", "--out", str(self.out), "home", "--dark",
+                        ])
+
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertIn("night mode", err_buf.getvalue().lower())
+                self.assertIn("night mode reset broke", err_buf.getvalue())
+                self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sig)
+
+    def test_dark_capture_night_mode_reset_failure_does_not_mask_primary_error(self):
+        for reset_exc_cls in (DeviceError, Refusal):
+            with self.subTest(reset_exc_cls=reset_exc_cls.__name__):
+                dev = _FakeWalkDevice(self.sample_xml, _png_bytes(640, 960))
+                self._init_walk(dev)
+                dev.fail_on["night_False"] = reset_exc_cls("night mode reset broke")
+
+                orig_screencap = dev.screencap
+                cap_count = {"n": 0}
+
+                def fail_dark_cap(timeout=60):
+                    cap_count["n"] += 1
+                    if cap_count["n"] == 2:
+                        raise DeviceError("screencap died mid-dark")
+                    return orig_screencap(timeout=timeout)
+
+                dev.screencap = fail_dark_cap
+                err_buf = io.StringIO()
+                prev_sig = signal.getsignal(signal.SIGTERM)
+                with patch.object(walkctl, "_device", return_value=dev), \
+                        patch("walkctl.time.sleep"), \
+                        contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(DeviceError) as cm:
+                        walkctl.main([
+                            "capture", "--out", str(self.out), "home", "--dark",
+                        ])
+
+                self.assertEqual(str(cm.exception), "screencap died mid-dark")
+                self.assertIn("night mode", err_buf.getvalue().lower())
+                self.assertIn("night mode reset broke", err_buf.getvalue())
+                self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sig)
 
     def test_type_command_sends_input_text_and_logs_monotonic_keys(self):
         dev = _FakeWalkDevice(self.sample_xml)
