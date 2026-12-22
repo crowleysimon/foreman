@@ -1101,3 +1101,219 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         self.assertEqual(out.entries[0].status, "failed")
         self.assertEqual((self.repo / "X.kt").read_text(), "in-flight\n",
                          "poll_once must not restore while RepoLock is held")
+
+    def _abort_in_thread(self, batch_id: str, task_id: str):
+        holder = {}
+        t = threading.Thread(
+            target=lambda: holder.setdefault(
+                "b", abort_entry(batch_id, task_id, self.client, self.repo)))
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive(), "abort_entry deadlocked")
+        return holder["b"]
+
+    def test_abort_during_prove_locked_gate_resets_head_to_pre_attempt_sha(self):
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        (self.repo / "X.kt").write_text("attempt 1\n")
+        self.fake.turn(sid)
+        poll_once(self.b.id, self.client, path_for=lambda r: self.repo)
+
+        calls = {"n": 0, "aborted": False}
+
+        def abort_on_gate(cmd, path):
+            calls["n"] += 1
+            if ":app:testDebugUnitTest" in cmd and not calls["aborted"]:
+                calls["aborted"] = True
+                aborted = self._abort_in_thread(self.b.id, "t1")
+                self.assertEqual(aborted.entries[0].status, "aborted")
+            red = calls["n"] == 1
+            return Step(command=" ".join(cmd), exit_code=1 if red else 0,
+                        stdout="", stderr="", test_count=8,
+                        failures=2 if red else 0)
+
+        out = prove_entry(self.b.id, "t1", self.client, abort_on_gate, self.repo)
+        self.assertTrue(calls["aborted"])
+        self.assertEqual(out.entries[0].status, "aborted")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD").strip(), pre_sha,
+                         "aborted attempt commit remained on foreman/work after gate CAS refused")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+
+    def test_abort_during_prove_locked_done_cas_resets_head_to_pre_attempt_sha(self):
+        from unittest import mock
+        import dispatch as dispatch_mod
+
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        (self.repo / "X.kt").write_text("attempt 1\n")
+        self.fake.turn(sid)
+        poll_once(self.b.id, self.client, path_for=lambda r: self.repo)
+
+        calls = {"n": 0}
+
+        def red_green_gate(cmd, path):
+            calls["n"] += 1
+            red = calls["n"] == 1
+            return Step(command=" ".join(cmd), exit_code=1 if red else 0,
+                        stdout="", stderr="", test_count=8,
+                        failures=2 if red else 0)
+
+        real_set_gate = dispatch_mod._set_gate
+
+        def set_gate_then_abort(batch_id, task_id, gate):
+            res = real_set_gate(batch_id, task_id, gate)
+            self._abort_in_thread(batch_id, task_id)
+            return res
+
+        with mock.patch.object(dispatch_mod, "_set_gate", side_effect=set_gate_then_abort):
+            out = prove_entry(self.b.id, "t1", self.client, red_green_gate, self.repo)
+        self.assertEqual(out.entries[0].status, "aborted")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD").strip(), pre_sha,
+                         "aborted attempt commit remained on foreman/work after done CAS refused")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+
+    def test_abort_during_prove_plan_gate_resets_head_to_pre_attempt_sha(self):
+        task = Task(id="plan:p1", repo="R", rule_id="plan-task",
+                    severity="S3", finding_id="plan:p1",
+                    summary="Add the feature",
+                    evidence=(("plan_file", "docs/superpowers/plans/p.md", "body"),),
+                    attempts=0, status="pending")
+        save_queue("R", [task])
+        b = new_batch("R", ["plan:p1"], "2026-10-04T10:00:00Z")
+        batch_mod.save(b)
+        b = start_entry(b.id, "plan:p1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        (self.repo / "X.kt").write_text("plan attempt\n")
+        self.fake.turn(sid)
+        poll_once(b.id, self.client, path_for=lambda r: self.repo)
+
+        aborted_flag = {"done": False}
+
+        def abort_on_gate(cmd, path):
+            if ":app:testDebugUnitTest" in cmd and not aborted_flag["done"]:
+                aborted_flag["done"] = True
+                aborted = self._abort_in_thread(b.id, "plan:p1")
+                self.assertEqual(aborted.entries[0].status, "aborted")
+            return Step(command=" ".join(cmd), exit_code=0, stdout="",
+                        stderr="", test_count=8, failures=0)
+
+        out = prove_entry(b.id, "plan:p1", self.client, abort_on_gate, self.repo)
+        self.assertTrue(aborted_flag["done"])
+        self.assertEqual(out.entries[0].status, "aborted")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD").strip(), pre_sha,
+                         "aborted plan commit remained on foreman/work after gate CAS refused")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+
+    def test_abort_during_prove_plan_gate_done_cas_resets_head_to_pre_attempt_sha(self):
+        from unittest import mock
+        import dispatch as dispatch_mod
+
+        task = Task(id="plan:p1", repo="R", rule_id="plan-task",
+                    severity="S3", finding_id="plan:p1",
+                    summary="Add the feature",
+                    evidence=(("plan_file", "docs/superpowers/plans/p.md", "body"),),
+                    attempts=0, status="pending")
+        save_queue("R", [task])
+        b = new_batch("R", ["plan:p1"], "2026-10-04T10:00:00Z")
+        batch_mod.save(b)
+        b = start_entry(b.id, "plan:p1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        (self.repo / "X.kt").write_text("plan attempt\n")
+        self.fake.turn(sid)
+        poll_once(b.id, self.client, path_for=lambda r: self.repo)
+
+        def pass_gate(cmd, path):
+            return Step(command=" ".join(cmd), exit_code=0, stdout="",
+                        stderr="", test_count=8, failures=0)
+
+        real_set_gate = dispatch_mod._set_gate
+
+        def set_gate_then_abort(batch_id, task_id, gate):
+            res = real_set_gate(batch_id, task_id, gate)
+            self._abort_in_thread(batch_id, task_id)
+            return res
+
+        with mock.patch.object(dispatch_mod, "_set_gate", side_effect=set_gate_then_abort):
+            out = prove_entry(b.id, "plan:p1", self.client, pass_gate, self.repo)
+        self.assertEqual(out.entries[0].status, "aborted")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD").strip(), pre_sha,
+                         "aborted plan commit remained on foreman/work after done CAS refused")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+
+    def test_start_entry_unexpected_exception_in_preconditions_marks_failed(self):
+        from unittest import mock
+        import dispatch as dispatch_mod
+
+        with mock.patch.object(
+            dispatch_mod, "check_preconditions",
+            side_effect=subprocess.CalledProcessError(128, ["git", "checkout"]),
+        ):
+            out = start_entry(self.b.id, "t1", self.client, self.repo)
+        self.assertEqual(out.entries[0].status, "failed")
+        self.assertIn("CalledProcessError", out.entries[0].note)
+        self.assertEqual(batch_mod.load(self.b.id).entries[0].status, "failed")
+
+    def test_start_entry_unexpected_exception_in_create_session_marks_failed(self):
+        class BrokenCreateClient:
+            def create_session(self, directory, title, model=None, permissions=None):
+                raise KeyError("id")
+
+            def interrupt(self, sid):
+                raise AssertionError("no session was created")
+
+        out = start_entry(self.b.id, "t1", BrokenCreateClient(), self.repo)
+        self.assertEqual(out.entries[0].status, "failed")
+        self.assertIn("KeyError", out.entries[0].note)
+        self.assertEqual(batch_mod.load(self.b.id).entries[0].status, "failed")
+
+    def test_start_entry_unexpected_exception_after_create_session_interrupts_and_marks_failed(self):
+        outer = self.client
+        created_sids = []
+        interrupted_sids = []
+
+        class BrokenMessagesClient:
+            def create_session(self, directory, title, model=None, permissions=None):
+                sid = outer.create_session(directory, title, model=model,
+                                           permissions=permissions)
+                created_sids.append(sid)
+                return sid
+
+            def messages(self, sid):
+                raise TypeError("unexpected payload shape")
+
+            def interrupt(self, sid):
+                interrupted_sids.append(sid)
+                outer.interrupt(sid)
+
+        out = start_entry(self.b.id, "t1", BrokenMessagesClient(), self.repo)
+        self.assertEqual(out.entries[0].status, "failed")
+        self.assertIn("TypeError", out.entries[0].note)
+        self.assertEqual(batch_mod.load(self.b.id).entries[0].status, "failed")
+        self.assertEqual(len(created_sids), 1)
+        self.assertEqual(interrupted_sids, created_sids)
+
+    def test_start_entry_unexpected_exception_on_resumed_session_does_not_interrupt(self):
+        sid = self.client.create_session(self.repo, "foreman: R t1")
+        entry = dataclasses.replace(self.b.entries[0], status="starting", session_id=sid)
+        batch_mod.save(dataclasses.replace(self.b, entries=(entry,)))
+        interrupted_sids = []
+
+        class BrokenMessagesClient:
+            def messages(self, session_id):
+                raise KeyError("info")
+
+            def interrupt(self, session_id):
+                interrupted_sids.append(session_id)
+
+        out = start_entry(self.b.id, "t1", BrokenMessagesClient(), self.repo)
+        self.assertEqual(out.entries[0].status, "failed")
+        self.assertIn("KeyError", out.entries[0].note)
+        self.assertEqual(interrupted_sids, [])
