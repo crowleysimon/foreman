@@ -10,12 +10,14 @@ whatever the world now is.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import emulator
 import foreman
@@ -266,10 +268,19 @@ class EmulatorPrepareTest(unittest.TestCase):
     def _apk(world: FakeAdbWorld) -> Path:
         return emulator.VENDOR_APK if emulator.VENDOR_APK.is_file() else world.apk
 
+    @staticmethod
+    def _pin_sha_if_fake(apk: Path):
+        if apk == emulator.VENDOR_APK:
+            return contextlib.nullcontext()
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        return mock.patch.object(emulator, "TT9_SHA256", digest)
+
     def test_prepare_reaches_parity_and_survives_the_restart(self):
         world = FakeAdbWorld()
-        dev = emulator.prepare(adb_path=str(world.adb), apk=self._apk(world),
-                               serial="EM1")
+        apk = self._apk(world)
+        with self._pin_sha_if_fake(apk):
+            dev = emulator.prepare(adb_path=str(world.adb), apk=apk,
+                                   serial="EM1")
         self.assertEqual(dev.serial, "EM1")
         s = world.load()
         # Geometry: the family walk shape, and nothing inherited.
@@ -311,10 +322,10 @@ class EmulatorPrepareTest(unittest.TestCase):
 
     def test_prepare_is_idempotent(self):
         world = FakeAdbWorld()
-        emulator.prepare(adb_path=str(world.adb), apk=self._apk(world),
-                         serial="EM1")
-        emulator.prepare(adb_path=str(world.adb), apk=self._apk(world),
-                         serial="EM1")
+        apk = self._apk(world)
+        with self._pin_sha_if_fake(apk):
+            emulator.prepare(adb_path=str(world.adb), apk=apk, serial="EM1")
+            emulator.prepare(adb_path=str(world.adb), apk=apk, serial="EM1")
         s = world.load()
         self.assertEqual(s["prefs"], PREFS_PREPARED)
         self.assertEqual(s["ime"], IME_ID)
@@ -322,6 +333,24 @@ class EmulatorPrepareTest(unittest.TestCase):
             len([l for l in world.log() if " install " in l]), 1,
             "idempotent prepare must not reinstall: reinstall would reset "
             "TT9's first-run stamping and take the parity prefs with it")
+
+    def test_verify_apk_sha256_accepts_match_and_rejects_mismatch(self):
+        world = FakeAdbWorld()
+        expected = hashlib.sha256(world.apk.read_bytes()).hexdigest()
+        emulator.verify_apk_sha256(world.apk, expected=expected)
+        with self.assertRaises(DeviceError):
+            emulator.verify_apk_sha256(world.apk, expected="0" * 64)
+
+    def test_install_tt9_verifies_sha256_before_adb_install(self):
+        from device import connect
+        world = FakeAdbWorld({"tt9_installed": False})
+        dev = connect(str(world.adb), "EM1")
+        with self.assertRaises(DeviceError) as ctx:
+            emulator.install_tt9(dev, world.apk)
+        self.assertIn("checksum", str(ctx.exception).lower())
+        self.assertEqual(
+            [l for l in world.log() if " install " in l], [],
+            "mismatched APK must never reach adb install")
 
     def test_prepare_seeds_prefs_with_one_keystroke(self):
         """A fresh install has no prefs file until TT9 processes real input:

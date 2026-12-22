@@ -37,6 +37,26 @@ class DiscoverTest(unittest.TestCase):
             with self.assertRaises(ServiceUnavailable):
                 discover()
 
+    def test_cli_discovery_passes_timeout_ten(self):
+        import subprocess
+        from unittest import mock
+        from opencode_client import default_service_file
+        done = subprocess.CompletedProcess(
+            ["opencode", "debug", "paths", "state"], 0, stdout="/tmp/oc\n"
+        )
+        with mock.patch("opencode_client.subprocess.run", return_value=done) as run_mock:
+            path = default_service_file()
+        self.assertEqual(path, Path("/tmp/oc/service.json"))
+        self.assertEqual(run_mock.call_args.kwargs.get("timeout"), 10)
+
+    def test_cli_discovery_timeout_raises_service_unavailable(self):
+        import subprocess
+        from unittest import mock
+        with mock.patch("opencode_client.subprocess.run",
+                        side_effect=subprocess.TimeoutExpired(["opencode"], 10)):
+            with self.assertRaises(ServiceUnavailable):
+                discover()
+
 
 class ClientTest(unittest.TestCase):
     def setUp(self):
@@ -167,3 +187,36 @@ class ClientTest(unittest.TestCase):
         sid = self.client.create_session(Path("/tmp/repo"), "t")
         self.client.interrupt(sid)
         self.assertTrue(self.fake.interrupted(sid))
+
+    def test_invalid_json_response_raises_service_error(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class _BadJsonHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"{not-json"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _BadJsonHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            bad_client = Client(
+                ServiceInfo(url=f"http://127.0.0.1:{srv.server_port}", password="pw")
+            )
+            with self.assertRaises(ServiceError) as ctx:
+                bad_client.info()
+            self.assertEqual(ctx.exception.status, 0)
+            self.assertEqual(ctx.exception.body, "invalid JSON")
+            self.assertTrue(ctx.exception.detail)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2)

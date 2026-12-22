@@ -41,6 +41,7 @@ STATE_FILE = ".walkctl_state.json"
 EMU_W, EMU_H = 640, 960
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 _LABEL_RE = re.compile(r"[^a-z0-9]+")
+_SHELL_META = frozenset('\\"\'$`;&|()<>*?~!')
 
 KEY_ALIASES: dict[str, int] = {
     **emulator.KEYCODES,
@@ -65,12 +66,36 @@ def _slug(label: str) -> str:
     return s or "state"
 
 
-def _adb_run(adb: str, serial: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
-    return subprocess.run(
+def _shell_escape_input_text(text: str) -> str:
+    """Escape shell metacharacters and encode spaces for `adb shell input text`."""
+    out: list[str] = []
+    for ch in text:
+        if ch == " ":
+            out.append("%s")
+        elif ch in _SHELL_META:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _adb_run(
+    adb: str,
+    serial: str,
+    *args: str,
+    timeout: int = 30,
+    check: bool = False,
+) -> subprocess.CompletedProcess:
+    res = subprocess.run(
         [adb, "-s", serial, *args],
         capture_output=True,
         timeout=timeout,
     )
+    if check and res.returncode != 0:
+        err = (getattr(res, "stderr", b"") or b"").decode("utf-8", errors="replace").strip()
+        detail = f": {err}" if err else ""
+        raise RuntimeError(f"walkctl: adb {' '.join(args)} failed (exit {res.returncode}){detail}")
+    return res
 
 
 def _dump_xml(adb: str, serial: str) -> str:
@@ -207,7 +232,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     (out_dir / "keys.ndjson").write_text("", encoding="utf-8")
 
     # Clear logcat & launch target package
-    _adb_run(args.adb, args.serial, "logcat", "-c", timeout=10)
+    _adb_run(args.adb, args.serial, "logcat", "-c", timeout=10, check=True)
     res = _adb_run(
         args.adb, args.serial,
         "shell", "cmd", "package", "resolve-activity", "--brief", args.pkg,
@@ -215,12 +240,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     )
     lines = [ln.strip() for ln in res.stdout.decode("utf-8", errors="replace").splitlines() if "/" in ln]
     if lines:
-        _adb_run(args.adb, args.serial, "shell", "am", "start", "-W", "-n", lines[-1], timeout=15)
+        _adb_run(args.adb, args.serial, "shell", "am", "start", "-W", "-n", lines[-1], timeout=15, check=True)
     else:
         _adb_run(
             args.adb, args.serial,
             "shell", "monkey", "-p", args.pkg, "-c", "android.intent.category.LAUNCHER", "1",
-            timeout=15,
+            timeout=15, check=True,
         )
     time.sleep(args.delay)
     xml = _dump_xml(args.adb, args.serial)
@@ -251,7 +276,7 @@ def press_keys(out_dir: Path, keys: list[str] | tuple[str, ...], *, delay: float
     keys_path = out_dir / "keys.ndjson"
     with keys_path.open("a", encoding="utf-8") as fh:
         for _name, code in codes:
-            _adb_run(st["adb"], st["serial"], "shell", "input", "keyevent", str(code), timeout=10)
+            _adb_run(st["adb"], st["serial"], "shell", "input", "keyevent", str(code), timeout=10, check=True)
             elapsed = max(float(st.get("last_t", 0.0)), round(time.time() - float(st["started_epoch"]), 3))
             st["last_t"] = elapsed
             fh.write(json.dumps({
@@ -280,8 +305,8 @@ def cmd_type(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
     st = _load_state(out_dir)
     text = str(args.text or "")
-    escaped = text.replace(" ", "%s")
-    _adb_run(st["adb"], st["serial"], "shell", "input", "text", escaped, timeout=15)
+    escaped = _shell_escape_input_text(text)
+    _adb_run(st["adb"], st["serial"], "shell", "input", "text", escaped, timeout=15, check=True)
     elapsed = max(float(st.get("last_t", 0.0)), round(time.time() - float(st["started_epoch"]), 3))
     st["last_t"] = elapsed
     keys_path = out_dir / "keys.ndjson"

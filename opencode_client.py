@@ -19,12 +19,16 @@ from pathlib import Path
 
 
 class ServiceError(Exception):
-    """The service answered non-2xx. The status and body are named."""
+    """The service answered non-2xx or returned malformed JSON."""
 
-    def __init__(self, status: int, body: str):
-        super().__init__(f"OpenCode service {status}: {body[:300]}")
+    def __init__(self, status: int, body: str, detail: str = ""):
+        msg = f"OpenCode service {status}: {body[:300]}"
+        if detail:
+            msg = f"{msg} ({detail[:300]})"
+        super().__init__(msg)
         self.status = status
         self.body = body
+        self.detail = detail
 
 
 class ServiceUnavailable(Exception):
@@ -62,7 +66,8 @@ def idle_state(messages: list[dict]) -> Idle | None:
 def default_service_file() -> Path:
     try:
         out = subprocess.run(["opencode", "debug", "paths", "state"],
-                             capture_output=True, text=True, check=True).stdout.strip()
+                             capture_output=True, text=True, check=True,
+                             timeout=10).stdout.strip()
     except (subprocess.SubprocessError, OSError) as exc:
         raise ServiceUnavailable(f"opencode service discovery failed: {exc}") from exc
     return Path(out) / "service.json"
@@ -105,7 +110,10 @@ class Client:
                 exc.close()
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise ServiceUnavailable(f"{self.service.url}: {exc}") from exc
-        obj = json.loads(raw or b"{}")
+        try:
+            obj = json.loads(raw or b"{}")
+        except ValueError as exc:
+            raise ServiceError(0, "invalid JSON", str(exc)) from exc
         if isinstance(obj, dict) and "data" in obj:
             return obj["data"]
         return obj

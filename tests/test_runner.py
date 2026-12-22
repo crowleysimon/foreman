@@ -74,6 +74,52 @@ class CoveringTestCommandTest(unittest.TestCase):
         self.assertIn("--tests", cmd)
         self.assertIn("AlarmEditScreenTest.testX", " ".join(cmd))
 
+    def test_covering_test_command_rejects_flag_injection(self):
+        repo = Path(tempfile.mkdtemp())
+        for bad in ("--rerun-tasks", "-Pfoo=bar", "-"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(Refusal):
+                    covering_test_command(repo, bad)
+
+    def test_covering_test_command_rejects_whitespace_and_control_chars(self):
+        repo = Path(tempfile.mkdtemp())
+        for bad in (
+            "FooTest --info",
+            "FooTest\tBar",
+            "FooTest\n--all",
+            "FooTest\rBar",
+            "FooTest\x00Bar",
+            "FooTest\x1b[31m",
+            "FooTest\x7fBar",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(Refusal):
+                    covering_test_command(repo, bad)
+
+    def test_prove_from_tree_rejects_malicious_foreman_test_marker(self):
+        repo = Path(tempfile.mkdtemp()) / "Clock"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "work")
+        git(repo, "config", "user.email", "t@t")
+        git(repo, "config", "user.name", "t")
+        (repo / "X.kt").write_text("one\n")
+        git(repo, "add", "X.kt")
+        git(repo, "commit", "-qm", "init")
+        (repo / "X.kt").write_text("two\n")
+        (repo / ".foreman-test").write_text("--info\n", encoding="utf-8")
+        called = False
+
+        def should_not_run(cmd, cwd):
+            nonlocal called
+            called = True
+            return Step(command=" ".join(cmd), exit_code=0, stdout="", stderr="",
+                        test_count=1, failures=0)
+
+        with self.assertRaises(Refusal):
+            prove_from_tree("Clock", "t", repo, should_not_run)
+        self.assertFalse(called)
+        self.assertEqual((repo / "X.kt").read_text(), "two\n")
+
 
 class ParseJunitReportsTest(unittest.TestCase):
     def test_single_report(self):

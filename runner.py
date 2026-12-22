@@ -247,7 +247,12 @@ def check_preconditions(repo: str, repo_path: Path) -> Preconditions:
     return Preconditions(clean_tree=True, branch=branch, repo_path=repo_path)
 
 
+_BAD_TEST_NAME_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
+
+
 def covering_test_command(repo_path: Path, test_name: str) -> list[str]:
+    if test_name.startswith("-") or _BAD_TEST_NAME_RE.search(test_name):
+        raise Refusal(f"invalid test name for --tests: {test_name!r}")
     return [str(Path(repo_path) / "gradlew"), ":app:testDebugUnitTest",
             "--tests", test_name]
 
@@ -435,17 +440,18 @@ def prove_from_tree(repo, task_id, repo_path, run, test_name="", scope=(),
     changed = tuple(_changed_files(repo_path)) if landed else ()
     production = tuple(f for f in changed if not _is_test_file(f))
 
+    test_cmd = covering_test_command(repo_path, named)
     if landed and production:
         subprocess.run(["git", "-C", str(repo_path), "checkout", "HEAD~1", "--",
                         *production], check=True)
-        red = run(covering_test_command(repo_path, named), repo_path)
+        red = run(test_cmd, repo_path)
         subprocess.run(["git", "-C", str(repo_path), "checkout", "HEAD", "--",
                         *production], check=True)
-        green = run(covering_test_command(repo_path, named), repo_path)
+        green = run(test_cmd, repo_path)
     else:
         # Nothing to revert: either a no-op, or a test-only change. One run,
         # and `verify` will refuse the proof rather than let it pass.
-        red = green = run(covering_test_command(repo_path, named), repo_path)
+        red = green = run(test_cmd, repo_path)
 
     status = subprocess.run(["git", "-C", str(repo_path), "status", "--porcelain"],
                             capture_output=True, text=True).stdout

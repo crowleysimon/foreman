@@ -44,6 +44,7 @@ adb access lives in `device.Device` exclusively; this module composes it.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import time
@@ -189,6 +190,20 @@ def select_ime(dev: Device) -> None:
             "TT9 cannot be selected -- check `ime list -s -a`")
 
 
+def verify_apk_sha256(apk: Path, expected: str = TT9_SHA256) -> None:
+    """Verify an APK's SHA-256 digest matches the pinned checksum."""
+    digest = hashlib.sha256()
+    with apk.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    want = expected.lower()
+    if actual != want:
+        raise DeviceError(
+            f"TT9 apk checksum mismatch for {apk}: expected {want}, got {actual}"
+        )
+
+
 def install_tt9(dev: Device, apk: Path = VENDOR_APK) -> None:
     """The vendored TT9, idempotently: a present install is left alone.
 
@@ -200,6 +215,7 @@ def install_tt9(dev: Device, apk: Path = VENDOR_APK) -> None:
         raise Refusal(f"TT9 apk missing: {apk}")
     if dev.installed(TT9_PKG):
         return
+    verify_apk_sha256(apk, TT9_SHA256)
     dev.install(apk)
 
 
