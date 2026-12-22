@@ -87,16 +87,28 @@ class AutolandReviewPermissionsTest(unittest.TestCase):
         self.assertEqual(out.status, "pass")
         self.assertEqual(len(client.sessions), 1)
         perms = next(iter(client.sessions.values()))["permissions"]
-        self.assertEqual(perms, appstate.read_only_permissions(repo_path))
+        self.assertEqual(
+            perms,
+            appstate.read_only_permissions(
+                repo_path,
+                extra_dirs=(autoland_review.REVIEWS_DIR, bundle),
+            ),
+        )
         self.assertNotIn(appstate.development_permission(), perms)
+        self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, perms)
         self.assertFalse(
-            any(r.get("action") == "shell" for r in perms),
+            any(r.get("action") == "shell" and r.get("effect") == "allow" for r in perms),
             f"autoland_review must not grant shell access: {perms}",
         )
         ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
         self.assertEqual(
             ext,
-            {str(repo_path / "*"), str(appstate.guidelines_path().parent / "*")},
+            {
+                str(repo_path / "*"),
+                str(appstate.guidelines_path().parent / "*"),
+                str(autoland_review.REVIEWS_DIR / "*"),
+                str(bundle / "*"),
+            },
         )
 
 

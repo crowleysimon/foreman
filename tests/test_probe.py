@@ -105,18 +105,49 @@ class ProbeTest(unittest.TestCase):
         p = self.start()
         session = self.fake.state.sessions[p.session_id]
         self.assertEqual(session["model"], MODEL)
-        self.assertEqual(session["create_permissions"],
-                         appstate.probe_permissions(self.dir / "Clock", self.out))
+        self.assertEqual(
+            session["create_permissions"],
+            appstate.probe_permissions(
+                self.dir / "Clock",
+                self.out,
+                adb_bin=appstate.ADB_DEFAULT,
+                serial="QIN25-1",
+                debug_pkg="com.crowleysimon.clock.debug",
+                allow_grant=False,
+            ),
+        )
 
     def test_the_permissions_scope_shell_to_walkctl_and_external_dirs_to_repo_and_walk_dir(self):
         app = self.dir / "Clock"
-        perms = probe.PROBE_PERMISSIONS(app, self.out)
-        self.assertEqual(perms, appstate.probe_permissions(app, self.out))
+        perms = probe.PROBE_PERMISSIONS(
+            app,
+            self.out,
+            adb_bin=appstate.ADB_DEFAULT,
+            serial="QIN25-1",
+            debug_pkg="com.crowleysimon.clock.debug",
+            allow_grant=False,
+        )
+        self.assertEqual(
+            perms,
+            appstate.probe_permissions(
+                app,
+                self.out,
+                adb_bin=appstate.ADB_DEFAULT,
+                serial="QIN25-1",
+                debug_pkg="com.crowleysimon.clock.debug",
+                allow_grant=False,
+            ),
+        )
         self.assertNotIn(appstate.development_permission(), perms)
-        shell_rules = [r for r in perms if r.get("action") == "shell"]
+        self.assertFalse(any(r.get("action") == "shell" and r.get("effect") == "deny" for r in perms))
+        shell_rules = [r for r in perms if r.get("action") == "shell" and r.get("effect") == "allow"]
         self.assertTrue(shell_rules)
         self.assertFalse(any(r.get("resource") == "*" for r in shell_rules))
-        self.assertTrue(all("walkctl.py" in r.get("resource", "") for r in shell_rules))
+        shell_res = {r.get("resource", "") for r in shell_rules}
+        self.assertTrue(any("walkctl.py" in res for res in shell_res))
+        self.assertIn(f"{appstate.ADB_DEFAULT} -s QIN25-1 shell logcat -d*", shell_res)
+        self.assertIn(f"{appstate.ADB_DEFAULT} -s QIN25-1 shell dumpsys *", shell_res)
+        self.assertFalse(any("pm grant" in res or "appops set" in res for res in shell_res))
         ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
         self.assertEqual(
             ext,
@@ -126,7 +157,7 @@ class ProbeTest(unittest.TestCase):
                 str(self.out / "*"),
             },
         )
-        actions = {r["action"] for r in perms}
+        actions = {r["action"] for r in perms if r.get("effect") == "allow"}
         self.assertTrue({"read", "glob", "grep"}.issubset(actions))
 
     def test_no_session_type_grants_the_whole_development_tree(self):

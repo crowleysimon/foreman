@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import tempfile
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -129,50 +130,84 @@ def _external_dir_rule(path: Path) -> dict:
     }
 
 
-def read_only_permissions(repo_path: Path) -> list[dict]:
-    """Scoped read-only repo inspection permissions.
+def _append_external_dirs(rules: list[dict], dirs: Sequence[Path]) -> None:
+    seen = {r["resource"] for r in rules if r.get("action") == "external_directory"}
+    for d in dirs:
+        if d is None:
+            continue
+        ext = _external_dir_rule(d)
+        if ext["resource"] not in seen:
+            rules.append(ext)
+            seen.add(ext["resource"])
 
-    Grants `read`, `glob`, `grep`, and `external_directory` for `repo_path`
-    and `guidelines_path().parent` without wildcard `shell: *` or
-    `~/Development/*`.
-    """
-    repo = Path(repo_path)
-    guide_dir = guidelines_path().parent
+
+def _base_inspection_rules(repo_path: Path, extra_dirs: Sequence[Path] = ()) -> list[dict]:
+    """Read-only repo inspection rules without any `shell` allow or deny rules."""
     rules = [
         {"action": "read", "resource": "*", "effect": "allow"},
         {"action": "glob", "resource": "*", "effect": "allow"},
         {"action": "grep", "resource": "*", "effect": "allow"},
-        _external_dir_rule(repo),
     ]
-    if guide_dir != repo:
-        rules.append(_external_dir_rule(guide_dir))
+    _append_external_dirs(rules, (repo_path, guidelines_path().parent, *extra_dirs))
     return rules
 
 
-def probe_permissions(repo_path: Path, walk_dir: Path | None = None) -> list[dict]:
-    """Read-only repo inspection plus scoped `walkctl.py` shell access."""
-    rules = read_only_permissions(repo_path)
-    seen_ext = {r["resource"] for r in rules if r["action"] == "external_directory"}
-    if walk_dir is not None:
-        ext = _external_dir_rule(walk_dir)
-        if ext["resource"] not in seen_ext:
-            rules.append(ext)
-            seen_ext.add(ext["resource"])
+def read_only_permissions(repo_path: Path, extra_dirs: Sequence[Path] = ()) -> list[dict]:
+    """Scoped read-only repo inspection permissions.
+
+    Grants `read`, `glob`, `grep`, and `external_directory` for `repo_path`,
+    `guidelines_path().parent`, and `extra_dirs`, and explicitly denies
+    `shell: *` as belt-and-braces against pre-allowed host environments.
+    """
+    rules = _base_inspection_rules(repo_path, extra_dirs=extra_dirs)
+    rules.append({"action": "shell", "resource": "*", "effect": "deny"})
+    return rules
+
+
+def probe_permissions(
+    repo_path: Path,
+    walk_dir: Path | None = None,
+    *,
+    adb_bin: str = "",
+    serial: str = "",
+    debug_pkg: str = "",
+    allow_grant: bool = False,
+) -> list[dict]:
+    """Read-only repo inspection plus scoped `walkctl.py` and `adb` shell access."""
+    rules = _base_inspection_rules(
+        repo_path,
+        extra_dirs=(walk_dir,) if walk_dir is not None else (),
+    )
     walkctl = FOREMAN_ROOT / "walkctl.py"
     rules.extend([
         {"action": "shell", "resource": f"python3 {walkctl} *", "effect": "allow"},
         {"action": "shell", "resource": "python3 walkctl.py *", "effect": "allow"},
     ])
+    target_serial = (serial or "").strip()
+    if target_serial:
+        adb = (adb_bin or "").strip() or ADB_DEFAULT
+        adb_prefix = f"{adb} -s {target_serial} shell"
+        rules.extend([
+            {"action": "shell", "resource": f"{adb_prefix} logcat -d*", "effect": "allow"},
+            {"action": "shell", "resource": f"{adb_prefix} dumpsys *", "effect": "allow"},
+        ])
+        pkg = (debug_pkg or "").strip()
+        if allow_grant and pkg:
+            rules.extend([
+                {"action": "shell", "resource": f"{adb_prefix} pm grant {pkg} *", "effect": "allow"},
+                {
+                    "action": "shell",
+                    "resource": f"{adb_prefix} appops set {pkg} MANAGE_EXTERNAL_STORAGE allow",
+                    "effect": "allow",
+                },
+            ])
     return rules
 
 
-def coding_permissions(worktree_path: Path) -> list[dict]:
+def coding_permissions(worktree_path: Path, extra_dirs: Sequence[Path] = ()) -> list[dict]:
     """Permissions for coding and repair sessions inside a managed worktree."""
-    wt = Path(worktree_path)
-    guide_dir = guidelines_path().parent
-    rules = [_external_dir_rule(wt)]
-    if guide_dir != wt:
-        rules.append(_external_dir_rule(guide_dir))
+    rules: list[dict] = []
+    _append_external_dirs(rules, (worktree_path, guidelines_path().parent, *extra_dirs))
     rules.append({"action": "shell", "resource": "*", "effect": "allow"})
     return rules
 

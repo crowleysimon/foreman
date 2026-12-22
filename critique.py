@@ -12,6 +12,7 @@ import dataclasses
 import json
 import shutil
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,9 +28,21 @@ CRITIQUE_DIR: Path = appstate.data_path("critiques")
 STATUSES = ("queued", "running", "parked", "done", "failed")
 
 
-def CRITIQUE_PERMISSIONS(app_path: Path) -> list[dict]:
+def CRITIQUE_PERMISSIONS(app_path: Path, extra_dirs: Sequence[Path] = ()) -> list[dict]:
     """Scoped read-only permissions for critique sessions."""
-    return appstate.read_only_permissions(app_path)
+    return appstate.read_only_permissions(app_path, extra_dirs=extra_dirs)
+
+
+def _effective_permissions(
+    app_path: Path, bundle_id: str, target_inbox: Path, permissions
+) -> list[dict]:
+    base = CRITIQUE_PERMISSIONS(app_path)
+    if permissions is None or permissions == base:
+        return appstate.read_only_permissions(
+            app_path,
+            extra_dirs=(target_inbox.parent, appstate.RUNS_DIR / bundle_id),
+        )
+    return permissions
 
 
 @dataclass(frozen=True)
@@ -183,7 +196,7 @@ def critique_brief(repo: str, app_path: Path, bundle_id: str, shots: list[str],
     return f"""You are reviewing the {repo} Android app for high-signal improvements.
 
 You may read:
-* the run bundle `runs/{bundle_id}/` in this repository (the screenshots below);
+* the run bundle `{appstate.RUNS_DIR / bundle_id}/` (the screenshots below);
 * the app's current source at {app_path};
 * the family contract at {_guidelines_path()} (read and obey it before proposing).
 
@@ -240,10 +253,11 @@ def start(repo: str, app_path: Path, bundle_id: str, shots: list[str],
                  model=model_label, model_tier=model_tier, origin=origin,
                  tried_free=tuple(tried_free or ()),
                  failover_count=int(failover_count or 0))
+    effective_perms = _effective_permissions(app_path, bundle_id, inbox_path(c), permissions)
     try:
         sid = client.create_session(appstate.FOREMAN_ROOT,
                                     f"foreman: critique {repo}",
-                                    model=model, permissions=permissions)
+                                    model=model, permissions=effective_perms)
     except ServiceError as exc:
         kind = model_pool.classify_error(str(exc))
         if model_tier == "free" and model_pool.is_failover_error(kind):
@@ -284,10 +298,11 @@ def restart_queued(c: Critique, app_path: Path, shots: list[str], routes: dict,
     import registry as registry_mod
 
     model_label = registry_mod.format_model(model) if isinstance(model, dict) else str(model or "")
+    effective_perms = _effective_permissions(app_path, c.bundle, inbox_path(c), permissions)
     try:
         sid = client.create_session(appstate.FOREMAN_ROOT,
                                     f"foreman: critique {c.repo}",
-                                    model=model, permissions=permissions)
+                                    model=model, permissions=effective_perms)
     except ServiceError as exc:
         kind = model_pool.classify_error(str(exc))
         if model_tier == "free" and model_pool.is_failover_error(kind):

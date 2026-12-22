@@ -287,12 +287,17 @@ def run_review(
             approve_significant=approve_significant, review_id=last_review_id,
         )
 
+    extra_dirs = (
+        (REVIEWS_DIR, Path(bundle_root))
+        if bundle_root is not None and str(bundle_root)
+        else (REVIEWS_DIR,)
+    )
     res = session_runner.run_blocking_session(
         client,
         directory=appstate.FOREMAN_ROOT,
         title=f"foreman: autoland-review {repo}",
         brief=_make_brief,
-        permissions=appstate.read_only_permissions(Path(repo_path)),
+        permissions=appstate.read_only_permissions(Path(repo_path), extra_dirs=extra_dirs),
         model=model,
         parse_fn=_parse,
         timeout_s=timeout_s,

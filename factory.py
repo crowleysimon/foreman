@@ -370,7 +370,7 @@ def _run_planner_json(
         directory=appstate.FOREMAN_ROOT,
         title=f"foreman: factory-plan {repo}",
         brief=brief,
-        permissions=appstate.read_only_permissions(Path(repo_path)),
+        permissions=appstate.read_only_permissions(Path(repo_path), extra_dirs=(FACTORY_DIR,)),
         model=model,
         out_path=out_path,
         parse_fn=_parse,

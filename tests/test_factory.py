@@ -178,9 +178,15 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(job.status, "done", job.note)
         self.assertEqual(len(client.sessions), 1)
         perms = next(iter(client.sessions.values()))["permissions"]
-        self.assertEqual(perms, appstate.read_only_permissions(app))
+        self.assertEqual(
+            perms,
+            appstate.read_only_permissions(app, extra_dirs=(factory.FACTORY_DIR,)),
+        )
         self.assertNotIn(appstate.development_permission(), perms)
-        self.assertFalse(any(r.get("action") == "shell" for r in perms))
+        self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, perms)
+        self.assertFalse(
+            any(r.get("action") == "shell" and r.get("effect") == "allow" for r in perms)
+        )
         plan_file = app / job.plan_path
         self.assertTrue(plan_file.is_file())
         content = plan_file.read_text(encoding="utf-8")

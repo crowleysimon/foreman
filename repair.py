@@ -255,8 +255,12 @@ def start(repo: str, app_path: Path, record, client, model,
           permissions=None) -> Repair:
     wt = ensure_worktree(repo, Path(app_path),
                          base_branch=getattr(record, "base", "") or "")
+    extra_dirs: tuple[Path, ...] = ()
+    bundle = getattr(record, "bundle", "") or ""
+    if getattr(record, "tier", "") == "emulator" and bundle:
+        extra_dirs = (appstate.RUNS_DIR / bundle,)
     effective_perms = (
-        appstate.coding_permissions(wt)
+        appstate.coding_permissions(wt, extra_dirs=extra_dirs)
         if permissions is None or permissions is REPAIR_PERMISSIONS
         else permissions
     )

@@ -259,7 +259,7 @@ def _run_reviewer_json(
         directory=appstate.FOREMAN_ROOT,
         title=f"foreman: critique-review {repo}",
         brief=brief,
-        permissions=appstate.read_only_permissions(Path(app_path)),
+        permissions=appstate.read_only_permissions(Path(app_path), extra_dirs=(out_path.parent,)),
         model=model,
         out_path=out_path,
         parse_fn=_parse,

@@ -114,9 +114,17 @@ class CritiqueReviewTest(unittest.TestCase):
         self.assertEqual(rec.kept_count, 1)
         self.assertEqual(rec.dropped_count, 1)
         self.assertEqual(client.models_seen, [rev_model])
-        self.assertEqual(client.permissions_seen, [appstate.read_only_permissions(self.app_path)])
+        self.assertEqual(
+            client.permissions_seen,
+            [appstate.read_only_permissions(
+                self.app_path, extra_dirs=(critique_review.CRITIQUE_REVIEWS_DIR,)
+            )],
+        )
         self.assertNotIn(appstate.development_permission(), client.permissions_seen[0])
-        self.assertFalse(any(r.get("action") == "shell" for r in client.permissions_seen[0]))
+        self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, client.permissions_seen[0])
+        self.assertFalse(
+            any(r.get("action") == "shell" and r.get("effect") == "allow" for r in client.permissions_seen[0])
+        )
         self.assertFalse(critique_review.needs_review(c.id))
 
         filtered = json.loads(critique.inbox_path(c).read_text(encoding="utf-8"))

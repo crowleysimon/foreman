@@ -53,9 +53,24 @@ def serial_for(app: str, registry, override: str = "") -> str:
     return ((entry.serial if entry is not None else "") or DEFAULT_SERIAL)
 
 
-def PROBE_PERMISSIONS(app_path: Path, walk_dir: Path | None = None) -> list[dict]:
-    """Read-only app inspection plus scoped `walkctl.py` shell access."""
-    return appstate.probe_permissions(app_path, walk_dir)
+def PROBE_PERMISSIONS(
+    app_path: Path,
+    walk_dir: Path | None = None,
+    *,
+    adb_bin: str = "",
+    serial: str = "",
+    debug_pkg: str = "",
+    allow_grant: bool = False,
+) -> list[dict]:
+    """Read-only app inspection plus scoped `walkctl.py` and `adb` shell access."""
+    return appstate.probe_permissions(
+        app_path,
+        walk_dir,
+        adb_bin=adb_bin,
+        serial=serial,
+        debug_pkg=debug_pkg,
+        allow_grant=allow_grant,
+    )
 
 
 @dataclass(frozen=True)
@@ -364,9 +379,19 @@ def start(app: str, serial: str, client, model, out_dir: Path,
               note="", question=None, started=_stamp(),
               bundle=Path(out_dir).name, build_sha=str(build_sha or ""),
               serial=str(serial or ""))
-    sid = client.create_session(appstate.FOREMAN_ROOT, f"foreman: probe {app}",
-                                model=model,
-                                permissions=appstate.probe_permissions(app_path, out_dir))
+    sid = client.create_session(
+        appstate.FOREMAN_ROOT,
+        f"foreman: probe {app}",
+        model=model,
+        permissions=appstate.probe_permissions(
+            app_path,
+            out_dir,
+            adb_bin=appstate.ADB_DEFAULT,
+            serial=serial,
+            debug_pkg=pkg,
+            allow_grant=False,
+        ),
+    )
     p = replace(p, session_id=sid)
     save(p)
     try:

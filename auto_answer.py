@@ -371,7 +371,7 @@ def _run_json_agent(
         directory=appstate.FOREMAN_ROOT,
         title=title,
         brief=brief,
-        permissions=appstate.read_only_permissions(Path(repo_path)),
+        permissions=appstate.read_only_permissions(Path(repo_path), extra_dirs=(AUTO_ANSWERS_DIR,)),
         model=model,
         out_path=out_path,
         parse_fn=_parse,

@@ -272,10 +272,17 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertEqual(len(c.sessions), 2)
         for sess in c.sessions.values():
             perms = sess["permissions"]
-            self.assertEqual(perms, appstate.read_only_permissions(self.repo_path))
+            self.assertEqual(
+                perms,
+                appstate.read_only_permissions(
+                    self.repo_path,
+                    extra_dirs=(auto_answer.AUTO_ANSWERS_DIR,),
+                ),
+            )
             self.assertNotIn(appstate.development_permission(), perms)
+            self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, perms)
             self.assertFalse(
-                any(r.get("action") == "shell" for r in perms),
+                any(r.get("action") == "shell" and r.get("effect") == "allow" for r in perms),
                 f"auto_answer must not grant shell access: {perms}",
             )
 

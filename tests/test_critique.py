@@ -57,24 +57,72 @@ class CritiqueTest(unittest.TestCase):
 
     def test_start_carries_the_measured_model_and_permissions(self):
         """The spike measured the model; permissions must be read-only and
-        scoped to the app repo and guidelines without wildcard shell or
-        ~/Development/*."""
-        c = self.start()
-        session = self.fake.state.sessions[c.session_id]
-        self.assertEqual(session["model"], MODEL)
-        perms = session["create_permissions"]
-        self.assertEqual(perms, critique.CRITIQUE_PERMISSIONS(Path("/tmp/Clock")))
-        self.assertEqual(perms, appstate.read_only_permissions(Path("/tmp/Clock")))
-        self.assertNotIn(appstate.development_permission(), perms)
-        self.assertFalse(
-            any(r.get("action") == "shell" for r in perms),
-            f"critique must not grant shell access: {perms}",
-        )
-        ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
-        self.assertIn(str(Path("/tmp/Clock") / "*"), ext)
-        self.assertIn(str(appstate.guidelines_path().parent / "*"), ext)
-        actions = {r["action"] for r in perms}
-        self.assertTrue({"read", "glob", "grep"}.issubset(actions))
+        scoped to the app repo, guidelines, inbox dir, and bundle dir with
+        explicit shell deny and without ~/Development/*."""
+        orig_runs = appstate.RUNS_DIR
+        appstate.RUNS_DIR = self.runs
+        try:
+            c = self.start()
+            session = self.fake.state.sessions[c.session_id]
+            self.assertEqual(session["model"], MODEL)
+            perms = session["create_permissions"]
+            expected = appstate.read_only_permissions(
+                Path("/tmp/Clock"),
+                extra_dirs=(critique.inbox_path(c).parent, appstate.RUNS_DIR / "run-1"),
+            )
+            self.assertEqual(perms, expected)
+            self.assertNotIn(appstate.development_permission(), perms)
+            self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, perms)
+            self.assertFalse(
+                any(r.get("action") == "shell" and r.get("effect") == "allow" for r in perms),
+                f"critique must not grant shell access: {perms}",
+            )
+            ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
+            self.assertIn(str(Path("/tmp/Clock") / "*"), ext)
+            self.assertIn(str(appstate.guidelines_path().parent / "*"), ext)
+            self.assertIn(str(critique.inbox_path(c).parent / "*"), ext)
+            self.assertIn(str((appstate.RUNS_DIR / "run-1") / "*"), ext)
+            actions = {r["action"] for r in perms if r.get("effect") == "allow"}
+            self.assertTrue({"read", "glob", "grep"}.issubset(actions))
+            brief = self.fake.prompts(c.session_id)[0]
+            self.assertIn(str(appstate.RUNS_DIR / "run-1"), brief)
+        finally:
+            appstate.RUNS_DIR = orig_runs
+
+    def test_restart_queued_scopes_out_of_tree_inbox_and_bundle_dirs(self):
+        orig_runs = appstate.RUNS_DIR
+        appstate.RUNS_DIR = self.runs
+        try:
+            queued = critique.Critique(
+                id="Clock-queued-1",
+                repo="Clock",
+                session_id="",
+                status="queued",
+                note="",
+                question=None,
+                started="2026-12-22T00:00:00Z",
+                bundle="run-1",
+            )
+            critique.save(queued)
+            restarted = critique.restart_queued(
+                queued,
+                Path("/tmp/Clock"),
+                ["0001-home.png"],
+                {"Home": 1},
+                self.client,
+                MODEL,
+                critique.CRITIQUE_PERMISSIONS(Path("/tmp/Clock")),
+            )
+            perms = self.fake.state.sessions[restarted.session_id]["create_permissions"]
+            expected = appstate.read_only_permissions(
+                Path("/tmp/Clock"),
+                extra_dirs=(critique.inbox_path(restarted).parent, appstate.RUNS_DIR / "run-1"),
+            )
+            self.assertEqual(perms, expected)
+            self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, perms)
+            self.assertIn(str(appstate.RUNS_DIR / "run-1"), self.fake.prompts(restarted.session_id)[0])
+        finally:
+            appstate.RUNS_DIR = orig_runs
 
     def test_the_brief_lists_recent_denials(self):
         """Constraint 8's loop: what the human rejected must reach the next

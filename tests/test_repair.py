@@ -106,6 +106,38 @@ class RepairTest(unittest.TestCase):
         self.assertNotIn(appstate.development_permission(),
                          session["create_permissions"])
 
+    def test_start_tier3_emulator_adds_bundle_dir_to_permissions(self):
+        orig_runs = appstate.RUNS_DIR
+        appstate.RUNS_DIR = self.dir / "runs"
+        try:
+            bdir = appstate.RUNS_DIR / "autoland-Clock-1"
+            bdir.mkdir(parents=True)
+            rec = Landing(
+                id="Clock-20261222T000000000000Z",
+                repo="Clock",
+                base="main",
+                from_branch="foreman/work",
+                pre="deadbeef",
+                post="",
+                commits=({"sha": "aaa111", "subject": "fix: keypad", "when": "2026-12-22T00:00:00Z"},),
+                status="failed",
+                note="emulator: contract check failed",
+                gate=None,
+                started="2026-12-22T00:00:00Z",
+                finished="2026-12-22T00:01:00Z",
+                tier="emulator",
+                bundle="autoland-Clock-1",
+                findings=({"rule_id": "no-crash-or-anr", "shot": "0001-home.png", "measured": "crash", "expected": "none"},),
+            )
+            r = self.start(rec)
+            wt = runner.worktree_path("Clock")
+            perms = self.fake.state.sessions[r.session_id]["create_permissions"]
+            self.assertEqual(perms, appstate.coding_permissions(wt, extra_dirs=(bdir,)))
+            ext = {rule["resource"] for rule in perms if rule.get("action") == "external_directory"}
+            self.assertIn(str(bdir / "*"), ext)
+        finally:
+            appstate.RUNS_DIR = orig_runs
+
     def test_a_conflict_brief_names_the_merge_to_make(self):
         rec = a_failed_landing(note="merge conflict; resolve by hand",
                                gate=None)

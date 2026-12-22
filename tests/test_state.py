@@ -202,3 +202,92 @@ class FileLockTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(max_inside, 1)
         self.assertTrue((self.tmp / ".locks" / "shared-test.lock").is_file())
+
+
+class PermissionsTest(unittest.TestCase):
+    def test_read_only_permissions_denies_shell_and_deduplicates_extra_dirs(self):
+        repo = Path("/tmp/repo")
+        guide_dir = appstate.guidelines_path().parent
+        out_dir = Path("/tmp/data/out")
+        perms = appstate.read_only_permissions(
+            repo,
+            extra_dirs=(out_dir, out_dir, repo, guide_dir),
+        )
+        self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, perms)
+        self.assertFalse(
+            any(r.get("action") == "shell" and r.get("effect") == "allow" for r in perms),
+            f"read_only_permissions must not allow shell: {perms}",
+        )
+        ext_list = [r["resource"] for r in perms if r.get("action") == "external_directory"]
+        self.assertEqual(len(ext_list), len(set(ext_list)), f"duplicate external_directory: {ext_list}")
+        self.assertEqual(
+            set(ext_list),
+            {str(repo / "*"), str(guide_dir / "*"), str(out_dir / "*")},
+        )
+        actions = {r["action"] for r in perms if r.get("effect") == "allow"}
+        self.assertTrue({"read", "glob", "grep"}.issubset(actions))
+
+    def test_coding_permissions_deduplicates_extra_dirs(self):
+        wt = Path("/tmp/wt")
+        guide_dir = appstate.guidelines_path().parent
+        bdir = Path("/tmp/data/runs/autoland-1")
+        perms = appstate.coding_permissions(wt, extra_dirs=(bdir, bdir, wt, guide_dir))
+        ext_list = [r["resource"] for r in perms if r.get("action") == "external_directory"]
+        self.assertEqual(len(ext_list), len(set(ext_list)), f"duplicate external_directory: {ext_list}")
+        self.assertEqual(
+            set(ext_list),
+            {str(wt / "*"), str(guide_dir / "*"), str(bdir / "*")},
+        )
+        self.assertIn({"action": "shell", "resource": "*", "effect": "allow"}, perms)
+
+    def test_probe_permissions_omits_shell_deny_and_scopes_adb_and_grants(self):
+        repo = Path("/tmp/repo")
+        walk = Path("/tmp/data/runs/walk-1")
+
+        # 1-/2-arg backward compatibility: no serial -> no adb rules, no shell deny
+        base = appstate.probe_permissions(repo)
+        with_walk = appstate.probe_permissions(repo, walk)
+        self.assertFalse(
+            any(r.get("action") == "shell" and r.get("effect") == "deny" for r in base),
+            f"probe_permissions must not include shell deny: {base}",
+        )
+        self.assertFalse(
+            any("adb" in r.get("resource", "") for r in with_walk if r.get("action") == "shell")
+        )
+        walkctl_rules = [r for r in with_walk if r.get("action") == "shell" and "walkctl.py" in r.get("resource", "")]
+        self.assertTrue(walkctl_rules)
+
+        # serial provided, adb_bin blank -> falls back to appstate.ADB_DEFAULT, allow_grant=False
+        diag = appstate.probe_permissions(
+            repo, walk, serial="emulator-5554", debug_pkg="com.ex.app.debug", allow_grant=False,
+        )
+        shell_allow = {r["resource"] for r in diag if r.get("action") == "shell" and r.get("effect") == "allow"}
+        self.assertIn(f"{appstate.ADB_DEFAULT} -s emulator-5554 shell logcat -d*", shell_allow)
+        self.assertIn(f"{appstate.ADB_DEFAULT} -s emulator-5554 shell dumpsys *", shell_allow)
+        self.assertFalse(any("pm grant" in res or "appops set" in res for res in shell_allow))
+        self.assertFalse(any(r.get("action") == "shell" and r.get("effect") == "deny" for r in diag))
+
+        # allow_grant=True with debug_pkg -> adds pm grant and appops set
+        granted = appstate.probe_permissions(
+            repo,
+            walk,
+            adb_bin="/opt/android/adb",
+            serial="emulator-5554",
+            debug_pkg="com.ex.app.debug",
+            allow_grant=True,
+        )
+        granted_allow = {r["resource"] for r in granted if r.get("action") == "shell" and r.get("effect") == "allow"}
+        self.assertIn("/opt/android/adb -s emulator-5554 shell logcat -d*", granted_allow)
+        self.assertIn("/opt/android/adb -s emulator-5554 shell dumpsys *", granted_allow)
+        self.assertIn("/opt/android/adb -s emulator-5554 shell pm grant com.ex.app.debug *", granted_allow)
+        self.assertIn(
+            "/opt/android/adb -s emulator-5554 shell appops set com.ex.app.debug MANAGE_EXTERNAL_STORAGE allow",
+            granted_allow,
+        )
+
+        # allow_grant=True without debug_pkg -> omits pm grant / appops set
+        no_pkg = appstate.probe_permissions(
+            repo, walk, adb_bin="/opt/android/adb", serial="emulator-5554", debug_pkg="", allow_grant=True,
+        )
+        no_pkg_allow = {r["resource"] for r in no_pkg if r.get("action") == "shell" and r.get("effect") == "allow"}
+        self.assertFalse(any("pm grant" in res or "appops set" in res for res in no_pkg_allow))

@@ -983,15 +983,27 @@ class EmuGateTest(unittest.TestCase):
         self.assertEqual(len(client.sessions), 1)
         perms = next(iter(client.sessions.values()))["permissions"]
         walk_dir = self.tmp / out.bundle
-        self.assertEqual(perms, appstate.probe_permissions(self.repo_path, walk_dir))
+        expected = appstate.probe_permissions(
+            self.repo_path,
+            walk_dir,
+            adb_bin=appstate.ADB_DEFAULT,
+            serial=emulator.EMU_SERIAL,
+            debug_pkg="com.crowleysimon.files.debug",
+            allow_grant=False,
+        )
+        self.assertEqual(perms, expected)
         self.assertNotIn(appstate.development_permission(), perms)
-        shell_rules = [r for r in perms if r.get("action") == "shell"]
+        self.assertFalse(any(r.get("action") == "shell" and r.get("effect") == "deny" for r in perms))
+        shell_rules = [r for r in perms if r.get("action") == "shell" and r.get("effect") == "allow"]
         self.assertTrue(shell_rules)
         self.assertFalse(
             any(r.get("resource") == "*" for r in shell_rules),
             f"emu_gate must not grant wildcard shell: {perms}",
         )
-        self.assertTrue(all("walkctl.py" in r.get("resource", "") for r in shell_rules))
+        shell_res = {r.get("resource", "") for r in shell_rules}
+        self.assertIn(f"{appstate.ADB_DEFAULT} -s {emulator.EMU_SERIAL} shell logcat -d*", shell_res)
+        self.assertIn(f"{appstate.ADB_DEFAULT} -s {emulator.EMU_SERIAL} shell dumpsys *", shell_res)
+        self.assertFalse(any("pm grant" in r or "appops set" in r for r in shell_res))
         ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
         self.assertEqual(
             ext,
@@ -1000,6 +1012,49 @@ class EmuGateTest(unittest.TestCase):
                 str(appstate.guidelines_path().parent / "*"),
                 str(walk_dir / "*"),
             },
+        )
+
+    def test_run_emu_gate_allows_grant_rules_only_when_ungranted_first(self):
+        import appstate
+
+        dev = _FakeDevice()
+        client = _FakeClient()
+        out = emu_gate.run_emu_gate(
+            "Files",
+            self.repo_path,
+            "com.crowleysimon.files",
+            client,
+            None,
+            self._ok_gradle,
+            commits=[{"sha": "111", "subject": "feat: permission"}],
+            task_summaries=[],
+            files_changed=["app/src/main/AndroidManifest.xml"],
+            runs_dir=self.tmp,
+            connect_fn=lambda s: dev,
+            sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+            poll_interval_s=0.01,
+            timeout_s=0.03,
+        )
+        self.assertEqual(len(client.sessions), 1)
+        perms = next(iter(client.sessions.values()))["permissions"]
+        walk_dir = self.tmp / out.bundle
+        expected = appstate.probe_permissions(
+            self.repo_path,
+            walk_dir,
+            adb_bin=appstate.ADB_DEFAULT,
+            serial=emulator.EMU_SERIAL,
+            debug_pkg="com.crowleysimon.files.debug",
+            allow_grant=True,
+        )
+        self.assertEqual(perms, expected)
+        shell_res = {r.get("resource", "") for r in perms if r.get("action") == "shell" and r.get("effect") == "allow"}
+        self.assertIn(
+            f"{appstate.ADB_DEFAULT} -s {emulator.EMU_SERIAL} shell pm grant com.crowleysimon.files.debug *",
+            shell_res,
+        )
+        self.assertIn(
+            f"{appstate.ADB_DEFAULT} -s {emulator.EMU_SERIAL} shell appops set com.crowleysimon.files.debug MANAGE_EXTERNAL_STORAGE allow",
+            shell_res,
         )
 
 
