@@ -10,9 +10,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import batch
 import factory
+import landing
 import plans
 import registry
+import repair
 import state as sweep_state
 from opencode_client import ServiceError
 from sweepbridge import load_queue
@@ -86,6 +89,12 @@ class FactoryTest(unittest.TestCase):
         sweep_state.QUEUE_DIR = self.tmp / "queues"
         self._pdir = plans.STATE_DIR
         plans.STATE_DIR = self.tmp / "plans_state"
+        self._bdir = batch.BATCH_DIR
+        batch.BATCH_DIR = self.tmp / "batches"
+        self._rdir = repair.REPAIR_DIR
+        repair.REPAIR_DIR = self.tmp / "repairs"
+        self._ldir = landing.LANDINGS_DIR
+        landing.LANDINGS_DIR = self.tmp / "landings"
         registry.CONFIG_PATH.write_text(json.dumps({"apps": {}}), encoding="utf-8")
 
     def tearDown(self):
@@ -93,6 +102,9 @@ class FactoryTest(unittest.TestCase):
         factory.FACTORY_DIR = self._fdir
         sweep_state.QUEUE_DIR = self._qdir
         plans.STATE_DIR = self._pdir
+        batch.BATCH_DIR = self._bdir
+        repair.REPAIR_DIR = self._rdir
+        landing.LANDINGS_DIR = self._ldir
 
     def _make_scaffold_app(self, name: str, pkg: str) -> Path:
         root = self.dev / name
@@ -255,6 +267,222 @@ class FactoryTest(unittest.TestCase):
             "",
         )
         self.assertEqual(len(job.queued_tasks), 1)
+        runner.cleanup_worktree("Clock", app)
+
+    def test_plan_feature_refuses_active_batch_repair_and_landing(self):
+        app = self._init_git_app("Clock", "com.crowleysimon.clock")
+        plan_json = {
+            "slug": "active-check",
+            "title": "Active Check",
+            "tasks": [{"title": "T", "summary": "s", "files": [], "detail": "d"}],
+        }
+
+        # Live batch entry in each active state refuses before planner starts
+        for state in ("starting", "running", "parked", "proving"):
+            b = batch.Batch(
+                id=f"Clock-{state}",
+                repo="Clock",
+                started="2026-12-22T00:00:00Z",
+                entries=(batch.Entry(
+                    task_id="t1", repo="Clock", status=state, note="", proof=None,
+                ),),
+                gate=None,
+            )
+            batch.save(b)
+            client = _FakePlannerClient([plan_json])
+            job = factory.plan_feature(
+                "Clock", app, "Add feature", client, None, poll_interval_s=0.01,
+            )
+            self.assertEqual(job.status, "failed", state)
+            self.assertIn("batch", job.note.lower())
+            self.assertEqual(client.sessions, {})
+            (batch.BATCH_DIR / f"{b.id}.json").unlink()
+
+        # Active repair refuses before planner starts
+        rep = repair.Repair(
+            id="Clock-rep-1", repo="Clock", session_id="s1", status="running",
+            note="", question=None, started="2026-12-22T00:00:00Z", landing="l1",
+        )
+        repair.save(rep)
+        client_rep = _FakePlannerClient([plan_json])
+        job_rep = factory.plan_feature(
+            "Clock", app, "Add feature", client_rep, None, poll_interval_s=0.01,
+        )
+        self.assertEqual(job_rep.status, "failed")
+        self.assertIn("repair", job_rep.note.lower())
+        self.assertEqual(client_rep.sessions, {})
+        (repair.REPAIR_DIR / f"{rep.id}.json").unlink()
+
+        # Active landing refuses before planner starts
+        rec = landing.new_record(
+            "Clock", "main", "foreman/work", "aaa", (), mode="auto",
+        )
+        client_land = _FakePlannerClient([plan_json])
+        job_land = factory.plan_feature(
+            "Clock", app, "Add feature", client_land, None, poll_interval_s=0.01,
+        )
+        self.assertEqual(job_land.status, "failed")
+        self.assertIn("landing", job_land.note.lower())
+        self.assertEqual(client_land.sessions, {})
+        (landing.LANDINGS_DIR / f"{rec.id}.json").unlink()
+
+        # Race window: batch becomes active while planner session runs
+        class _StartingMidRunClient(_FakePlannerClient):
+            def prompt(self, sid, text):
+                batch.save(batch.Batch(
+                    id="Clock-race",
+                    repo="Clock",
+                    started="2026-12-22T00:00:00Z",
+                    entries=(batch.Entry(
+                        task_id="t1", repo="Clock", status="starting",
+                        note="", proof=None,
+                    ),),
+                    gate=None,
+                ))
+                super().prompt(sid, text)
+
+        import runner
+        job_race = factory.plan_feature(
+            "Clock", app, "Add feature", _StartingMidRunClient([plan_json]),
+            None, poll_interval_s=0.01,
+        )
+        self.assertEqual(job_race.status, "failed")
+        self.assertIn("batch", job_race.note.lower())
+        self.assertFalse(runner.worktree_path("Clock").exists())
+
+    def test_plan_feature_refuses_dirty_managed_worktree(self):
+        import runner
+        app = self._init_git_app("Clock", "com.crowleysimon.clock")
+        wt = runner.ensure_worktree("Clock", app)
+        (wt / "PLAN.md").write_text("active session wip\n", encoding="utf-8")
+        plan_json = {
+            "slug": "dirty-wt",
+            "title": "Dirty WT",
+            "tasks": [{"title": "T", "summary": "s", "files": [], "detail": "d"}],
+        }
+        client = _FakePlannerClient([plan_json])
+        job = factory.plan_feature(
+            "Clock", app, "Add feature", client, None, poll_interval_s=0.01,
+        )
+        self.assertEqual(job.status, "failed")
+        self.assertIn("clean", job.note.lower())
+        self.assertEqual((wt / "PLAN.md").read_text(encoding="utf-8"), "active session wip\n")
+        plans_dir = wt / "docs" / "plans"
+        self.assertFalse(plans_dir.exists() and any(plans_dir.iterdir()))
+        runner.cleanup_worktree("Clock", app)
+
+    def test_plan_feature_fails_and_cleans_up_on_git_status_error(self):
+        from unittest.mock import patch
+        import runner
+        app = self._init_git_app("Clock", "com.crowleysimon.clock")
+        plan_json = {
+            "slug": "status-err",
+            "title": "Status Err",
+            "tasks": [{"title": "T", "summary": "s", "files": [], "detail": "d"}],
+        }
+        real_run = subprocess.run
+
+        def fake_run(cmd, *args, **kwargs):
+            if (isinstance(cmd, list) and "status" in cmd and "--porcelain" in cmd
+                    and "--" in cmd):
+                return subprocess.CompletedProcess(
+                    cmd, 128, stdout="", stderr="fatal: index corrupt"
+                )
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(factory.subprocess, "run", side_effect=fake_run):
+            job = factory.plan_feature(
+                "Clock", app, "Add feature", _FakePlannerClient([plan_json]),
+                None, poll_interval_s=0.01,
+            )
+        self.assertEqual(job.status, "failed")
+        self.assertIn("status", job.note.lower())
+        wt = runner.worktree_path("Clock")
+        st = real_run(["git", "-C", str(wt), "status", "--porcelain"],
+                      capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(st, "")
+        runner.cleanup_worktree("Clock", app)
+
+    def test_plan_feature_commit_failure_unstages_and_cleans_or_restores_plan_file(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        import runner
+        app = self._init_git_app("Clock", "com.crowleysimon.clock")
+        wt = runner.ensure_worktree("Clock", app)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        real_run = subprocess.run
+
+        # 1) Newly created file: commit raises CalledProcessError -> unstage + unlink
+        new_slug = "new-commit-fail"
+        new_rel = f"docs/plans/{today}-{new_slug}.md"
+        plan_new = {
+            "slug": new_slug,
+            "title": "New Fail",
+            "tasks": [{"title": "T", "summary": "s", "files": [], "detail": "d"}],
+        }
+
+        def fail_commit_cpe(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "commit" in cmd:
+                raise subprocess.CalledProcessError(1, cmd, stderr="hook failed")
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(factory.subprocess, "run", side_effect=fail_commit_cpe):
+            job_new = factory.plan_feature(
+                "Clock", app, "Add new", _FakePlannerClient([plan_new]),
+                None, poll_interval_s=0.01,
+            )
+        self.assertEqual(job_new.status, "failed")
+        self.assertFalse((wt / new_rel).exists())
+        self.assertEqual(
+            real_run(["git", "-C", str(wt), "status", "--porcelain"],
+                     capture_output=True, text=True, check=True).stdout.strip(),
+            "",
+        )
+        self.assertEqual(
+            real_run(["git", "-C", str(wt), "diff", "--cached", "--name-only"],
+                     capture_output=True, text=True, check=True).stdout.strip(),
+            "",
+        )
+
+        # 2) Pre-existing committed file: commit raises TimeoutExpired -> unstage + restore
+        old_slug = "existing-commit-fail"
+        old_rel = f"docs/plans/{today}-{old_slug}.md"
+        old_abs = wt / old_rel
+        old_abs.parent.mkdir(parents=True, exist_ok=True)
+        original_text = "# Original Plan\n\nKeep me.\n"
+        old_abs.write_text(original_text, encoding="utf-8")
+        real_run(["git", "-C", str(wt), "add", "--", old_rel], check=True)
+        real_run(["git", "-C", str(wt), "commit", "-qm", "docs: seed plan"], check=True)
+
+        plan_old = {
+            "slug": old_slug,
+            "title": "Overwrite Fail",
+            "tasks": [{"title": "T2", "summary": "s", "files": [], "detail": "d"}],
+        }
+
+        def fail_commit_timeout(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "commit" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 30)
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(factory.subprocess, "run", side_effect=fail_commit_timeout):
+            job_old = factory.plan_feature(
+                "Clock", app, "Update old", _FakePlannerClient([plan_old]),
+                None, poll_interval_s=0.01,
+            )
+        self.assertEqual(job_old.status, "failed")
+        self.assertTrue(old_abs.is_file())
+        self.assertEqual(old_abs.read_text(encoding="utf-8"), original_text)
+        self.assertEqual(
+            real_run(["git", "-C", str(wt), "status", "--porcelain"],
+                     capture_output=True, text=True, check=True).stdout.strip(),
+            "",
+        )
+        self.assertEqual(
+            real_run(["git", "-C", str(wt), "diff", "--cached", "--name-only"],
+                     capture_output=True, text=True, check=True).stdout.strip(),
+            "",
+        )
         runner.cleanup_worktree("Clock", app)
 
 

@@ -997,6 +997,8 @@ def _auto_land_tick(c) -> int:
             repair.start(r_repo, r_path, r_latest, c, reg.model,
                          repair.REPAIR_PERMISSIONS)
             done += 1
+        except Refusal as exc:
+            print(f"foreman: cannot start repair for {r_repo}: {exc}")
         except (opencode_client.ServiceError,
                 opencode_client.ServiceUnavailable, OSError, ValueError):
             pass

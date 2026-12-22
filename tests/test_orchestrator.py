@@ -407,6 +407,67 @@ class OrchestratorTest(unittest.TestCase):
             batch_mod.BATCH_DIR = orig_bdir
             sweep_state.QUEUE_DIR = orig_qdir
 
+    def test_auto_land_tick_catches_refusal_from_repair_start(self):
+        import contextlib
+        import io
+        import landing
+        import repair
+        from runner import Refusal
+
+        orig_ldir = landing.LANDINGS_DIR
+        orig_rdir = repair.REPAIR_DIR
+        landing.LANDINGS_DIR = self.tmp / "landings"
+        repair.REPAIR_DIR = self.tmp / "repairs"
+        registry.CONFIG_PATH.write_text(json.dumps({
+            "max_concurrent": 1,
+            "model": "p/m",
+            "apps": {
+                "Clock": {
+                    "path": str(self.app_dir),
+                    "package": "com.crowleysimon.clock",
+                    "auto_land": True,
+                },
+            },
+            "autopilot": {"enabled": False},
+        }), encoding="utf-8")
+        try:
+            rec = landing.Landing(
+                id="Clock-20261222T000000000000Z",
+                repo="Clock",
+                base="main",
+                from_branch="foreman/work",
+                pre="aaa1111",
+                post="",
+                commits=({"sha": "bbb2222", "subject": "fix: x", "when": ""},),
+                status="failed",
+                note="gate: exit 1",
+                gate={"runs": []},
+                started="2026-12-22T00:00:00Z",
+                finished="2026-12-22T00:01:00Z",
+                mode="auto",
+                tier="gate",
+                lineage_id="lin-1",
+                work_tip="bbb2222",
+            )
+            landing.save(rec)
+            buf = io.StringIO()
+            with patch.object(landing, "preconditions",
+                              return_value=("main", "foreman/work", list(rec.commits))), \
+                    patch.object(landing, "active_pending_commits",
+                                 return_value=list(rec.commits)), \
+                    patch.object(landing, "ref_sha", return_value="bbb2222"), \
+                    patch.object(repair, "start",
+                                 side_effect=Refusal("Clock: worktree locked")), \
+                    contextlib.redirect_stdout(buf):
+                done = orchestrator._auto_land_tick(object())
+            self.assertEqual(done, 0)
+            self.assertNotIn("Clock", orchestrator._REPAIR_STARTING)
+            self.assertIn("Clock", buf.getvalue())
+            self.assertIn("worktree locked", buf.getvalue())
+        finally:
+            landing.LANDINGS_DIR = orig_ldir
+            repair.REPAIR_DIR = orig_rdir
+
 
 class LatestBundleSelectionTest(unittest.TestCase):
     def setUp(self):

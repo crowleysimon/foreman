@@ -21,16 +21,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import appstate
+import batch as batch_mod
 import dispatch
 import feature_map
 import fixqueue
+import landing
 import plans
 import registry as registry_mod
+import repair
 from critique import CRITIQUE_PERMISSIONS
-from runner import GIT_TIMEOUT_S, ensure_worktree
+from runner import GIT_TIMEOUT_S, Refusal, ensure_worktree
 import session_runner
 import usage
 from sweepbridge import Evidence, Finding, RepoLock
+
+_LIVE_ENTRY_STATES = ("starting", "running", "parked", "proving")
 
 FACTORY_DIR: Path = appstate.data_path("factory_runs")
 GUIDELINES_PATH: Path = appstate.guidelines_path()
@@ -386,6 +391,53 @@ def _run_planner_json(
     return None, res.error_note or "planner output missing or corrupt"
 
 
+def _active_worktree_reason(repo: str) -> str:
+    """Return a reason if a live batch, repair, or landing holds `repo`'s worktree."""
+    for bid in batch_mod.list_batches():
+        try:
+            b = batch_mod.load(bid)
+        except (ValueError, OSError):
+            continue
+        if b.repo == repo and any(e.status in _LIVE_ENTRY_STATES for e in b.entries):
+            return f"active batch {b.id}"
+    rep = repair.active_for(repo)
+    if rep is not None:
+        return f"active repair {rep.id}"
+    for lid in landing.list_landings():
+        try:
+            rec = landing.load(lid)
+        except (ValueError, OSError):
+            continue
+        if rec.repo == repo and rec.status == "running":
+            return f"active landing {rec.id}"
+    return ""
+
+
+def _rollback_plan_file(
+    target_root: Path, rel_plan: str, abs_plan: Path, *, existed: bool
+) -> None:
+    try:
+        subprocess.run(
+            ["git", "-C", str(target_root), "reset", "-q", "HEAD", "--", rel_plan],
+            capture_output=True, timeout=GIT_TIMEOUT_S,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if existed:
+        try:
+            subprocess.run(
+                ["git", "-C", str(target_root), "checkout", "-q", "--", rel_plan],
+                capture_output=True, timeout=GIT_TIMEOUT_S,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    else:
+        try:
+            abs_plan.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def plan_feature(
     repo: str,
     repo_path: Path,
@@ -425,6 +477,9 @@ def plan_feature(
         repo_path = Path(repo_path)
         is_git = (repo_path / ".git").exists()
         if is_git:
+            busy_reason = _active_worktree_reason(repo)
+            if busy_reason:
+                return _fail(f"{repo}: cannot plan during {busy_reason}")
             st = subprocess.run(
                 ["git", "-C", str(repo_path), "status", "--porcelain"],
                 capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
@@ -456,8 +511,29 @@ def plan_feature(
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         rel_plan = f"docs/plans/{today}-{slug}.md"
-        target_root = ensure_worktree(repo, repo_path) if is_git else repo_path
+        if is_git:
+            busy_reason = _active_worktree_reason(repo)
+            if busy_reason:
+                return _fail(f"{repo}: cannot write plan during {busy_reason}")
+            try:
+                target_root = ensure_worktree(repo, repo_path)
+            except Refusal as exc:
+                return _fail(str(exc))
+            wt_st = subprocess.run(
+                ["git", "-C", str(target_root), "status", "--porcelain"],
+                capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+            )
+            if wt_st.returncode != 0:
+                return _fail(f"{repo}: worktree git status failed: {wt_st.stderr.strip()}")
+            if wt_st.stdout.strip():
+                return _fail(
+                    f"{repo}: worktree is not clean "
+                    f"({len(wt_st.stdout.strip().splitlines())} change(s))"
+                )
+        else:
+            target_root = repo_path
         abs_plan = target_root / rel_plan
+        existed = abs_plan.exists()
         abs_plan.parent.mkdir(parents=True, exist_ok=True)
         program_design = data.get("program_design") if isinstance(data.get("program_design"), dict) else None
         abs_plan.write_text(
@@ -470,6 +546,12 @@ def plan_feature(
                     ["git", "-C", str(target_root), "status", "--porcelain", "--", rel_plan],
                     capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
                 )
+                if st_plan.returncode != 0:
+                    _rollback_plan_file(target_root, rel_plan, abs_plan, existed=existed)
+                    return _fail(
+                        f"{repo}: git status failed for {rel_plan}: "
+                        f"{st_plan.stderr.strip()}"
+                    )
                 if st_plan.stdout.strip():
                     subprocess.run(
                         ["git", "-C", str(target_root), "add", "--", rel_plan],
@@ -480,12 +562,9 @@ def plan_feature(
                          f"docs: add plan {slug}", "--", rel_plan],
                         check=True, timeout=GIT_TIMEOUT_S,
                     )
-            except Exception:
-                try:
-                    abs_plan.unlink()
-                except FileNotFoundError:
-                    pass
-                raise
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                _rollback_plan_file(target_root, rel_plan, abs_plan, existed=existed)
+                return _fail(f"{repo}: failed to commit {rel_plan}: {exc}")
         plans.invalidate_cache()
 
         queued_ids: list[str] = []
