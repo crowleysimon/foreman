@@ -68,6 +68,7 @@ class FactoryJob:
     plan_path: str = ""
     queued_tasks: tuple[str, ...] = ()
     note: str = ""
+    error: str = ""
     started: str = ""
     finished: str = ""
 
@@ -99,7 +100,7 @@ def list_jobs() -> list[FactoryJob]:
         return []
     out: list[FactoryJob] = []
     for p in sorted(FACTORY_DIR.glob("[!.]*.json"), reverse=True):
-        if p.stem.endswith("-plan"):
+        if p.stem.endswith(("-plan", "-session")):
             continue
         try:
             out.append(load_job(p.stem))
@@ -107,6 +108,31 @@ def list_jobs() -> list[FactoryJob]:
             continue
     out.sort(key=lambda j: (j.started or "", j.id or ""), reverse=True)
     return out
+
+
+def reconcile_interrupted() -> int:
+    """Mark stranded `running` factory jobs as failed after a server restart."""
+    if not FACTORY_DIR.is_dir():
+        return 0
+    repaired = 0
+    for p in sorted(FACTORY_DIR.glob("[!.]*.json")):
+        if p.stem.endswith(("-plan", "-session")):
+            continue
+        try:
+            job = load_job(p.stem)
+        except (ValueError, OSError):
+            continue
+        if job.status != "running":
+            continue
+        save_job(replace(
+            job,
+            status="failed",
+            note="interrupted by server restart",
+            error="interrupted by server restart",
+            finished=_stamp(),
+        ))
+        repaired += 1
+    return repaired
 
 
 def discover_unregistered(reg, dev_root: Path | None = None) -> list[dict]:

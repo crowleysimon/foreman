@@ -73,6 +73,30 @@ class GateTest(unittest.TestCase):
         self.assertFalse(g.passed)
         self.assertIn("not measured", g.reason)
 
+    def test_zero_test_count_fails_gate_closed_and_stops_before_lint(self):
+        calls = []
+
+        def run(cmd, cwd):
+            calls.append(cmd)
+            return step(exit_code=0, test_count=0, failures=0)
+
+        g = run_gate("/repo", run)
+        self.assertFalse(g.passed)
+        self.assertIn("no unit tests ran (test_count=0)", g.reason)
+        self.assertEqual(len(calls), 1)
+
+    def test_negative_test_count_fails_gate_closed(self):
+        calls = []
+
+        def run(cmd, cwd):
+            calls.append(cmd)
+            return step(exit_code=0, test_count=-1, failures=0)
+
+        g = run_gate("/repo", run)
+        self.assertFalse(g.passed)
+        self.assertIn("test_count=-1", g.reason)
+        self.assertEqual(len(calls), 1)
+
     def test_a_green_lint_with_no_test_count_is_a_pass(self):
         """Lint reports no tests at all. Its absence must not read as unmeasured.
 

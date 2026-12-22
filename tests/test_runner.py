@@ -251,6 +251,26 @@ class RunGradleTest(unittest.TestCase):
         self.assertIsNone(step.failures)
         self.assertEqual(step.exit_code, 0)
 
+    def test_run_gradle_clears_stale_test_xml_and_preserves_other_files(self):
+        repo = Path(tempfile.mkdtemp()) / "Clock"
+        results_dir = repo / "app" / "build" / "test-results" / "testDebugUnitTest"
+        results_dir.mkdir(parents=True)
+        stale_xml = results_dir / "TEST-com.example.StaleTest.xml"
+        stale_xml.write_text('<testsuite name="StaleTest" tests="9" failures="0"/>')
+        keep_txt = results_dir / "notes.txt"
+        keep_txt.write_text("keep me")
+        gradlew = repo / "gradlew"
+        gradlew.write_text('#!/bin/sh\nexit 0\n')
+        gradlew.chmod(0o755)
+
+        step = run_gradle([str(gradlew)], repo)
+        self.assertFalse(stale_xml.exists())
+        self.assertTrue(keep_txt.exists())
+        self.assertEqual(keep_txt.read_text(), "keep me")
+        self.assertEqual(step.exit_code, 0)
+        self.assertIsNone(step.test_count)
+        self.assertIsNone(step.failures)
+
 
 class StepTimeoutTest(unittest.TestCase):
     """A hung proof step must fail by name, not hold the batch all night.

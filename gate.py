@@ -74,10 +74,11 @@ def run_gate(repo_path: Path, run: Callable[[list[str], Path], Step]) -> Gate:
                 passed=False, runs=tuple(runs),
                 reason=(f"{command[1]} timed out" if timed_out
                         else f"{command[1]} failed (exit {s.exit_code})"))
-        if _is_test_invocation(command) and s.test_count is None:
-            return Gate(
-                passed=False, runs=tuple(runs),
-                reason=(f"{command[1]} produced no test count -- not measured, "
-                        f"not passed"),
-            )
+        if _is_test_invocation(command) and (s.test_count is None or s.test_count <= 0):
+            if s.test_count is None:
+                reason = (f"{command[1]} produced no test count -- not measured, "
+                          f"not passed")
+            else:
+                reason = f"{command[1]}: no unit tests ran (test_count={s.test_count})"
+            return Gate(passed=False, runs=tuple(runs), reason=reason)
     return Gate(passed=True, runs=tuple(runs), reason="both invocations green")

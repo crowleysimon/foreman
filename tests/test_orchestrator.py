@@ -591,6 +591,40 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(done, 0)
         mock_pick.assert_not_called()
 
+    def test_startup_reconcile_all_reconciles_budgets_and_factory_runs(self):
+        import budget
+        import factory
+
+        orig_bruns = budget.RUNS_DIR
+        orig_fdir = factory.FACTORY_DIR
+        budget.RUNS_DIR = self.tmp / "budget_runs"
+        factory.FACTORY_DIR = self.tmp / "factory_runs"
+        budget.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        factory.FACTORY_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            appstate.write_json(budget.RUNS_DIR / "budget-orphan.json", {
+                "id": "budget-orphan",
+                "status": "running",
+                "started": "2026-12-22T00:00:00Z",
+                "finished": "",
+            })
+            factory.save_job(factory.FactoryJob(
+                id="Clock-orphan", repo="Clock", prompt="Add widget",
+                status="running", started="2026-12-22T00:00:00Z",
+            ))
+            counts = orchestrator.startup_reconcile_all(None)
+            self.assertEqual(counts["budgets"], 1)
+            self.assertEqual(counts["factory_runs"], 1)
+            brec = json.loads((budget.RUNS_DIR / "budget-orphan.json").read_text(encoding="utf-8"))
+            self.assertEqual(brec["status"], "failed")
+            self.assertEqual(brec["error"], "interrupted by server restart")
+            fjob = factory.load_job("Clock-orphan")
+            self.assertEqual(fjob.status, "failed")
+            self.assertEqual(fjob.error, "interrupted by server restart")
+        finally:
+            budget.RUNS_DIR = orig_bruns
+            factory.FACTORY_DIR = orig_fdir
+
 
 class LatestBundleSelectionTest(unittest.TestCase):
     def setUp(self):

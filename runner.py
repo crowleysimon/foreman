@@ -554,6 +554,14 @@ def run_gradle(command: list[str], repo_path: Path) -> Step:
     reports written before the kill are not a measurement, and letting them
     through would let a killed green run read as a passing one.
     """
+    results_dir = (Path(repo_path) / "app" / "build" / "test-results"
+                   / "testDebugUnitTest")
+    if results_dir.is_dir():
+        for xml_file in results_dir.glob("TEST-*.xml"):
+            try:
+                xml_file.unlink()
+            except FileNotFoundError:
+                pass
     code, out, err, timed_out, timeout = _run_step(command, repo_path)
     if timed_out:
         marker = f"timed out after {timeout}s"
@@ -563,8 +571,6 @@ def run_gradle(command: list[str], repo_path: Path) -> Step:
                     stdout=stdout, stderr=_tail(err),
                     test_count=None, failures=None)
 
-    results_dir = (Path(repo_path) / "app" / "build" / "test-results"
-                   / "testDebugUnitTest")
     test_count, failures = parse_junit_reports(results_dir)
     return Step(
         command=" ".join(command),

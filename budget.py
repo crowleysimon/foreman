@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import tempfile
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +21,7 @@ from typing import Callable
 import appstate
 import proposals
 import registry as registry_mod
+import usage
 
 BUDGET_DIR: Path = appstate.data_path("digests")
 RUNS_DIR: Path = appstate.data_path("budget_runs")
@@ -146,9 +150,66 @@ def list_runs() -> list[dict]:
     return out
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write text atomically with fsync so readers never see partial files."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".tmp-", suffix=path.suffix or ".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _total_cost_usd() -> float:
+    rep = usage.report(0)
+    totals = rep.get("totals") if isinstance(rep, dict) else None
+    if not isinstance(totals, dict):
+        return 0.0
+    return float(totals.get("cost_usd") or 0.0)
+
+
 def is_running() -> bool:
     with _RUN_LOCK:
         return _CURRENT_RUN is not None and _CURRENT_RUN.get("status") == "running"
+
+
+def reconcile_interrupted() -> int:
+    """Mark stranded `running` budget runs as failed after a server restart."""
+    if not RUNS_DIR.is_dir():
+        return 0
+    with _RUN_LOCK:
+        active_id = (
+            _CURRENT_RUN.get("id")
+            if _CURRENT_RUN is not None and _CURRENT_RUN.get("status") == "running"
+            else ""
+        )
+    repaired = 0
+    for p in sorted(RUNS_DIR.glob("[!.]*.json")):
+        try:
+            run = appstate.read_json(p, None, want=dict)
+        except (ValueError, OSError):
+            continue
+        if not run or run.get("status") != "running":
+            continue
+        rid = run.get("id") or p.stem
+        if active_id and rid == active_id:
+            continue
+        run["status"] = "failed"
+        run["finished"] = _stamp()
+        run["error"] = "interrupted by server restart"
+        appstate.write_json(p, run)
+        repaired += 1
+    return repaired
 
 
 def start_run(reg, guard: Callable[[], bool] | None = None) -> dict:
@@ -160,7 +221,7 @@ def start_run(reg, guard: Callable[[], bool] | None = None) -> dict:
         if guard is not None and guard():
             raise ValueError("budget: blocked by an active probe or run")
         cfg = load_config()
-        run_id = f"budget-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+        run_id = f"budget-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
         run = {
             "id": run_id,
             "status": "running",
@@ -173,7 +234,7 @@ def start_run(reg, guard: Callable[[], bool] | None = None) -> dict:
             "failed": 0,
             "parked": 0,
             "cost_usd": 0.0,
-            "device_minutes": 0,
+            "device_minutes": 0.0,
             "proposals": [],
             "digest_path": "",
         }
@@ -182,9 +243,26 @@ def start_run(reg, guard: Callable[[], bool] | None = None) -> dict:
     # Selection + auto-approve outside the lock (may be slow but no blocking).
     try:
         cfg = load_config()
+        baseline_cost = _total_cost_usd()
+        started_mono = time.monotonic()
         chosen = select_pending(reg, cfg)
         approved_ids = []
+        stopped_reason = ""
         for name, p in chosen:
+            with _RUN_LOCK:
+                if run.get("status") != "running":
+                    stopped_reason = "aborted"
+                    break
+            cost_delta = max(0.0, _total_cost_usd() - baseline_cost)
+            elapsed_min = max(0.0, (time.monotonic() - started_mono) / 60.0)
+            run["cost_usd"] = round(cost_delta, 6)
+            run["device_minutes"] = round(elapsed_min, 4)
+            if cfg.cost_cap_usd > 0 and cost_delta >= cfg.cost_cap_usd:
+                stopped_reason = "cost_cap"
+                break
+            if cfg.device_minutes_cap > 0 and elapsed_min >= cfg.device_minutes_cap:
+                stopped_reason = "device_minutes_cap"
+                break
             auto = auto_approve(p, cfg.auto_approve_threshold)
             if auto:
                 try:
@@ -204,32 +282,51 @@ def start_run(reg, guard: Callable[[], bool] | None = None) -> dict:
             run["attempted"] += 1
             run["proposals"].append({"repo": name, "id": p.id,
                                      "auto_approved": p.id in approved_ids})
-        run["status"] = "done"
-        run["finished"] = _stamp()
-        # Write digest.
-        BUDGET_DIR.mkdir(parents=True, exist_ok=True)
-        digest_name = f"{run['started'][:10]}-{run['id']}.md"
+        if not stopped_reason:
+            cost_delta = max(0.0, _total_cost_usd() - baseline_cost)
+            elapsed_min = max(0.0, (time.monotonic() - started_mono) / 60.0)
+            run["cost_usd"] = round(cost_delta, 6)
+            run["device_minutes"] = round(elapsed_min, 4)
+        with _RUN_LOCK:
+            if run.get("status") == "running":
+                run["status"] = "done"
+            elif run.get("status") == "aborted" and not stopped_reason:
+                stopped_reason = "aborted"
+            run["finished"] = _stamp()
+            if stopped_reason:
+                run["stopped_reason"] = stopped_reason
+            snapshot = dict(run)
+        # Write digest atomically.
+        digest_name = f"{snapshot['started'][:10]}-{snapshot['id']}.md"
         digest_path = BUDGET_DIR / digest_name
         lines = [
-            f"# Budget digest {run['id']}",
+            f"# Budget digest {snapshot['id']}",
             "",
-            f"Started: {run['started']}",
-            f"Finished: {run['finished']}",
-            f"Attempted: {run['attempted']}",
-            f"Auto-approved: {run['approved']}",
-            "",
-            "## Proposals",
+            f"Status: {snapshot['status']}",
+            f"Started: {snapshot['started']}",
+            f"Finished: {snapshot['finished']}",
+            f"Attempted: {snapshot['attempted']}",
+            f"Auto-approved: {snapshot['approved']}",
+            f"Cost USD: {snapshot['cost_usd']}",
+            f"Device minutes: {snapshot['device_minutes']}",
         ]
-        for pr in run["proposals"]:
+        if snapshot.get("stopped_reason"):
+            lines.append(f"Stopped reason: {snapshot['stopped_reason']}")
+        lines.extend(["", "## Proposals"])
+        for pr in snapshot["proposals"]:
             lines.append(f"- {pr['repo']}: {pr['id']} "
                          f"({'auto-approved' if pr['auto_approved'] else 'pending approval'})")
-        digest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        run["digest_path"] = str(digest_path)
-        _save_run(run)
+        _write_text_atomic(digest_path, "\n".join(lines) + "\n")
+        with _RUN_LOCK:
+            run["digest_path"] = str(digest_path)
+            if run.get("status") == "aborted":
+                run["stopped_reason"] = run.get("stopped_reason") or "aborted"
+            _save_run(run)
         return run
     finally:
         with _RUN_LOCK:
-            _CURRENT_RUN = None
+            if _CURRENT_RUN is run:
+                _CURRENT_RUN = None
 
 
 def abort_run() -> bool:

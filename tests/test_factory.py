@@ -497,6 +497,43 @@ class FactoryTest(unittest.TestCase):
         )
         runner.cleanup_worktree("Clock", app)
 
+    def test_reconcile_interrupted_marks_running_jobs_failed_and_skips_aux_files(self):
+        factory.FACTORY_DIR.mkdir(parents=True, exist_ok=True)
+        running = factory.FactoryJob(
+            id="Clock-run1", repo="Clock", prompt="Add alarm",
+            status="running", started="2026-12-22T00:00:00Z",
+        )
+        done = factory.FactoryJob(
+            id="Clock-done1", repo="Clock", prompt="Add timer",
+            status="done", started="2026-12-22T00:00:00Z",
+            finished="2026-12-22T00:01:00Z",
+        )
+        factory.save_job(running)
+        factory.save_job(done)
+        # Auxiliary plan/session files must not be touched or counted.
+        plan_aux = factory.FACTORY_DIR / "Clock-run1-plan.json"
+        plan_aux.write_text(json.dumps({"status": "running", "tasks": []}), encoding="utf-8")
+        sess_aux = factory.FACTORY_DIR / "Clock-run1-session.json"
+        sess_aux.write_text(json.dumps({"session_id": "s1", "status": "running"}), encoding="utf-8")
+
+        repaired = factory.reconcile_interrupted()
+        self.assertEqual(repaired, 1)
+
+        reloaded = factory.load_job("Clock-run1")
+        self.assertEqual(reloaded.status, "failed")
+        self.assertTrue(reloaded.finished)
+        self.assertEqual(reloaded.error, "interrupted by server restart")
+        self.assertEqual(reloaded.note, "interrupted by server restart")
+        raw = json.loads((factory.FACTORY_DIR / "Clock-run1.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw["error"], "interrupted by server restart")
+
+        self.assertEqual(factory.load_job("Clock-done1").status, "done")
+        self.assertEqual(json.loads(plan_aux.read_text(encoding="utf-8"))["status"], "running")
+        self.assertEqual(json.loads(sess_aux.read_text(encoding="utf-8"))["status"], "running")
+
+        # Running a second time is a no-op.
+        self.assertEqual(factory.reconcile_interrupted(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

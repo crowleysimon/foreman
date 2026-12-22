@@ -26,6 +26,7 @@ import budget
 import critique
 import critique_review
 import dispatch
+import factory
 import install
 import landing
 import model_pool
@@ -1557,6 +1558,22 @@ def startup_critique_reviews() -> int:
         return 0
 
 
+def startup_budgets() -> int:
+    try:
+        return budget.reconcile_interrupted()
+    except (OSError, ValueError) as exc:
+        print(f"foreman: cannot reconcile budget runs: {exc}")
+        return 0
+
+
+def startup_factory_runs() -> int:
+    try:
+        return factory.reconcile_interrupted()
+    except (OSError, ValueError) as exc:
+        print(f"foreman: cannot reconcile factory runs: {exc}")
+        return 0
+
+
 def startup_worktrees() -> int:
     """Prune stale worktree refs and remove orphaned managed worktrees."""
     try:
@@ -1630,11 +1647,19 @@ def startup_reconcile(c, *, prune: bool = True) -> int:
 
 def startup_reconcile_all(c) -> dict[str, int]:
     """Run all startup reconcilers and return per-subsystem counts."""
+    reconcile_fn = _h("startup_reconcile", startup_reconcile)
+    batches = (
+        reconcile_fn(c, prune=False)
+        if reconcile_fn is startup_reconcile
+        else reconcile_fn(c)
+    )
     return {
-        "landings": startup_landings(),
-        "auto_answers": startup_auto_answers(),
-        "installs": startup_installs(),
-        "critique_reviews": startup_critique_reviews(),
-        "batches": startup_reconcile(c, prune=False),
-        "worktrees": startup_worktrees(),
+        "landings": _h("startup_landings", startup_landings)(),
+        "auto_answers": _h("startup_auto_answers", startup_auto_answers)(),
+        "installs": _h("startup_installs", startup_installs)(),
+        "critique_reviews": _h("startup_critique_reviews", startup_critique_reviews)(),
+        "budgets": _h("startup_budgets", startup_budgets)(),
+        "factory_runs": _h("startup_factory_runs", startup_factory_runs)(),
+        "batches": batches,
+        "worktrees": _h("startup_worktrees", startup_worktrees)(),
     }

@@ -197,7 +197,9 @@ from orchestrator import (
     _task_spec_for_id,
     _tasks_for_shas,
     startup_auto_answers,
+    startup_budgets,
     startup_critique_reviews,
+    startup_factory_runs,
     startup_installs,
     startup_landings,
     startup_reconcile,
@@ -1905,23 +1907,24 @@ def serve(host: str = "127.0.0.1", port: int = 8766,
           probe_serial: str = "") -> None:
     global _PROBE_SERIAL
     _PROBE_SERIAL = probe_serial
-    repaired = startup_landings()
-    if repaired:
-        print(f"foreman: repaired {repaired} interrupted landing(s)")
-    repaired_aa = startup_auto_answers()
-    if repaired_aa:
-        print(f"foreman: escalated {repaired_aa} interrupted auto-answer(s)")
-    repaired_installs = startup_installs()
-    if repaired_installs:
-        print(f"foreman: repaired {repaired_installs} interrupted "
-              f"install job(s)")
-    repaired_cr = startup_critique_reviews()
-    if repaired_cr:
-        print(f"foreman: reconciled {repaired_cr} interrupted critique review(s)")
     if not ensure_service():
         print("foreman: OpenCode service unavailable — runs are paused")
     c = safe_client()
-    touched = startup_reconcile(c)
+    counts = startup_reconcile_all(c)
+    if counts["landings"]:
+        print(f"foreman: repaired {counts['landings']} interrupted landing(s)")
+    if counts["auto_answers"]:
+        print(f"foreman: escalated {counts['auto_answers']} interrupted auto-answer(s)")
+    if counts["installs"]:
+        print(f"foreman: repaired {counts['installs']} interrupted "
+              f"install job(s)")
+    if counts["critique_reviews"]:
+        print(f"foreman: reconciled {counts['critique_reviews']} interrupted critique review(s)")
+    if counts["budgets"]:
+        print(f"foreman: failed {counts['budgets']} interrupted budget run(s)")
+    if counts["factory_runs"]:
+        print(f"foreman: failed {counts['factory_runs']} interrupted factory run(s)")
+    touched = counts["batches"]
     if touched:
         if c is None:
             print(f"foreman: failed {touched} stranded run(s) after a restart")
