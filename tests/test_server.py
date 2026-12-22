@@ -743,7 +743,7 @@ class OverviewTest(LiveServerTestCase):
             "apps": {"R": {"path": str(self.dir / "R")},
                      "S": {"path": str(self.dir / "S")}},
         }), encoding="utf-8")
-        server._PENDING_CACHE.update(at=0.0, value=0)
+        server.DEFAULT_CONTEXT.pending_cache.update(at=0.0, value=0)
 
     def tearDown(self):
         batch_mod.BATCH_DIR = self._batch_dir
@@ -755,7 +755,7 @@ class OverviewTest(LiveServerTestCase):
         landing.REVERTS_DIR = self._reverts
         self._fieldnotes.FIELD_NOTES_DIR = self._fn_dir
         registry.CONFIG_PATH = self._config
-        server._PENDING_CACHE.update(at=0.0, value=0)
+        server.DEFAULT_CONTEXT.pending_cache.update(at=0.0, value=0)
 
     def test_overview_counts_and_needs_you(self):
         # registry: R, S; one parked batch, one pending queue task, one probe,
@@ -794,7 +794,7 @@ class OverviewTest(LiveServerTestCase):
         """Feedback fix: a land used to light the Runs badge while Runs lists
         batches only. runs_active stays a batch count; the landing gets its
         own count so the rail can mark the Landing item instead."""
-        server._LANDING.add("R")
+        server.DEFAULT_CONTEXT.landing.add("R")
         try:
             s, _, body = self.request("GET", "/api/overview")
             self.assertEqual(s, 200, body)
@@ -802,7 +802,7 @@ class OverviewTest(LiveServerTestCase):
             self.assertEqual(d["counts"]["runs_active"], 0)
             self.assertEqual(d["counts"]["landings_active"], 1)
         finally:
-            server._LANDING.discard("R")
+            server.DEFAULT_CONTEXT.landing.discard("R")
 
     def test_runs_active_counts_active_batches_only(self):
         """A live batch is a run; a landing and a hand proof waiting for the
@@ -811,8 +811,8 @@ class OverviewTest(LiveServerTestCase):
         b = dataclasses.replace(b, entries=(
             dataclasses.replace(b.entries[0], status="running"),))
         batch_mod.save(b)
-        server._LANDING.add("S")
-        server._HAND_PROVE_WAITING.add("S")
+        server.DEFAULT_CONTEXT.landing.add("S")
+        server.DEFAULT_CONTEXT.hand_prove_waiting.add("S")
         try:
             s, _, body = self.request("GET", "/api/overview")
             self.assertEqual(s, 200, body)
@@ -820,8 +820,8 @@ class OverviewTest(LiveServerTestCase):
             self.assertEqual(d["counts"]["runs_active"], 1)
             self.assertEqual(d["counts"]["landings_active"], 1)
         finally:
-            server._LANDING.discard("S")
-            server._HAND_PROVE_WAITING.discard("S")
+            server.DEFAULT_CONTEXT.landing.discard("S")
+            server.DEFAULT_CONTEXT.hand_prove_waiting.discard("S")
 
     def test_overview_counts_live_runs_and_waiting_batches_apart(self):
         """Queued dispatch: runs_active is the live metric, and a batch whose
@@ -1378,7 +1378,7 @@ class StartupReconcileTest(unittest.TestCase):
         self.assertEqual(got.status, "failed")
         self.assertEqual(got.note,
                          "interrupted by a restart before the proof recorded")
-        self.assertNotIn("R", server._busy_repos(),
+        self.assertNotIn("R", server.DEFAULT_ORCHESTRATOR.busy_repos(),
                          "a stranded proof must not keep the repo busy")
         self.assertFalse(wt.exists(),
                          "startup reconciliation prunes the orphaned worktree")
@@ -1432,7 +1432,7 @@ class StartupReconcileTest(unittest.TestCase):
         self.assertEqual(got.status, "failed")
         self.assertEqual(got.note,
                          "interrupted by a restart before the proof recorded")
-        self.assertNotIn("R", server._busy_repos(),
+        self.assertNotIn("R", server.DEFAULT_ORCHESTRATOR.busy_repos(),
                          "a stranded proof must not keep the repo busy")
         self.assertFalse(wt.exists(),
                          "startup reconciliation prunes the orphaned worktree")
@@ -1562,8 +1562,8 @@ class ProveRouteTest(LiveServerTestCase):
             body=json.dumps({"repo": "podcasts", "task": task.id}),
             headers={"Content-Type": "application/json"})
         self.assertEqual(status, 202, body)
-        key, job, needs_service = server._PROVE_QUEUE.get_nowait()
-        server._PROVE_QUEUED.discard(key)
+        key, job, needs_service = server.DEFAULT_CONTEXT.prove_queue.get_nowait()
+        server.DEFAULT_CONTEXT.prove_queued.discard(key)
         job(None if not needs_service else server.safe_client())
         self.assertTrue(batch_mod.list_batches())
         b = batch_mod.load(batch_mod.list_batches()[0])
@@ -1584,10 +1584,10 @@ def a_task(task_id="t1", repo="R", summary="a real defect"):
 
 def drain_prove_queue():
     """Leave no queued Gradle work behind for the next test class."""
-    while not server._PROVE_QUEUE.empty():
-        key, _job, _needs = server._PROVE_QUEUE.get_nowait()
-        server._PROVE_QUEUED.discard(key)
-    server._HAND_PROVE_WAITING.clear()
+    while not server.DEFAULT_CONTEXT.prove_queue.empty():
+        key, _job, _needs = server.DEFAULT_CONTEXT.prove_queue.get_nowait()
+        server.DEFAULT_CONTEXT.prove_queued.discard(key)
+    server.DEFAULT_CONTEXT.hand_prove_waiting.clear()
 
 
 HTTP = {"Content-Type": "application/json"}
@@ -1805,21 +1805,21 @@ class SessionServerTest(LiveServerTestCase):
         a slot, so a queued-only batch is not a live session yet."""
         s, _, body = self.dispatch("R")
         self.assertEqual(s, 202, body)
-        self.assertEqual(server._session_count(), 0,
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(), 0,
                          "a batch waiting for a slot holds no session")
         server.tick()
-        self.assertEqual(server._session_count(), 1)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(), 1)
 
     def test_a_queued_hand_prove_does_not_take_a_session_slot(self):
         """A hand proof waiting for the prover holds its repo but no session;
         the prove run itself takes the slot when its running batch lands."""
-        server._HAND_PROVE_WAITING.add("R")
+        server.DEFAULT_CONTEXT.hand_prove_waiting.add("R")
         try:
-            self.assertIn("R", server._busy_repos())
-            self.assertEqual(server._session_count(), 0,
+            self.assertIn("R", server.DEFAULT_ORCHESTRATOR.busy_repos())
+            self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(), 0,
                              "a queued hand proof is not running yet")
         finally:
-            server._HAND_PROVE_WAITING.discard("R")
+            server.DEFAULT_CONTEXT.hand_prove_waiting.discard("R")
 
     def test_session_count_can_exclude_a_batchs_own_starting_entry(self):
         """A batch resuming its own `starting` entry already holds that slot;
@@ -1829,8 +1829,8 @@ class SessionServerTest(LiveServerTestCase):
         save(type(b)(id=b.id, repo=b.repo, started=b.started, gate=None,
                      entries=(Entry(task_id="t1", repo="R", status="starting",
                                     note="", proof=None),)))
-        self.assertEqual(server._session_count(), 1)
-        self.assertEqual(server._session_count(exclude={"R"}), 0)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(), 1)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(exclude={"R"}), 0)
 
     def test_a_dispatch_over_the_cap_waits_for_a_slot(self):
         """Creating a batch never depends on the cap: R and S take the two
@@ -2119,7 +2119,7 @@ class SessionServerTest(LiveServerTestCase):
         got = batch_mod.load(b.id).entries[0]
         self.assertEqual(got.status, "failed")
         self.assertIn("gone", got.note)
-        self.assertNotIn("R", server._busy_repos())
+        self.assertNotIn("R", server.DEFAULT_ORCHESTRATOR.busy_repos())
 
     def test_a_terminal_queue_task_is_not_started(self):
         """A stale batch must not resurrect triaged work: a task already
@@ -2142,8 +2142,8 @@ class SessionServerTest(LiveServerTestCase):
             "POST", "/api/queue/prove",
             json.dumps({"repo": "S", "task": "t1"}), HTTP)
         self.assertEqual(s, 202, body)
-        key, _job, needs_service = server._PROVE_QUEUE.get_nowait()
-        server._PROVE_QUEUED.discard(key)
+        key, _job, needs_service = server.DEFAULT_CONTEXT.prove_queue.get_nowait()
+        server.DEFAULT_CONTEXT.prove_queued.discard(key)
         self.assertEqual(key, ("prove", "S", "t1"))
         self.assertFalse(needs_service)
 
@@ -2188,7 +2188,7 @@ class SessionServerTest(LiveServerTestCase):
         self.fake.turn(b.entries[0].session_id)
         server.tick()
         self.assertEqual(batch_mod.load(b.id).entries[0].status, "proving")
-        self.assertIn((b.id, "t1"), server._PROVE_QUEUED)
+        self.assertIn((b.id, "t1"), server.DEFAULT_CONTEXT.prove_queued)
 
     def test_tick_starts_the_next_task_after_one_ends(self):
         save_queue("R", [a_task(task_id="t1"), a_task(task_id="t2")])
@@ -6757,7 +6757,7 @@ class ServeWiringTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             server.serve()
         self.assertEqual([t for t, _daemon in threads],
-                         [server._poll_loop, server._prove_loop])
+                         [server.DEFAULT_ORCHESTRATOR.poll_loop, server.DEFAULT_ORCHESTRATOR.prove_loop])
         self.assertTrue(all(daemon for _t, daemon in threads))
 
 
@@ -6930,29 +6930,29 @@ class ProposalsServerTest(LiveServerTestCase):
         """A critique is user-initiated: the batch cap does not block it.
         It still counts toward the cap, so queued batch starts pause while
         it runs."""
-        original = server._session_count
-        server._session_count = lambda *a, **k: 99
+        original = server.DEFAULT_ORCHESTRATOR.session_count
+        server.DEFAULT_ORCHESTRATOR.session_count = lambda *a, **k: 99
         try:
             self.start_critique()
         finally:
-            server._session_count = original
-        self.assertEqual(server._session_count(), 1,
+            server.DEFAULT_ORCHESTRATOR.session_count = original
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(), 1,
                          "the running critique still counts toward the cap")
 
     def test_auto_dispatch_counts_critiques_against_the_cap(self):
         """A running critique pauses auto-dispatched batches exactly as a
         probe does: one session budget, batch work yields to it."""
         pid = self.approve_proposal()
-        originals = (server._live_batch_repos, server._critique_count)
-        server._live_batch_repos = lambda *a, **k: ("Other",)
-        server._critique_count = lambda: 1
+        originals = (server.DEFAULT_ORCHESTRATOR.live_batch_repos, server.DEFAULT_ORCHESTRATOR.critique_count)
+        server.DEFAULT_ORCHESTRATOR.live_batch_repos = lambda *a, **k: ("Other",)
+        server.DEFAULT_ORCHESTRATOR.critique_count = lambda: 1
         try:
             before = len(batch_mod.list_batches())
             server.tick()
             self.assertEqual(len(batch_mod.list_batches()), before,
                              "the tick dispatched over the cap")
         finally:
-            server._live_batch_repos, server._critique_count = originals
+            server.DEFAULT_ORCHESTRATOR.live_batch_repos, server.DEFAULT_ORCHESTRATOR.critique_count = originals
         self.assertEqual(load_queue("R")[0].status, "pending",
                          "the proposal's task must stay queued for later")
 
@@ -6966,12 +6966,12 @@ class ProposalsServerTest(LiveServerTestCase):
     def test_critique_start_refuses_while_a_landing_holds_the_repo(self):
         """A critique session has shell and external_directory access; even
         with a free session slot it must not start on a repo a landing owns."""
-        server._LANDING.add("R")
+        server.DEFAULT_CONTEXT.landing.add("R")
         try:
             s, _, body = self.request("POST", "/api/critiques/start",
                                       json.dumps({"repo": "R"}), HTTP)
         finally:
-            server._LANDING.discard("R")
+            server.DEFAULT_CONTEXT.landing.discard("R")
         self.assertEqual(s, 409)
         self.assertIn("active", body.decode().lower())
 
@@ -7119,16 +7119,16 @@ class ProposalsServerTest(LiveServerTestCase):
         """A probe is a session: with one other live session, the tick must
         not start an approved batch on top of it and exceed the cap."""
         pid = self.approve_proposal()
-        originals = (server._live_batch_repos, server._probe_count)
-        server._live_batch_repos = lambda exclude=None: {"Other"}
-        server._probe_count = lambda: 1
+        originals = (server.DEFAULT_ORCHESTRATOR.live_batch_repos, server.DEFAULT_ORCHESTRATOR.probe_count)
+        server.DEFAULT_ORCHESTRATOR.live_batch_repos = lambda exclude=None: {"Other"}
+        server.DEFAULT_ORCHESTRATOR.probe_count = lambda: 1
         try:
             before = len(batch_mod.list_batches())
             server.tick()
             self.assertEqual(len(batch_mod.list_batches()), before,
                              "the tick dispatched over the session cap")
         finally:
-            server._live_batch_repos, server._probe_count = originals
+            server.DEFAULT_ORCHESTRATOR.live_batch_repos, server.DEFAULT_ORCHESTRATOR.probe_count = originals
         self.assertEqual(load_queue("R")[0].status, "pending",
                          "the proposal's task must stay queued for later")
 
@@ -7166,8 +7166,8 @@ class ProbeServerTest(LiveServerTestCase):
         self._preflight = server.probe_preflight
         server.probe_preflight = lambda repo, path, pkg, serial="": install.Preflight(
             True, "stub1234", "")
-        server._INSTALL_JOB["id"] = ""
-        server._DEVICE_CACHE.update(at=0.0, value=False)
+        server.DEFAULT_CONTEXT.install_job["id"] = ""
+        server.DEFAULT_CONTEXT.device_cache.update(at=0.0, value=False)
         self.fake = FakeOpenCode()
         url = self.fake.start()
         self._client = server.client
@@ -7184,9 +7184,9 @@ class ProbeServerTest(LiveServerTestCase):
         probe.PROBES_DIR = self._probes
         registry.CONFIG_PATH = self._config
         server.probe_preflight = self._preflight
-        server._ACTIVE_PROBE_SERIALS.clear()
+        server.DEFAULT_CONTEXT.active_probe_serials.clear()
         install.INSTALLS_DIR = self._installs
-        server._INSTALL_JOB["id"] = ""
+        server.DEFAULT_CONTEXT.install_job["id"] = ""
 
     def start_probe(self, repo="R"):
         s, _, body = self.request("POST", "/api/probes/start",
@@ -7231,8 +7231,8 @@ class ProbeServerTest(LiveServerTestCase):
     def test_start_honours_the_serve_wide_serial_override(self):
         """`--probe-serial` sends registered apps to the emulator instead of
         the registry's handset; the brief and the pre-flight both see it."""
-        server._PROBE_SERIAL = "emulator-5554"
-        self.addCleanup(setattr, server, "_PROBE_SERIAL", "")
+        server.DEFAULT_CONTEXT.probe_serial = "emulator-5554"
+        self.addCleanup(setattr, server.DEFAULT_CONTEXT, "probe_serial", "")
         calls = []
         server.probe_preflight = lambda repo, path, pkg, serial="": (
             calls.append(serial)
@@ -7332,7 +7332,7 @@ class ProbeServerTest(LiveServerTestCase):
 
     def test_a_probe_counts_toward_the_session_cap(self):
         self.start_probe("R")
-        self.assertEqual(server._session_count(), 1)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(), 1)
 
     def test_the_session_cap_never_refuses_a_probe(self):
         """User-initiated sessions are not blocked by the batch cap: a probe
@@ -7347,7 +7347,7 @@ class ProbeServerTest(LiveServerTestCase):
                      "T": {"path": str(self.dir / "T"),
                            "package": "com.ex.t"}}}))
         self.start_probe("R")
-        self.assertEqual(server._session_count(), 1,
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(), 1,
                          "a live probe still counts toward the cap")
         s, _, body = self.request("POST", "/api/probes/start",
                                   json.dumps({"repo": "T"}), HTTP)
@@ -7648,23 +7648,23 @@ class ProbeServerTest(LiveServerTestCase):
         self.assertEqual(events, [("prepare", "emulator-5554")])
 
     def test_probe_start_refuses_while_done_working_runs(self):
-        server._INSTALL_JOB["id"] = "install-j1"
+        server.DEFAULT_CONTEXT.install_job["id"] = "install-j1"
         try:
             s, _, body = self.request("POST", "/api/probes/start",
                                       json.dumps({"repo": "R"}), HTTP)
         finally:
-            server._INSTALL_JOB["id"] = ""
+            server.DEFAULT_CONTEXT.install_job["id"] = ""
         self.assertEqual(s, 409)
         self.assertIn(b"done working", body)
 
     def test_probe_start_refuses_a_busy_repo(self):
-        self._busy = server._repo_busy_reason
-        server._repo_busy_reason = lambda repo: "a batch is live"
+        self._busy = server.DEFAULT_ORCHESTRATOR.repo_busy_reason
+        server.DEFAULT_ORCHESTRATOR.repo_busy_reason = lambda repo: "a batch is live"
         try:
             s, _, body = self.request("POST", "/api/probes/start",
                                       json.dumps({"repo": "R"}), HTTP)
         finally:
-            server._repo_busy_reason = self._busy
+            server.DEFAULT_ORCHESTRATOR.repo_busy_reason = self._busy
         self.assertEqual(s, 409)
         self.assertIn(b"a batch is live", body)
 
@@ -7691,10 +7691,10 @@ class ProbeServerTest(LiveServerTestCase):
             self.assertIn(b"already running", body2)
             release.set()
             for _ in range(200):
-                if not server._INSTALL_JOB["id"]:
+                if not server.DEFAULT_CONTEXT.install_job["id"]:
                     break
                 time.sleep(0.01)
-            self.assertEqual(server._INSTALL_JOB["id"], "")
+            self.assertEqual(server.DEFAULT_CONTEXT.install_job["id"], "")
         finally:
             release.set()
             install.done_working = self._done
@@ -7796,8 +7796,8 @@ class ProbeServerTest(LiveServerTestCase):
         """The durable record is the point: an abort must not wipe the
         entries the run already wrote."""
         self.patch_device_for()
-        self._busy = server._repo_busy_reason
-        server._repo_busy_reason = lambda repo: (_ for _ in ()).throw(
+        self._busy = server.DEFAULT_ORCHESTRATOR.repo_busy_reason
+        server.DEFAULT_ORCHESTRATOR.repo_busy_reason = lambda repo: (_ for _ in ()).throw(
             RuntimeError("boom"))
         try:
             s, _, body = self.request("POST", "/api/device/done-working",
@@ -7816,7 +7816,7 @@ class ProbeServerTest(LiveServerTestCase):
                              ["remove-debug", "remove-debug"],
                              "the remove phase's entries must survive")
         finally:
-            server._repo_busy_reason = self._busy
+            server.DEFAULT_ORCHESTRATOR.repo_busy_reason = self._busy
             self.unpatch_device_for()
 
 
@@ -7859,7 +7859,7 @@ class LandingServerTest(LiveServerTestCase):
         landing.REVERTS_DIR = self._reverts
         summaries.ANNOTATIONS_PATH = self._ann
         self._fieldnotes.FIELD_NOTES_DIR = self._fn_dir
-        server._LANDING.discard("R")
+        server.DEFAULT_CONTEXT.landing.discard("R")
 
     def pending(self):
         _, _, body = self.request("GET", "/api/pending")
@@ -8004,14 +8004,14 @@ class LandingServerTest(LiveServerTestCase):
         self.assertIn("no base branch", body.decode())
 
     def test_the_landing_claim_counts_as_busy_and_names_the_second_land(self):
-        server._LANDING.add("R")
+        server.DEFAULT_CONTEXT.landing.add("R")
         try:
-            self.assertIn("R", server._busy_repos())
+            self.assertIn("R", server.DEFAULT_ORCHESTRATOR.busy_repos())
             s, _, body = self.request("POST", "/api/repos/R/land", None, {})
             self.assertEqual(s, 409)
             self.assertIn("already running", body.decode())
         finally:
-            server._LANDING.discard("R")
+            server.DEFAULT_CONTEXT.landing.discard("R")
 
     def test_the_claim_is_released_after_a_landing(self):
         s, _, body = self.request("POST", "/api/repos/R/land", None, {})
@@ -8024,10 +8024,10 @@ class LandingServerTest(LiveServerTestCase):
         # finish() saves the terminal record before the thread's finally runs,
         # so give the claim a beat to be discarded.
         for _ in range(50):
-            if "R" not in server._LANDING:
+            if "R" not in server.DEFAULT_CONTEXT.landing:
                 break
             time.sleep(0.1)
-        self.assertNotIn("R", server._LANDING)
+        self.assertNotIn("R", server.DEFAULT_CONTEXT.landing)
 
     def _queue_one_matching_task(self, commit: str) -> None:
         save_queue("R", [Task(id="R:t1", repo="R", rule_id="rule",
@@ -8117,12 +8117,12 @@ class LandingServerTest(LiveServerTestCase):
 
     def test_revert_refuses_a_busy_repo_with_a_named_409(self):
         sha = landing.pending_commits(self.repo)[0]["sha"]
-        server._LANDING.add("R")
+        server.DEFAULT_CONTEXT.landing.add("R")
         try:
             s, _, body = self.request("POST", "/api/repos/R/revert",
                                       json.dumps({"sha": sha}), HTTP)
         finally:
-            server._LANDING.discard("R")
+            server.DEFAULT_CONTEXT.landing.discard("R")
         self.assertEqual(s, 409)
         self.assertIn("R", body.decode())
 
@@ -8173,7 +8173,7 @@ class LandingServerTest(LiveServerTestCase):
             s, _, body = self.request("POST", "/api/repos/R/land", None, {})
         self.assertEqual(s, 503)
         self.assertIn("could not start the landing", body.decode())
-        self.assertNotIn("R", server._LANDING)
+        self.assertNotIn("R", server.DEFAULT_CONTEXT.landing)
         first = landing.latest_for("R")
         self.assertIsNotNone(first)
         self.assertEqual(first.status, "failed",
@@ -8203,13 +8203,13 @@ class LandingServerTest(LiveServerTestCase):
                 # releases the claim. This test asserts the release, so wait
                 # for it explicitly instead of racing the background thread.
                 if (got.status in ("passed", "failed")
-                        and "R" not in server._LANDING):
+                        and "R" not in server.DEFAULT_CONTEXT.landing):
                     break
                 time.sleep(0.1)
         self.assertEqual(got.status, "failed")
         self.assertIn("Refusal", got.note)
         self.assertIn("boom", got.note)
-        self.assertNotIn("R", server._LANDING)
+        self.assertNotIn("R", server.DEFAULT_CONTEXT.landing)
 
 
 from test_repair import GATE
@@ -8264,7 +8264,7 @@ class RepairServerTest(LiveServerTestCase):
         landing.REVERTS_DIR = self._reverts
         repair.REPAIR_DIR = self._repair
         probe.PROBES_DIR = self._probes
-        server._LANDING.discard("R")
+        server.DEFAULT_CONTEXT.landing.discard("R")
 
     def failed_landing(self, note="gate: :app:testDebugUnitTest failed (exit 1)",
                        status="failed", gate=GATE,
@@ -8330,7 +8330,7 @@ class RepairServerTest(LiveServerTestCase):
 
     def test_repair_refuses_while_a_landing_holds_the_repo(self):
         self.failed_landing()
-        server._LANDING.add("R")
+        server.DEFAULT_CONTEXT.landing.add("R")
         s, _, body = self.request("POST", "/api/repos/R/repair", None, {})
         self.assertEqual(s, 409)
         self.assertIn("a run is active for this repo", body.decode())
@@ -8440,7 +8440,7 @@ class RepairServerTest(LiveServerTestCase):
         d = json.loads(body)
         self.assertEqual(d["counts"]["repairs_active"], 1)
         self.assertIn("repair", [n["kind"] for n in d["needs_you"]])
-        self.assertEqual(server._session_count(), 1,
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.session_count(), 1,
                          "a repair takes a session slot")
 
 
@@ -8531,15 +8531,15 @@ class AutoLandServerAndStaticTest(LiveServerTestCase):
         self._prove = server.prove_run
         server.client = lambda: Client(ServiceInfo(url=self.url, password="test-pw"))
         server.prove_run = green
-        server._PENDING_CACHE.update(at=0.0, value=0)
+        server.DEFAULT_CONTEXT.pending_cache.update(at=0.0, value=0)
 
     def tearDown(self):
         server.client = self._client
         server.prove_run = self._prove
         self.fake.stop()
         drain_prove_queue()
-        server._LANDING.discard("R")
-        server._AUTOLAND_WAITING.discard("R") if hasattr(server, "_AUTOLAND_WAITING") else None
+        server.DEFAULT_CONTEXT.landing.discard("R")
+        server.DEFAULT_CONTEXT.autoland_waiting.discard("R")
         batch_mod.BATCH_DIR = self._batch_dir
         sweep_state.QUEUE_DIR = self._queue_dir
         proposals.PROPOSALS_DIR = self._proposals
@@ -8552,7 +8552,7 @@ class AutoLandServerAndStaticTest(LiveServerTestCase):
         self.autoland_review.REVIEWS_DIR = self._rev_dir
         install.INSTALLS_DIR = self._inst_dir
         registry.CONFIG_PATH = self._config
-        server._PENDING_CACHE.update(at=0.0, value=0)
+        server.DEFAULT_CONTEXT.pending_cache.update(at=0.0, value=0)
 
     def test_tick_enqueues_autoland_and_noop_repair_marks_exhausted(self):
         from unittest.mock import patch
@@ -8568,9 +8568,9 @@ class AutoLandServerAndStaticTest(LiveServerTestCase):
                 patch.object(server.landing.autoland_review, "run_review", pass_rev):
             server.tick()
             # Drain queued autoland job synchronously
-            while not server._PROVE_QUEUE.empty():
-                key, job, _ = server._PROVE_QUEUE.get_nowait()
-                server._PROVE_QUEUED.discard(key)
+            while not server.DEFAULT_CONTEXT.prove_queue.empty():
+                key, job, _ = server.DEFAULT_CONTEXT.prove_queue.get_nowait()
+                server.DEFAULT_CONTEXT.prove_queued.discard(key)
                 job(server.safe_client())
 
         latest = landing.latest_for("R")
@@ -8653,9 +8653,9 @@ class AutoLandServerAndStaticTest(LiveServerTestCase):
                 "POST", "/api/repos/R/land", json.dumps({"approve_significant": True}), HTTP
             )
             self.assertEqual(s, 202, lbody)
-            while not server._PROVE_QUEUE.empty():
-                key, job, _ = server._PROVE_QUEUE.get_nowait()
-                server._PROVE_QUEUED.discard(key)
+            while not server.DEFAULT_CONTEXT.prove_queue.empty():
+                key, job, _ = server.DEFAULT_CONTEXT.prove_queue.get_nowait()
+                server.DEFAULT_CONTEXT.prove_queued.discard(key)
                 job(server.safe_client())
 
         passed = landing.latest_for("R")
@@ -8731,15 +8731,15 @@ class AutoLandServerAndStaticTest(LiveServerTestCase):
 
         # 1. Service goes down right before _prove_loop pops queued autoland job -> finishes infra_failed, frees repo
         server.tick()
-        self.assertIn("R", server._AUTOLAND_WAITING)
+        self.assertIn("R", server.DEFAULT_CONTEXT.autoland_waiting)
         with patch.object(server, "safe_client", lambda: None):
-            while not server._PROVE_QUEUE.empty():
-                key, job, needs_service = server._PROVE_QUEUE.get_nowait()
-                server._PROVE_QUEUED.discard(key)
+            while not server.DEFAULT_CONTEXT.prove_queue.empty():
+                key, job, needs_service = server.DEFAULT_CONTEXT.prove_queue.get_nowait()
+                server.DEFAULT_CONTEXT.prove_queued.discard(key)
                 self.assertFalse(needs_service, "autoland must not be dropped by _prove_loop when safe_client is None")
                 job(None)
-        self.assertNotIn("R", server._AUTOLAND_WAITING)
-        self.assertNotIn("R", server._LANDING)
+        self.assertNotIn("R", server.DEFAULT_CONTEXT.autoland_waiting)
+        self.assertNotIn("R", server.DEFAULT_CONTEXT.landing)
         latest = landing.latest_for("R")
         self.assertEqual(latest.status, "infra_failed")
 
@@ -8758,7 +8758,7 @@ class AutoLandServerAndStaticTest(LiveServerTestCase):
             dataclasses.replace(bp.entries[0], status="done", proof=None),))
         batch_mod.save(bp)
         commits_p = landing.active_pending_commits("R", repo_plan)
-        t_sum, t_spec = server._task_context_for_commits("R", commits_p)
+        t_sum, t_spec = server.DEFAULT_ORCHESTRATOR.task_context_for_commits("R", commits_p)
         self.assertTrue(any("Add keypad shortcut" in s for s in t_sum))
         self.assertTrue(any("Add keypad shortcut" in s for s in t_spec))
 
@@ -8817,7 +8817,7 @@ class AutoAnswerServerAndStaticTest(LiveServerTestCase):
         self._prove = server.prove_run
         server.client = lambda: Client(ServiceInfo(url=self.url, password="test-pw"))
         server.prove_run = green
-        server._PENDING_CACHE.update(at=0.0, value=0)
+        server.DEFAULT_CONTEXT.pending_cache.update(at=0.0, value=0)
 
     def tearDown(self):
         server.client = self._client
@@ -8835,7 +8835,7 @@ class AutoAnswerServerAndStaticTest(LiveServerTestCase):
         self.autoland_review.REVIEWS_DIR = self._rev_dir
         self.auto_answer.AUTO_ANSWERS_DIR = self._aa_dir
         registry.CONFIG_PATH = self._config
-        server._PENDING_CACHE.update(at=0.0, value=0)
+        server.DEFAULT_CONTEXT.pending_cache.update(at=0.0, value=0)
 
     def test_needs_you_hides_resolving_surfaces_escalated_with_live_hint_and_never_auto_answers_perms(self):
         c = server.client()
@@ -8918,9 +8918,9 @@ class AutoAnswerServerAndStaticTest(LiveServerTestCase):
         with patch.object(server.landing.emu_gate, "run_emu_gate", pass_emu), \
                 patch.object(server.landing.autoland_review, "run_review", pass_rev):
             server.tick()
-            while not server._PROVE_QUEUE.empty():
-                key, job, _ = server._PROVE_QUEUE.get_nowait()
-                server._PROVE_QUEUED.discard(key)
+            while not server.DEFAULT_CONTEXT.prove_queue.empty():
+                key, job, _ = server.DEFAULT_CONTEXT.prove_queue.get_nowait()
+                server.DEFAULT_CONTEXT.prove_queued.discard(key)
                 job(server.safe_client())
 
         _, _, fn_body = self.request("GET", "/api/field-notes")
@@ -8988,22 +8988,22 @@ class AutoAnswerServerAndStaticTest(LiveServerTestCase):
             return rec
 
         with patch.object(server.auto_answer, "resolve_question", side_effect=fake_save_and_resolve):
-            n1 = server._auto_answer_tick(c)
+            n1 = server.DEFAULT_ORCHESTRATOR.auto_answer_tick(c)
             self.assertEqual(n1, 2)
             # Wait briefly for daemon threads to complete
             for _ in range(100):
-                if len(spawned) == 2 and not server._AUTO_ANSWER_ACTIVE:
+                if len(spawned) == 2 and not server.DEFAULT_CONTEXT.auto_answer_active:
                     break
                 time.sleep(0.01)
             self.assertEqual(len(spawned), 2)
             # Second tick must not re-spawn already-resolved forms
-            self.assertEqual(server._auto_answer_tick(c), 0)
+            self.assertEqual(server.DEFAULT_ORCHESTRATOR.auto_answer_tick(c), 0)
 
         # Manual land via _land_bg must include repair auto-answer decisions via computed lineage_id
         rec_man = landing.new_record(
             "R", "main", landing.WORK_BRANCH, landing.ref_sha(self.repo, "main"), commits
         )
-        server._LANDING.add("R")
+        server.DEFAULT_CONTEXT.landing.add("R")
         server._land_bg(rec_man)
         fn = self.fieldnotes.load(rec_man.id)
         self.assertTrue(any(d.get("summary") == "Resolved repair" for d in fn.decisions), fn.decisions)
@@ -9062,7 +9062,7 @@ class AutopilotServerAndStaticTest(LiveServerTestCase):
     def tearDown(self):
         server.client = self._client
         self.fake.stop()
-        server._HUNT_STARTING.clear()
+        server.DEFAULT_CONTEXT.hunt_starting.clear()
         batch_mod.BATCH_DIR = self._batch_dir
         sweep_state.QUEUE_DIR = self._queue_dir
         proposals.PROPOSALS_DIR = self._proposals
@@ -9110,12 +9110,13 @@ class AutopilotServerAndStaticTest(LiveServerTestCase):
 
         # With autopilot disabled, _auto_dispatch ignores non-proposal bug tasks
         c = server.client()
-        self.assertEqual(server._auto_dispatch(c), 0)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.auto_dispatch(c), 0)
 
         # Enable autopilot (off_peak_only=False) -> _auto_dispatch picks up R:bug1
         self.autopilot.update_config({"enabled": True, "off_peak_only": False, "min_free_gb": 1.0})
-        with patch.object(server.dispatch, "start_entry", lambda *a, **kw: None):
-            self.assertEqual(server._auto_dispatch(c), 1)
+        import dispatch
+        with patch.object(dispatch, "start_entry", lambda *a, **kw: None):
+            self.assertEqual(server.DEFAULT_ORCHESTRATOR.auto_dispatch(c), 1)
         self.assertEqual(len(batch_mod.list_batches()), 1)
 
         # Clear batch so repo is idle -> _autopilot_tick hunts strictly on emulator-5554 (not PHYSICAL-HANDSET-999)
@@ -9135,10 +9136,10 @@ class AutopilotServerAndStaticTest(LiveServerTestCase):
         with patch.object(server, "probe_preflight", fake_preflight), \
                 patch.object(server.probe, "start", fake_probe_start), \
                 patch.object(server.autopilot, "budget_due", lambda *a, **kw: False):
-            n = server._autopilot_tick(c)
+            n = server.DEFAULT_ORCHESTRATOR.autopilot_tick(c)
             self.assertEqual(n, 1)
             for _ in range(100):
-                if started_probes and not server._HUNT_STARTING:
+                if started_probes and not server.DEFAULT_CONTEXT.hunt_starting:
                     break
                 time.sleep(0.01)
         self.assertEqual(serials_used, [emulator.EMU_SERIAL])
@@ -9148,7 +9149,7 @@ class AutopilotServerAndStaticTest(LiveServerTestCase):
         budget_calls = []
         with patch.object(server.autopilot, "budget_due", lambda *a, **kw: True), \
                 patch.object(server.budget, "run_once", lambda reg, guard=None: budget_calls.append(1) or {"status": "done"}):
-            self.assertGreaterEqual(server._autopilot_tick(c), 1)
+            self.assertGreaterEqual(server.DEFAULT_ORCHESTRATOR.autopilot_tick(c), 1)
             self.assertEqual(len(budget_calls), 1)
 
         crit_calls = []
@@ -9166,10 +9167,10 @@ class AutopilotServerAndStaticTest(LiveServerTestCase):
         with patch.object(server.autopilot, "budget_due", lambda *a, **kw: False), \
                 patch.object(server, "_latest_bundle", lambda r: ("run-hunt-1", fake_bnd) if r == "R" else None), \
                 patch.object(server.critique, "start", fake_crit_start):
-            self.assertEqual(server._autopilot_tick(c), 1)
+            self.assertEqual(server.DEFAULT_ORCHESTRATOR.autopilot_tick(c), 1)
             self.assertEqual(crit_calls, ["run-hunt-1"])
             # Idempotent: same bundle is not re-critiqued while running/done
-            self.assertEqual(server._autopilot_tick(c), 0)
+            self.assertEqual(server.DEFAULT_ORCHESTRATOR.autopilot_tick(c), 0)
         (critique.CRITIQUE_DIR / "R-c1.json").unlink(missing_ok=True)
 
         # Failed hunt preflight records backoff in last_hunt so tick does not hammer Gradle every 2s
@@ -9177,14 +9178,14 @@ class AutopilotServerAndStaticTest(LiveServerTestCase):
         with patch.object(server.autopilot, "budget_due", lambda *a, **kw: False), \
                 patch.object(server, "_latest_bundle", lambda r: None), \
                 patch.object(server, "probe_preflight", lambda *a: type("PF", (), {"ok": False, "build_sha": "", "note": "offline"})()):
-            self.assertEqual(server._autopilot_tick(c), 1)
+            self.assertEqual(server.DEFAULT_ORCHESTRATOR.autopilot_tick(c), 1)
             for _ in range(100):
-                if not server._HUNT_STARTING:
+                if not server.DEFAULT_CONTEXT.hunt_starting:
                     break
                 time.sleep(0.01)
             self.assertIn("R", self.autopilot.load_state()["last_hunt"])
             # Immediately subsequent tick backs off instead of retrying
-            self.assertEqual(server._autopilot_tick(c), 0)
+            self.assertEqual(server.DEFAULT_ORCHESTRATOR.autopilot_tick(c), 0)
 
     def test_budget_page_has_autopilot_controls_and_pins(self):
         _, _, idx_b = self.request("GET", "/")
@@ -9329,7 +9330,7 @@ class PatternsAndFactoryServerTest(LiveServerTestCase):
             plan_path="docs/plans/2026-11-26-timer-preset.md", queued_tasks=("plan:abc",),
             note="ok", started="2026-11-26T18:00:00Z", finished="2026-11-26T18:00:10Z",
         )
-        with patch.object(server.factory, "plan_feature", lambda *a, **kw: fake_job):
+        with patch.object(self.factory, "plan_feature", lambda *a, **kw: fake_job):
             s_p, _, pbody = self.request(
                 "POST", "/api/factory/plan",
                 json.dumps({"repo": "Clock", "prompt": "Add timer preset"}), HTTP,
@@ -9433,8 +9434,8 @@ class QuotaAndFailoverServerTest(AutopilotServerAndStaticTest):
         quota.STATE_PATH = self._orig_q_state
         critique_review.CRITIQUE_REVIEWS_DIR = self._orig_cr_dir
         quota.invalidate_cache()
-        server._AUTOLAND_WAITING.clear()
-        server._HUNT_STARTING.clear()
+        server.DEFAULT_CONTEXT.autoland_waiting.clear()
+        server.DEFAULT_CONTEXT.hunt_starting.clear()
         super().tearDown()
 
     def test_api_autopilot_returns_live_quota_and_updates_reserve(self):
@@ -9488,12 +9489,12 @@ class QuotaAndFailoverServerTest(AutopilotServerAndStaticTest):
 
         from unittest.mock import patch
         spawned_review = []
-        with patch.object(server, "_spawn_critique_review", lambda *a, **kw: spawned_review.append(a) or True):
+        with patch.object(server.DEFAULT_ORCHESTRATOR, "spawn_critique_review", lambda *a, **kw: spawned_review.append(a) or True):
             server.tick()
         self.assertEqual(spawned_review, [])
         self.assertTrue(inbox.is_file())  # held in skip_ingest, not ingested unreviewed
-        self.assertEqual(server._auto_land_tick(server.safe_client()), 0)
-        self.assertEqual(server._auto_answer_tick(server.safe_client()), 0)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.auto_land_tick(server.safe_client()), 0)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.auto_answer_tick(server.safe_client()), 0)
 
     def test_manual_proposal_approve_runs_when_autopilot_disabled_but_autopilot_proposal_waits(self):
         self.autopilot.update_config({"enabled": False})
@@ -9515,12 +9516,12 @@ class QuotaAndFailoverServerTest(AutopilotServerAndStaticTest):
         t_auto = fixqueue.approve_proposal(p_auto)
         proposals.mark("R", p_auto.id, status="approved", task_id=t_auto,
                        approved_by="autopilot", updated="2026-12-03T00:00:00Z")
-        self.assertEqual(server._auto_dispatch(server.safe_client()), 0)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.auto_dispatch(server.safe_client()), 0)
 
         # Manually approved proposal via HTTP route runs even with autopilot disabled
         s, _, body = self.request("POST", f"/api/proposals/{p_man.id}/approve", "{}", HTTP)
         self.assertEqual(s, 202, body)
-        self.assertEqual(server._auto_dispatch(server.safe_client()), 1)
+        self.assertEqual(server.DEFAULT_ORCHESTRATOR.auto_dispatch(server.safe_client()), 1)
         batches = [batch_mod.load(bid) for bid in batch_mod.list_batches()]
         self.assertEqual(len(batches), 1)
         self.assertEqual(batches[0].origin, "manual")
@@ -9613,7 +9614,7 @@ class QuotaAndFailoverServerTest(AutopilotServerAndStaticTest):
             b_man, entries=(dataclasses.replace(b_man.entries[0], status="running", session_id="ses_man"),),
         )
         batch_mod.save(b_man)
-        self.assertFalse(server._start_next(b_auto.id, server.safe_client()))
+        self.assertFalse(server.DEFAULT_ORCHESTRATOR.start_next(b_auto.id, server.safe_client()))
         self.assertEqual(batch_mod.load(b_auto.id).entries[0].status, "queued")
 
     def test_autopilot_disabled_on_opencode_go_still_allows_manual_critique_review_and_summary_fail_cleanly(self):
@@ -9640,7 +9641,7 @@ class QuotaAndFailoverServerTest(AutopilotServerAndStaticTest):
         }]), encoding="utf-8")
 
         spawned = []
-        with patch.object(server, "_spawn_critique_review", lambda *a, **kw: spawned.append(a) or True):
+        with patch.object(server.DEFAULT_ORCHESTRATOR, "spawn_critique_review", lambda *a, **kw: spawned.append(a) or True):
             server.tick()
         self.assertEqual(len(spawned), 1)
 

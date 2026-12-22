@@ -124,13 +124,13 @@ class OrchestratorTest(unittest.TestCase):
         finally:
             fake.stop()
 
-    def test_server_monkeypatch_propagates_to_orchestrator(self):
-        server._LANDING.add("Clock")
+    def test_server_context_landing_claim_propagates_to_orchestrator(self):
+        server.DEFAULT_CONTEXT.landing.add("Clock")
         try:
-            self.assertIn("Clock", orchestrator._busy_repos())
+            self.assertIn("Clock", server.DEFAULT_ORCHESTRATOR.busy_repos())
         finally:
-            server._LANDING.discard("Clock")
-        self.assertNotIn("Clock", orchestrator._busy_repos())
+            server.DEFAULT_CONTEXT.landing.discard("Clock")
+        self.assertNotIn("Clock", server.DEFAULT_ORCHESTRATOR.busy_repos())
 
     def test_startup_worktrees_prunes_orphaned_and_keeps_active_worktrees(self):
         import subprocess
@@ -176,16 +176,15 @@ class OrchestratorTest(unittest.TestCase):
     def test_prove_queued_retains_key_while_job_executes_blocking_duplicate_enqueue(self):
         import queue
         import threading
+        import appcontext
 
         class _StopLoop(BaseException):
             pass
 
-        orig_q = orchestrator._PROVE_QUEUE
-        orig_set = orchestrator._PROVE_QUEUED
-        test_q: queue.Queue = queue.Queue()
-        test_set: set = set()
-        orchestrator._PROVE_QUEUE = test_q
-        orchestrator._PROVE_QUEUED = test_set
+        ctx = appcontext.AppContext(safe_client_fn=lambda: None)
+        orch = orchestrator.Orchestrator(ctx)
+        test_q: queue.Queue = ctx.prove_queue
+        test_set: set = ctx.prove_queued
         started = threading.Event()
         release = threading.Event()
         finished = threading.Event()
@@ -205,7 +204,7 @@ class OrchestratorTest(unittest.TestCase):
 
         def _run_loop():
             try:
-                orchestrator._prove_loop()
+                orch.prove_loop()
             except _StopLoop:
                 pass
 
@@ -213,11 +212,11 @@ class OrchestratorTest(unittest.TestCase):
         t = threading.Thread(target=_run_loop, daemon=True)
         t.start()
         try:
-            orchestrator._enqueue(key, slow_job, needs_service=False)
+            orch.enqueue(key, slow_job, needs_service=False)
             self.assertTrue(started.wait(timeout=2), "job never started")
             self.assertIn(key, test_set,
-                          "_PROVE_QUEUED must retain key while job(c) runs")
-            orchestrator._enqueue(key, dup_job, needs_service=False)
+                          "prove_queued must retain key while job(c) runs")
+            orch.enqueue(key, dup_job, needs_service=False)
             self.assertTrue(test_q.empty(),
                             "duplicate enqueue must be suppressed while job runs")
             release.set()
@@ -227,86 +226,79 @@ class OrchestratorTest(unittest.TestCase):
                 threading.Event().wait(0.01)
                 deadline -= 1
             self.assertNotIn(key, test_set,
-                             "_PROVE_QUEUED must discard key after job finishes")
+                             "prove_queued must discard key after job finishes")
             self.assertEqual(calls, ["first"])
 
             # Verify needs_service=True with client=None also discards key
-            with patch.object(server, "safe_client", lambda: None):
-                orchestrator._enqueue(("b2", "t2"), dup_job, needs_service=True)
-                deadline = 50
-                while ("b2", "t2") in test_set and deadline > 0:
-                    threading.Event().wait(0.01)
-                    deadline -= 1
+            orch.enqueue(("b2", "t2"), dup_job, needs_service=True)
+            deadline = 50
+            while ("b2", "t2") in test_set and deadline > 0:
+                threading.Event().wait(0.01)
+                deadline -= 1
             self.assertNotIn(("b2", "t2"), test_set)
             self.assertEqual(calls, ["first"])
         finally:
             test_q.put((("__stop__",), stop_job, False))
             t.join(timeout=2)
-            orchestrator._PROVE_QUEUE = orig_q
-            orchestrator._PROVE_QUEUED = orig_set
 
     def test_enqueue_autoland_updates_claim_sets_under_dispatch_lock(self):
         import landing
-        import queue
+        import appcontext
+
+        ctx = appcontext.AppContext()
+        orch = orchestrator.Orchestrator(ctx)
 
         class _CheckedSet(set):
             def add(self, item):
-                if not orchestrator._DISPATCH_LOCK.locked():
-                    raise AssertionError(f"add({item!r}) without _DISPATCH_LOCK")
+                if not ctx.dispatch_lock.locked():
+                    raise AssertionError(f"add({item!r}) without dispatch_lock")
                 super().add(item)
 
             def discard(self, item):
-                if not orchestrator._DISPATCH_LOCK.locked():
-                    raise AssertionError(f"discard({item!r}) without _DISPATCH_LOCK")
+                if not ctx.dispatch_lock.locked():
+                    raise AssertionError(f"discard({item!r}) without dispatch_lock")
                 super().discard(item)
 
-        orig_waiting = orchestrator._AUTOLAND_WAITING
-        orig_landing = orchestrator._LANDING
-        orig_q = orchestrator._PROVE_QUEUE
-        orig_set = orchestrator._PROVE_QUEUED
         orig_land_dir = landing.LANDINGS_DIR
         landing.LANDINGS_DIR = self.tmp / "landings"
-        orchestrator._AUTOLAND_WAITING = _CheckedSet()
-        orchestrator._LANDING = _CheckedSet()
-        orchestrator._PROVE_QUEUE = queue.Queue()
-        orchestrator._PROVE_QUEUED = set()
+        ctx.autoland_waiting = _CheckedSet()
+        ctx.landing = _CheckedSet()
         seen_states = []
 
         def fake_autoland(*args, **kwargs):
             seen_states.append((
-                "Clock" in orchestrator._AUTOLAND_WAITING,
-                "Clock" in orchestrator._LANDING,
-                orchestrator._DISPATCH_LOCK.locked(),
+                "Clock" in ctx.autoland_waiting,
+                "Clock" in ctx.landing,
+                ctx.dispatch_lock.locked(),
             ))
             return None
 
         try:
             with patch.object(landing, "ref_sha", return_value="abc1234"), \
                     patch.object(landing, "autoland", side_effect=fake_autoland):
-                with orchestrator._DISPATCH_LOCK:
-                    orchestrator._enqueue_autoland(
+                with ctx.dispatch_lock:
+                    orch.enqueue_autoland(
                         "Clock", self.app_dir, "main", "foreman/work",
                         [{"sha": "abc1234", "subject": "fix", "when": ""}], "abc1234",
                     )
-                _key, job, _needs = orchestrator._PROVE_QUEUE.get_nowait()
+                _key, job, _needs = ctx.prove_queue.get_nowait()
                 job(None)
             self.assertEqual(seen_states, [(False, True, False)])
-            self.assertNotIn("Clock", orchestrator._AUTOLAND_WAITING)
-            self.assertNotIn("Clock", orchestrator._LANDING)
+            self.assertNotIn("Clock", ctx.autoland_waiting)
+            self.assertNotIn("Clock", ctx.landing)
         finally:
-            orchestrator._AUTOLAND_WAITING = orig_waiting
-            orchestrator._LANDING = orig_landing
-            orchestrator._PROVE_QUEUE = orig_q
-            orchestrator._PROVE_QUEUED = orig_set
             landing.LANDINGS_DIR = orig_land_dir
 
     def test_start_next_resume_critiques_and_autopilot_claim_slots_during_network_calls(self):
         import batch as batch_mod
         import dispatch
         import model_pool
+        import appcontext
         from sweepbridge import Task, save_queue
         import state as sweep_state
 
+        ctx = appcontext.AppContext()
+        orch = orchestrator.Orchestrator(ctx)
         orig_bdir = batch_mod.BATCH_DIR
         orig_qdir = sweep_state.QUEUE_DIR
         batch_mod.BATCH_DIR = self.tmp / "batches"
@@ -321,7 +313,7 @@ class OrchestratorTest(unittest.TestCase):
         }), encoding="utf-8")
         reg = registry.load()
         try:
-            # 1) _resume_queued_critiques reserves slot & busy repo during restart_queued
+            # 1) resume_queued_critiques reserves slot & busy repo during restart_queued
             harness.build_sample(appstate.RUNS_DIR / "run-1", app="Clock")
             crit = critique.Critique(
                 id="Clock-q1", repo="Clock", session_id="", status="queued",
@@ -333,26 +325,26 @@ class OrchestratorTest(unittest.TestCase):
 
             def fake_restart(*args, **kwargs):
                 observed.append((
-                    orchestrator._session_count(),
-                    "Clock" in orchestrator._busy_repos(),
-                    orchestrator._DISPATCH_LOCK.locked(),
+                    orch.session_count(),
+                    "Clock" in orch.busy_repos(),
+                    ctx.dispatch_lock.locked(),
                 ))
                 raise OSError("network flake")
 
             with patch.object(model_pool, "resolve_for_role",
                               return_value=({"providerID": "p", "id": "m"}, "paid")), \
                     patch.object(critique, "restart_queued", side_effect=fake_restart):
-                orchestrator._resume_queued_critiques(object(), reg, "full")
+                orch.resume_queued_critiques(object(), reg, "full")
             self.assertEqual(observed, [(1, True, False)])
-            self.assertEqual(orchestrator._session_count(), 0)
-            self.assertNotIn("Clock", orchestrator._busy_repos())
+            self.assertEqual(orch.session_count(), 0)
+            self.assertNotIn("Clock", orch.busy_repos())
             critique.save(critique.Critique(
                 id="Clock-q1", repo="Clock", session_id="", status="done",
                 note="", question=None, started="2026-12-04T00:00:00Z",
                 bundle="run-1",
             ))
 
-            # 2) _start_next reserves slot & busy repo during dispatch.start_entry
+            # 2) start_next reserves slot & busy repo during dispatch.start_entry
             save_queue("Clock", [Task(
                 id="t1", repo="Clock", rule_id="r", severity="S2",
                 finding_id="f1", summary="s", evidence=(), attempts=0, status="pending",
@@ -363,35 +355,35 @@ class OrchestratorTest(unittest.TestCase):
 
             def fake_start_entry(*args, **kwargs):
                 observed.append((
-                    orchestrator._session_count(),
-                    "Clock" in orchestrator._busy_repos(),
-                    orchestrator._DISPATCH_LOCK.locked(),
+                    orch.session_count(),
+                    "Clock" in orch.busy_repos(),
+                    ctx.dispatch_lock.locked(),
                 ))
                 raise ValueError("boom")
 
             with patch.object(model_pool, "select_dispatch_model",
                               return_value=({"providerID": "p", "id": "m"}, "paid")), \
                     patch.object(dispatch, "start_entry", side_effect=fake_start_entry):
-                self.assertFalse(orchestrator._start_next(b.id, object()))
+                self.assertFalse(orch.start_next(b.id, object()))
             self.assertEqual(observed, [(1, True, False)])
-            self.assertEqual(orchestrator._session_count(), 0)
-            self.assertNotIn("Clock", orchestrator._DISPATCH_STARTING)
-            self.assertNotIn("Clock", orchestrator._busy_repos())
+            self.assertEqual(orch.session_count(), 0)
+            self.assertNotIn("Clock", ctx.dispatch_starting)
+            self.assertNotIn("Clock", orch.busy_repos())
 
-            # 3) _autopilot_tick reserves slot & busy repo during critique.start
+            # 3) autopilot_tick reserves slot & busy repo during critique.start
             from bundle import read_bundle
             bnd = read_bundle(appstate.RUNS_DIR / "run-1")
             observed.clear()
 
             def fake_crit_start(*args, **kwargs):
                 observed.append((
-                    orchestrator._session_count(),
-                    "Clock" in orchestrator._busy_repos(),
-                    orchestrator._DISPATCH_LOCK.locked(),
+                    orch.session_count(),
+                    "Clock" in orch.busy_repos(),
+                    ctx.dispatch_lock.locked(),
                 ))
                 raise OSError("network down")
 
-            with patch.object(orchestrator, "_current_ap_mode",
+            with patch.object(orch, "current_ap_mode",
                               return_value=("full", "ok", autopilot.load_config(), None)), \
                     patch.object(autopilot, "prune_due", return_value=False), \
                     patch.object(autopilot, "pick_critique_candidate",
@@ -399,10 +391,10 @@ class OrchestratorTest(unittest.TestCase):
                     patch.object(model_pool, "resolve_for_role",
                                  return_value=({"providerID": "p", "id": "m"}, "paid")), \
                     patch.object(critique, "start", side_effect=fake_crit_start):
-                orchestrator._autopilot_tick(object())
+                orch.autopilot_tick(object())
             self.assertEqual(observed, [(1, True, False)])
-            self.assertEqual(orchestrator._session_count(), 0)
-            self.assertNotIn("Clock", orchestrator._busy_repos())
+            self.assertEqual(orch.session_count(), 0)
+            self.assertNotIn("Clock", orch.busy_repos())
         finally:
             batch_mod.BATCH_DIR = orig_bdir
             sweep_state.QUEUE_DIR = orig_qdir
@@ -412,8 +404,11 @@ class OrchestratorTest(unittest.TestCase):
         import io
         import landing
         import repair
+        import appcontext
         from runner import Refusal
 
+        ctx = appcontext.AppContext()
+        orch = orchestrator.Orchestrator(ctx)
         orig_ldir = landing.LANDINGS_DIR
         orig_rdir = repair.REPAIR_DIR
         landing.LANDINGS_DIR = self.tmp / "landings"
@@ -459,9 +454,9 @@ class OrchestratorTest(unittest.TestCase):
                     patch.object(repair, "start",
                                  side_effect=Refusal("Clock: worktree locked")), \
                     contextlib.redirect_stdout(buf):
-                done = orchestrator._auto_land_tick(object())
+                done = orch.auto_land_tick(object())
             self.assertEqual(done, 0)
-            self.assertNotIn("Clock", orchestrator._REPAIR_STARTING)
+            self.assertNotIn("Clock", ctx.repair_starting)
             self.assertIn("Clock", buf.getvalue())
             self.assertIn("worktree locked", buf.getvalue())
         finally:
@@ -469,21 +464,16 @@ class OrchestratorTest(unittest.TestCase):
             repair.REPAIR_DIR = orig_rdir
 
     def test_prove_loop_runs_distinct_repos_concurrently_and_serializes_same_repo(self):
-        import queue
         import threading
+        import appcontext
 
         class _StopLoop(BaseException):
             pass
 
-        orig_q = orchestrator._PROVE_QUEUE
-        orig_set = orchestrator._PROVE_QUEUED
-        orig_repos = getattr(orchestrator, "_PROVE_REPOS", None)
-        test_q: queue.Queue = queue.Queue()
-        test_set: set = set()
-        orchestrator._PROVE_QUEUE = test_q
-        orchestrator._PROVE_QUEUED = test_set
-        if orig_repos is not None:
-            orchestrator._PROVE_REPOS = {}
+        ctx = appcontext.AppContext()
+        orch = orchestrator.Orchestrator(ctx)
+        test_q = ctx.prove_queue
+        test_set = ctx.prove_queued
 
         registry.CONFIG_PATH.write_text(json.dumps({
             "max_concurrent": 2,
@@ -520,7 +510,6 @@ class OrchestratorTest(unittest.TestCase):
         def job_clock1(_c):
             _enter("Clock", "clock1")
             clock1_started.set()
-            # Must overlap with notes1 even though max_concurrent == 2 and clock2 is queued ahead of notes1!
             notes_started.wait(timeout=2)
             clock1_can_finish.wait(timeout=2)
             _exit("Clock", "clock1")
@@ -541,17 +530,16 @@ class OrchestratorTest(unittest.TestCase):
 
         def _run_loop():
             try:
-                orchestrator._prove_loop()
+                orch.prove_loop()
             except _StopLoop:
                 pass
 
         t = threading.Thread(target=_run_loop, daemon=True)
         t.start()
         try:
-            # Queue two jobs for Clock back-to-back, then one for Notes.
-            orchestrator._enqueue(("prove", "Clock", "t1"), job_clock1, needs_service=False)
-            orchestrator._enqueue(("prove", "Clock", "t2"), job_clock2, needs_service=False)
-            orchestrator._enqueue(("prove", "Notes", "t1"), job_notes1, needs_service=False)
+            orch.enqueue(("prove", "Clock", "t1"), job_clock1, needs_service=False)
+            orch.enqueue(("prove", "Clock", "t2"), job_clock2, needs_service=False)
+            orch.enqueue(("prove", "Notes", "t1"), job_notes1, needs_service=False)
 
             self.assertTrue(clock1_started.wait(timeout=2), "clock1 never started")
             self.assertTrue(notes_started.wait(timeout=2), "notes1 did not run concurrently with clock1")
@@ -562,15 +550,13 @@ class OrchestratorTest(unittest.TestCase):
         finally:
             test_q.put((("__stop__",), stop_job, False))
             t.join(timeout=2)
-            orchestrator._PROVE_QUEUE = orig_q
-            orchestrator._PROVE_QUEUED = orig_set
-            if orig_repos is not None:
-                orchestrator._PROVE_REPOS = orig_repos
 
     def test_autopilot_hunt_skips_when_emulator_busy_due_to_active_probe(self):
         import emu_gate
-        import emulator
+        import appcontext
 
+        ctx = appcontext.AppContext()
+        orch = orchestrator.Orchestrator(ctx)
         registry.CONFIG_PATH.write_text(json.dumps({
             "max_concurrent": 2,
             "model": "p/m",
@@ -580,14 +566,14 @@ class OrchestratorTest(unittest.TestCase):
             },
             "autopilot": {"enabled": True, "critique_enabled": False, "hunt_enabled": True},
         }), encoding="utf-8")
-        with patch.object(orchestrator, "_current_ap_mode",
+        with patch.object(orch, "current_ap_mode",
                           return_value=("full", "ok", autopilot.load_config(), None)), \
                 patch.object(autopilot, "prune_due", return_value=False), \
                 patch.object(autopilot, "budget_due", return_value=False), \
                 patch.object(autopilot, "pick_critique_candidate", return_value=None), \
                 patch.object(autopilot, "pick_hunt_candidate", return_value="Notes") as mock_pick, \
                 patch.object(emu_gate, "emulator_busy", return_value="active probe Clock-1", create=True):
-            done = orchestrator._autopilot_tick(object())
+            done = orch.autopilot_tick(object())
         self.assertEqual(done, 0)
         mock_pick.assert_not_called()
 
@@ -746,6 +732,300 @@ class BundlesCacheTest(unittest.TestCase):
         with patch.object(server, "read_bundle", new=lambda root: sentinel):
             got = server._bundles()
         self.assertEqual(got, [("run-a", sentinel)])
+
+
+class AppContextDecouplingTest(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        import batch as batch_mod
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self._runs = appstate.RUNS_DIR
+        self._bdir = batch_mod.BATCH_DIR
+        self._cdir = critique.CRITIQUE_DIR
+        self._prdir = probe.PROBES_DIR
+        appstate.RUNS_DIR = self.tmp / "runs"
+        batch_mod.BATCH_DIR = self.tmp / "batches"
+        critique.CRITIQUE_DIR = self.tmp / "critiques"
+        probe.PROBES_DIR = self.tmp / "probes"
+        appstate.RUNS_DIR.mkdir(parents=True)
+        batch_mod.BATCH_DIR.mkdir(parents=True)
+        critique.CRITIQUE_DIR.mkdir(parents=True)
+        probe.PROBES_DIR.mkdir(parents=True)
+
+    def tearDown(self):
+        import batch as batch_mod
+
+        appstate.RUNS_DIR = self._runs
+        batch_mod.BATCH_DIR = self._bdir
+        critique.CRITIQUE_DIR = self._cdir
+        probe.PROBES_DIR = self._prdir
+
+    def test_orchestrator_and_server_are_decoupled_without_bind_host_or_private_reexports(self):
+        import appcontext
+
+        self.assertFalse(hasattr(orchestrator, "bind_host"))
+        self.assertFalse(hasattr(orchestrator, "_HOST"))
+        self.assertFalse(hasattr(orchestrator, "_h"))
+        for name in (
+            "_DISPATCH_LOCK", "_LANDING", "_PROVE_QUEUE", "_PROVE_QUEUED",
+            "_HAND_PROVE_WAITING", "_AUTOLAND_WAITING", "_REPAIR_STARTING",
+            "_HUNT_STARTING", "_INSTALL_JOB", "_busy_repos", "_session_count",
+            "_auto_dispatch", "_auto_land_tick", "_autopilot_tick",
+        ):
+            self.assertFalse(hasattr(server, name), f"server.{name} must be removed")
+
+        ctx1 = appcontext.AppContext()
+        ctx2 = appcontext.AppContext()
+        orch1 = orchestrator.Orchestrator(ctx1)
+        orch2 = orchestrator.Orchestrator(ctx2)
+        ctx1.landing.add("Clock")
+        self.assertIn("Clock", orch1.busy_repos())
+        self.assertNotIn("Clock", orch2.busy_repos())
+
+    def test_batch_index_caches_and_preserves_lookup_semantics(self):
+        import appcontext
+        import batch as batch_mod
+
+        b1 = batch_mod.Batch(
+            id="Clock-1",
+            repo="Clock",
+            started="2026-12-01T00:00:00Z",
+            gate={"passed": True, "reason": "ok-1"},
+            entries=(
+                batch_mod.Entry(
+                    task_id="t1", repo="Clock", status="failed", note="boom",
+                    proof={"commit": "abc1234567"},
+                ),
+                batch_mod.Entry(
+                    task_id="t2", repo="Clock", status="done", note="fixed",
+                    proof={"commit": "abc1"},
+                ),
+            ),
+        )
+        b2 = batch_mod.Batch(
+            id="Clock-2",
+            repo="Clock",
+            started="2026-12-02T00:00:00Z",
+            gate={"passed": False, "reason": "fail-2"},
+            entries=(
+                batch_mod.Entry(
+                    task_id="t1", repo="Clock", status="done", note="recovered",
+                    proof=None,
+                ),
+                batch_mod.Entry(
+                    task_id="t3", repo="Clock", status="failed", note="still bad",
+                    proof={"commit": "def9999"},
+                ),
+            ),
+        )
+        batch_mod.save(b1)
+        batch_mod.save(b2)
+        idx = appcontext.BatchIndex()
+        orig_load = batch_mod.load
+        calls = []
+
+        def spy(bid):
+            calls.append(bid)
+            return orig_load(bid)
+
+        with patch.object(batch_mod, "load", side_effect=spy):
+            self.assertEqual(idx.last_gate_for("Clock"), {"passed": False, "reason": "fail-2"})
+            self.assertEqual(len(calls), 2)
+            calls.clear()
+            self.assertEqual(idx.task_last_error("Clock", "t1"), "")
+            self.assertEqual(idx.task_last_error("Clock", "t3"), "still bad")
+            self.assertEqual(idx.task_for_sha("Clock", "abc1"), "t2")
+            self.assertEqual(idx.task_for_sha("Clock", "abc123"), "t1")
+            self.assertEqual(idx.status_counts(), {"failed": 2, "done": 2})
+            self.assertEqual(len(idx.summary_matches_for("Clock")), 3)
+            self.assertEqual(calls, [], "unchanged batch directory must stay cached")
+
+            b3 = batch_mod.Batch(
+                id="Clock-3",
+                repo="Clock",
+                started="2026-12-03T00:00:00Z",
+                gate={"passed": True, "reason": "ok-3"},
+                entries=(
+                    batch_mod.Entry(
+                        task_id="t3", repo="Clock", status="done", note="", proof=None,
+                    ),
+                ),
+            )
+            batch_mod.save(b3)
+            self.assertEqual(idx.last_gate_for("Clock"), {"passed": True, "reason": "ok-3"})
+            self.assertEqual(idx.task_last_error("Clock", "t3"), "")
+            self.assertEqual(len(calls), 3)
+
+    def test_previous_bundle_uses_metadata_only_scan(self):
+        harness.write_bundle_at(appstate.RUNS_DIR / "run-1", app="Clock",
+                                started="2026-09-30T10:00:00Z")
+        harness.write_bundle_at(appstate.RUNS_DIR / "run-2", app="Clock",
+                                started="2026-09-30T10:05:00Z")
+        harness.write_bundle_at(appstate.RUNS_DIR / "run-other", app="Notes",
+                                started="2026-09-30T10:08:00Z")
+        corrupt = harness.write_bundle_at(appstate.RUNS_DIR / "run-3", app="Clock",
+                                          started="2026-09-30T10:10:00Z")
+        (corrupt / "logcat.txt").unlink()
+        harness.write_bundle_at(appstate.RUNS_DIR / "run-11", app="Clock",
+                                started="2026-09-30T10:55:00Z")
+
+        orig_read = server.read_bundle
+        seen_full = []
+
+        def spy_full(path):
+            seen_full.append(Path(path).name)
+            return orig_read(path)
+
+        with patch.object(server, "read_bundle", new=spy_full):
+            prev = server._previous_bundle("run-11")
+        self.assertIsNotNone(prev)
+        self.assertEqual(prev.root.name, "run-2")
+        self.assertEqual(seen_full, ["run-3", "run-2"])
+
+    def test_concurrent_caches_and_warning_dedup_are_thread_safe(self):
+        import io
+        import contextlib
+        import threading
+        import appcontext
+        import batch as batch_mod
+
+        harness.write_bundle_at(appstate.RUNS_DIR / "run-a", app="Clock")
+        batch_mod.save(batch_mod.new_batch("Clock", ["t1"], "2026-12-22T00:00:00Z"))
+        (critique.CRITIQUE_DIR / "bad-1.json").write_text("{corrupt", encoding="utf-8")
+
+        ctx = appcontext.AppContext()
+        errors: list[BaseException] = []
+        stderr_buf = io.StringIO()
+
+        def worker(i: int) -> None:
+            try:
+                for j in range(10):
+                    ctx.bundle_index.all_bundles(appstate.RUNS_DIR)
+                    ctx.batch_index.snapshot()
+                    ctx.critiques_or_warn()
+                    ctx.cached_pending_count(lambda: i + j, ttl=0.0)
+                    if j % 3 == 0:
+                        ctx.invalidate_pending_cache()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with contextlib.redirect_stderr(stderr_buf):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(stderr_buf.getvalue().count("skipping unreadable critique bad-1"), 1)
+
+        # In-flight pending computation must not clobber a concurrent invalidation.
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_count() -> int:
+            entered.set()
+            release.wait(timeout=2)
+            return 99
+
+        t = threading.Thread(target=lambda: ctx.cached_pending_count(slow_count, ttl=60.0))
+        t.start()
+        self.assertTrue(entered.wait(timeout=2))
+        ctx.invalidate_pending_cache()
+        release.set()
+        t.join(timeout=2)
+        self.assertEqual(ctx.pending_cache["at"], 0.0)
+
+    def test_ascii_port_and_content_length_validation_and_timeouts(self):
+        import io
+        import subprocess
+
+        self.assertIsNone(server._parse_host_port("localhost:٨٠"))
+        self.assertIsNone(server._parse_host_port("[::1]:²"))
+        self.assertEqual(server._parse_host_port("localhost:80"), ("localhost", 80))
+
+        for bad_len in ("-1", "+5", "1_0", "²", "٨٠"):
+            h = object.__new__(server.ForemanRequestHandler)
+            h.headers = {"Content-Length": bad_len}
+            h.rfile = io.BytesIO(b"{}")
+            payload, refusal = h._json_body()
+            self.assertIsNone(payload)
+            self.assertEqual(refusal[0], 400, f"should reject Content-Length={bad_len!r}")
+
+        recorded = {}
+
+        def fake_run(cmd, **kwargs):
+            recorded["cmd"] = cmd
+            recorded["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(server, "client", side_effect=OSError("down")), \
+                patch.object(server.subprocess, "run", side_effect=fake_run):
+            self.assertFalse(server.ensure_service())
+        self.assertEqual(recorded["kwargs"].get("timeout"), 30)
+
+        import routes_autopilot
+        import routes_landings
+        import routes_proposals
+        import routes_runs
+
+        for mod in (routes_autopilot, routes_proposals, routes_landings, routes_runs):
+            for table in ("GET_EXACT", "GET_PATTERNS", "POST_EXACT", "POST_PATTERNS"):
+                self.assertTrue(hasattr(mod, table), f"{mod.__name__}.{table} missing")
+
+    def test_batch_diff_timeout_and_land_bg_locked_discard(self):
+        import re
+        import subprocess
+        import appcontext
+        import batch as batch_mod
+        import landing
+        import routes_runs
+
+        b = batch_mod.new_batch("Clock", ["t1"], "2026-12-22T00:00:00Z")
+        batch_mod.save(b)
+        repo_dir = self.tmp / "Clock"
+        repo_dir.mkdir()
+        sent = {}
+
+        class _FakeReq:
+            path = f"/api/batches/{b.id}/diff?commits=abcdef1"
+
+            def _send(self, status, body, ctype):
+                sent["status"] = status
+                sent["body"] = body
+                return True
+
+        ctx = appcontext.AppContext(app_root_fn=lambda _r: repo_dir)
+        match = re.match(r"^/api/batches/([A-Za-z0-9._-]+)/diff$", f"/api/batches/{b.id}/diff")
+        seen_timeout = {}
+
+        def fake_git_timeout(cmd, **kwargs):
+            seen_timeout["val"] = kwargs.get("timeout")
+            raise subprocess.TimeoutExpired(cmd, 120)
+
+        with patch.object(routes_runs.subprocess, "run", side_effect=fake_git_timeout):
+            routes_runs._get_batch_diff(_FakeReq(), ctx, match)
+        self.assertEqual(seen_timeout["val"], 120)
+        self.assertEqual(sent["status"], 504)
+
+        class _CheckedSet(set):
+            def discard(self, item):
+                if not ctx.dispatch_lock.locked():
+                    raise AssertionError(f"discard({item!r}) without dispatch_lock")
+                super().discard(item)
+
+        orig_ldir = landing.LANDINGS_DIR
+        landing.LANDINGS_DIR = self.tmp / "landings"
+        try:
+            rec = landing.new_record("Clock", "main", "foreman/work", "aaa1111", [])
+            ctx.landing = _CheckedSet({"Clock"})
+            orch = orchestrator.Orchestrator(ctx)
+            with patch.object(landing, "land", side_effect=RuntimeError("boom")):
+                server._land_bg(rec, ctx=ctx, orch=orch)
+            self.assertNotIn("Clock", ctx.landing)
+        finally:
+            landing.LANDINGS_DIR = orig_ldir
 
 
 if __name__ == "__main__":
