@@ -27,16 +27,21 @@ from typing import Callable, Sequence
 
 import appstate
 import dispatch
+import kotlin_ast_lint
+import model_pool
 import pricing
 import quota
 import registry
+import runner
+import session_runner
+import slop_lint
+import store
 import usage as usage_mod
 from fixqueue import task_source
 from gate import run_gate
 from proof import verify
 from runner import (AlreadyFixed, GIT_TIMEOUT_S, format_commit_message,
                     prove_from_tree, run_gradle)
-from session_runner import poll_session
 from sweepbridge import Task, load_queue
 
 BENCH_DIR: Path = appstate.data_path("benchmarks")
@@ -159,30 +164,6 @@ class TrialResult:
     repo: str = ""
     base_sha: str = ""
     case_id: str = ""
-
-
-def _iso_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _int(value) -> int:
-    if isinstance(value, bool):
-        return 0
-    try:
-        n = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return n if n > 0 else 0
-
-
-def _float(value) -> float:
-    if isinstance(value, bool):
-        return 0.0
-    try:
-        n = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    return n if n > 0 else 0.0
 
 
 def _safe(value: str) -> str:
@@ -356,8 +337,83 @@ def remove_worktree(source: Path, dest: Path) -> None:
             capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
         if res.returncode != 0:
             shutil.rmtree(dest, ignore_errors=True)
-    subprocess.run(["git", "-C", str(source), "worktree", "prune"],
-                   capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+    runner.prune_worktrees(source)
+
+
+def _worktree_source_repo(worktree: Path) -> Path | None:
+    """Resolve the source git repository for a linked worktree, if readable."""
+    dot_git = worktree / ".git"
+    if not dot_git.is_file():
+        return None
+    try:
+        first = dot_git.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not first.startswith("gitdir:"):
+        return None
+    gitdir = Path(first.partition(":")[2].strip())
+    if not gitdir.is_absolute():
+        gitdir = (worktree / gitdir).resolve()
+    commondir = gitdir / "commondir"
+    if commondir.is_file():
+        try:
+            common = (gitdir / commondir.read_text(encoding="utf-8").strip()).resolve()
+            if common.name == ".git":
+                return common.parent
+        except OSError:
+            pass
+    if len(gitdir.parts) >= 3 and gitdir.parts[-3:-1] == (".git", "worktrees"):
+        return gitdir.parents[2]
+    return None
+
+
+def prune_orphan_worktrees(repo_paths: Sequence[Path],
+                           bench_dir: Path | None = None) -> int:
+    """Prune stale git worktree metadata and orphaned `BENCH_DIR` worktrees.
+
+    Preserves runs whose `result.json` records `keep_worktrees: true`.
+    """
+    seen_repos: set[Path] = set()
+    for raw in repo_paths:
+        rpath = Path(raw)
+        if rpath not in seen_repos:
+            seen_repos.add(rpath)
+            runner.prune_worktrees(rpath)
+
+    root = Path(bench_dir) if bench_dir is not None else Path(BENCH_DIR)
+    if not root.is_dir():
+        return 0
+
+    removed = 0
+    for run_dir in sorted(root.iterdir()):
+        if not run_dir.is_dir():
+            continue
+        result_file = run_dir / "result.json"
+        if result_file.is_file():
+            try:
+                meta = appstate.read_json(result_file, None, want=dict)
+            except (OSError, ValueError):
+                meta = None
+            if isinstance(meta, dict) and meta.get("keep_worktrees") is True:
+                continue
+        work_root = run_dir / "worktrees"
+        if not work_root.is_dir():
+            continue
+        for wt in sorted(work_root.iterdir()):
+            if not wt.is_dir():
+                continue
+            src = _worktree_source_repo(wt)
+            if src is not None and (src / ".git").exists():
+                remove_worktree(src, wt)
+                seen_repos.add(src)
+            else:
+                shutil.rmtree(wt, ignore_errors=True)
+            removed += 1
+        try:
+            work_root.rmdir()
+        except OSError:
+            pass
+    return removed
 
 
 def _quota_snapshot(client) -> dict:
@@ -371,7 +427,7 @@ def _quota_snapshot(client) -> dict:
     for name in ("rolling", "weekly", "monthly"):
         win = go.get(name)
         if isinstance(win, dict):
-            out[name] = round(_float(win.get("percent")), 4)
+            out[name] = round(store.safe_float(win.get("percent"), default=0.0, min_value=0.0), 4)
     return out
 
 
@@ -384,98 +440,21 @@ def _quota_delta(before: dict, after: dict) -> dict:
 
 
 def _session_usage(client, sid: str) -> dict:
-    if not sid:
-        return {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
-                "cache_read_tokens": 0, "cache_write_tokens": 0,
-                "recorded_cost_usd": 0.0}
-    try:
-        session = client.session(sid) or {}
-    except Exception:                                      # noqa: BLE001
-        session = {}
-    tokens = session.get("tokens") if isinstance(session.get("tokens"), dict) else {}
-    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    session: dict = {}
+    if sid:
+        try:
+            session = client.session(sid) or {}
+        except Exception:                                  # noqa: BLE001
+            session = {}
+    extracted = usage_mod.extract_session_tokens(session)
     return {
-        "input_tokens": _int(tokens.get("input")),
-        "output_tokens": _int(tokens.get("output")),
-        "reasoning_tokens": _int(tokens.get("reasoning")),
-        "cache_read_tokens": _int(cache.get("read")),
-        "cache_write_tokens": _int(cache.get("write")),
-        "recorded_cost_usd": round(_float(session.get("cost")), 6),
+        "input_tokens": extracted["input_tokens"],
+        "output_tokens": extracted["output_tokens"],
+        "reasoning_tokens": extracted["reasoning_tokens"],
+        "cache_read_tokens": extracted["cache_read_tokens"],
+        "cache_write_tokens": extracted["cache_write_tokens"],
+        "recorded_cost_usd": round(extracted["cost_usd"], 6),
     }
-
-
-def _rates_from_cost(cost: object) -> tuple[dict | None, bool]:
-    if isinstance(cost, list):
-        base = next((c for c in cost if isinstance(c, dict)
-                     and ("input" in c or "output" in c)), None)
-        tiered = len(cost) > 1
-    elif isinstance(cost, dict):
-        if "input" not in cost and "output" not in cost:
-            return None, False
-        base = cost
-        tiered = bool(cost.get("tiers") or cost.get("context_over_200k"))
-    else:
-        return None, False
-    if not isinstance(base, dict):
-        return None, False
-    cache = base.get("cache") if isinstance(base.get("cache"), dict) else {}
-    return {
-        "input": _float(base.get("input")),
-        "output": _float(base.get("output")),
-        "cache_read": _float(base.get("cache_read", cache.get("read"))),
-        "cache_write": _float(base.get("cache_write", cache.get("write"))),
-    }, tiered
-
-
-def _live_prices(client) -> dict[str, dict]:
-    try:
-        rows = client.models()
-    except Exception:                                      # noqa: BLE001
-        return {}
-    out: dict[str, dict] = {}
-    for row in rows or ():
-        if not isinstance(row, dict):
-            continue
-        provider = str(row.get("providerID") or "").strip()
-        model_id = str(row.get("modelID") or row.get("id") or "").strip()
-        if not provider or not model_id:
-            continue
-        rates, tiered = _rates_from_cost(row.get("cost"))
-        if rates is None:
-            continue
-        key = f"{provider}/{model_id}"
-        out[key] = {
-            "key": key, "provider": provider, "model_id": model_id,
-            "name": str(row.get("name") or model_id), "rates": rates,
-            "tiered": tiered,
-            "free": rates["input"] == 0 and rates["output"] == 0,
-            "aliases": [],
-        }
-    return out
-
-
-def _rates_for(model_key: str, ref_prices: dict, live_prices: dict):
-    base = model_key.partition("#")[0]
-    if base in ref_prices:
-        return ref_prices[base]
-    if base in live_prices:
-        return live_prices[base]
-    model_id = base.split("/", 1)[-1]
-    for price in ref_prices.values():
-        if model_id == price.get("model_id") or model_id in (price.get("aliases") or ()):
-            return price
-    for price in live_prices.values():
-        if model_id == price.get("model_id"):
-            return price
-    return None
-
-
-def _plan_for(model_key: str, rates: dict | None) -> str:
-    if rates and rates.get("input", 0) == 0 and rates.get("output", 0) == 0:
-        return "free"
-    if model_key.partition("#")[0].startswith("opencode-go/"):
-        return "opencode-go"
-    return "metered"
 
 
 def _estimate_cost(usage_row: dict, rates: dict | None) -> float | None:
@@ -489,25 +468,6 @@ def _estimate_cost(usage_row: dict, rates: dict | None) -> float | None:
         "cache_write": usage_row.get("cache_write_tokens", 0),
     }
     return round(usage_mod.estimate_cost(tokens, rates), 6)
-
-
-def _is_billing_error(text: str) -> bool:
-    low = str(text or "").lower()
-    return any(tok in low for tok in (
-        "402:", "http 402", "status 402",
-        "credits are depleted", "insufficient_quota",
-        "prepayment credits", "payment required",
-    ))
-
-
-def _is_quota_error(text: str) -> bool:
-    if _is_billing_error(text):
-        return True
-    low = str(text or "").lower()
-    return any(tok in low for tok in (
-        "provider.quota", "429:", "http 429", "status 429",
-        "rate-limit", "rate limit", "exceeded your current quota",
-    ))
 
 
 def _trial_spend_usd(result: TrialResult) -> float:
@@ -529,44 +489,21 @@ def _interrupt(client, sid: str) -> None:
 
 def _wait_for_turn(client, sid: str, poll_interval_s: float,
                    timeout_s: float) -> tuple[str, str]:
-    started = time.monotonic()
-    deadline = started + max(0.1, float(timeout_s))
-    down_since: float | None = None
-    sleep_s = max(0.001, float(poll_interval_s))
-    while True:
-        now = time.monotonic()
-        if now > deadline:
-            _interrupt(client, sid)
-            return "timeout", f"turn timed out after {timeout_s:g}s"
-        try:
-            res = poll_session(client, sid)
-        except Exception as exc:                           # noqa: BLE001
-            return "error", f"{type(exc).__name__}: {exc}"[:300]
-        if res.state == "succeeded":
-            return "succeeded", ""
-        if res.state == "failed":
-            detail = (res.error_note or res.error_text
-                      or (f"session {res.outcome}" if res.outcome
-                          else "session failed"))
-            kind = "error" if _is_quota_error(detail) else "failed"
-            return kind, detail[:300]
-        if res.state == "parked":
-            _interrupt(client, sid)
-            snap = res.park_snapshot or {}
-            title = str(snap.get("title") or "")
-            note = f"agent parked ({snap.get('kind', 'question')})"
-            if title:
-                note += f": {title}"
-            return "parked", note[:300]
-        if res.state == "paused":
-            now2 = time.monotonic()
-            if down_since is None:
-                down_since = now2
-            if now2 - down_since >= UNAVAILABLE_GRACE_S:
-                return "error", "OpenCode service unavailable during turn"
-        else:
-            down_since = None
-        time.sleep(min(sleep_s, max(0.0, deadline - time.monotonic())))
+    res = session_runner.wait_for_turn(
+        client,
+        sid,
+        timeout_s=max(0.1, float(timeout_s)),
+        poll_interval_s=max(0.001, float(poll_interval_s)),
+        unavailable_grace_s=UNAVAILABLE_GRACE_S,
+        interrupt_on_park=True,
+        interrupt_on_timeout=True,
+    )
+    if res.state == "failed":
+        kind = "error" if model_pool.is_quota_error(res.note) else "failed"
+        return kind, res.note[:300]
+    if res.state == "service_unavailable":
+        return "error", res.note[:300]
+    return res.state, res.note[:300]
 
 
 def _changed_files(worktree: Path, base_sha: str = "") -> tuple[str, ...]:
@@ -575,6 +512,45 @@ def _changed_files(worktree: Path, base_sha: str = "") -> tuple[str, ...]:
     if res.returncode != 0:
         return ()
     return tuple(line.strip() for line in res.stdout.splitlines() if line.strip())
+
+
+def _diff_text(worktree: Path, base_sha: str = "") -> str:
+    ref = base_sha or "HEAD~1"
+    res = _git(worktree, "-c", "color.ui=false", "diff", ref)
+    return res.stdout if res.returncode == 0 else ""
+
+
+def _tier2a_feedback(blockers: Sequence, *, include_marker_hint: bool = False) -> str:
+    lines = [
+        "The deterministic anti-slop check (Tier 2a) found blocker(s). "
+        "Fix every blocker below, then stop.",
+    ]
+    if include_marker_hint:
+        lines.append("Leave .foreman-test naming the covering test, as before.")
+    for f in blockers[:10]:
+        loc = f"{f.file}:{f.line}" if f.line else f.file
+        lines.append(f"- [{f.rule_id}] {loc}: {f.summary}")
+    return "\n".join(lines)
+
+
+def _check_tier2a(worktree: Path, base_sha: str,
+                  files_changed: tuple[str, ...],
+                  *, include_marker_hint: bool = False) -> tuple[bool, str, str]:
+    changed = files_changed or _changed_files(worktree, base_sha)
+    diff_text = _diff_text(worktree, base_sha)
+    slop_report = slop_lint.check_diff(diff_text, changed)
+    ast_report = kotlin_ast_lint.check_files(worktree, changed)
+    combined_blockers = slop_report.blockers + ast_report.blockers
+    if not combined_blockers:
+        return True, "", ""
+    parts = [p for p in (
+        slop_report.summary if not slop_report.passed else "",
+        ast_report.summary if not ast_report.passed else "",
+    ) if p]
+    note = f"slop: {'; '.join(parts)}"[:300]
+    feedback = _tier2a_feedback(
+        combined_blockers, include_marker_hint=include_marker_hint)
+    return False, note, feedback
 
 
 def _diff_stat(worktree: Path, base_sha: str) -> str:
@@ -602,7 +578,7 @@ def _evaluate_plan_gate(task: Task, worktree: Path,
         return {
             "status": "retry",
             "note": "no change landed: the plan task made no edit",
-            "feedback": dispatch._plan_feedback(no_change=True),
+            "feedback": dispatch.plan_feedback(no_change=True),
             "gate_ok": None,
         }
     try:
@@ -614,21 +590,41 @@ def _evaluate_plan_gate(task: Task, worktree: Path,
             check=True, capture_output=True, timeout=GIT_TIMEOUT_S)
         gate = run_gate(Path(worktree), run)
     except Exception as exc:                               # noqa: BLE001
-        dispatch._restore(Path(worktree))
+        dispatch.restore_worktree(Path(worktree))
         return {"status": "failed",
                 "note": f"{type(exc).__name__}: {exc}"[:300],
                 "feedback": "", "gate_ok": False}
     if gate.passed:
+        files_changed = _changed_files(worktree, base_sha)
+        lint_ok, lint_note, lint_feedback = _check_tier2a(
+            Path(worktree), base_sha, files_changed)
+        if not lint_ok:
+            return {
+                "status": "retry",
+                "note": lint_note,
+                "feedback": lint_feedback,
+                "gate_ok": True,
+                "files_changed": files_changed,
+            }
         return {"status": "done",
                 "note": "full-suite gate passed (no covering test)",
                 "feedback": "", "gate_ok": True,
-                "files_changed": _changed_files(worktree, base_sha)}
+                "files_changed": files_changed}
     return {
         "status": "retry",
         "note": f"gate: {gate.reason}"[:300],
-        "feedback": dispatch._plan_feedback(gate=gate),
+        "feedback": dispatch.plan_feedback(gate=gate),
         "gate_ok": False,
     }
+
+
+def _reset_mixed_to_base(worktree: Path, base_sha: str) -> None:
+    """Rewind HEAD to `base_sha` while keeping working-tree edits for the next retry."""
+    if not base_sha:
+        return
+    head = _git(worktree, "rev-parse", "HEAD")
+    if head.returncode == 0 and head.stdout.strip() != base_sha:
+        _git(worktree, "reset", "--mixed", base_sha)
 
 
 def run_trial(client, *, repo: str, task: Task, model_key: str,
@@ -642,9 +638,9 @@ def run_trial(client, *, repo: str, task: Task, model_key: str,
               turn_timeout_s: float = TURN_TIMEOUT_S) -> TrialResult:
     """Run one task on one model in an isolated worktree."""
     started = time.monotonic()
-    price = _rates_for(model_key, ref_prices or {}, live_prices or {})
+    price = pricing.rates_for(model_key, ref_prices or {}, live_prices or {})
     rates = price["rates"] if isinstance(price, dict) else None
-    plan = _plan_for(model_key, rates)
+    plan = pricing.plan_for(model_key, rates)
     track_quota = plan == "opencode-go"
     quota_before = _quota_snapshot(client) if track_quota else {}
     if not base_sha:
@@ -682,7 +678,7 @@ def run_trial(client, *, repo: str, task: Task, model_key: str,
                 note = turn_note
                 break
             feedback = ""
-            if dispatch._plan_gate_only(task, Path(worktree)):
+            if dispatch.plan_gate_only(task, Path(worktree)):
                 outcome = _evaluate_plan_gate(
                     task, Path(worktree), run, base_sha=base_sha)
                 gate_ok = outcome.get("gate_ok", gate_ok)
@@ -702,7 +698,7 @@ def run_trial(client, *, repo: str, task: Task, model_key: str,
                 try:
                     proof = prove_from_tree(
                         repo, task.id, Path(worktree), run,
-                        scope=dispatch._scope_for(task),
+                        scope=dispatch.scope_for_task(task),
                         commit_title=task.summary)
                     verdict = verify(proof)
                     proof_ok = verdict.ok
@@ -713,20 +709,27 @@ def run_trial(client, *, repo: str, task: Task, model_key: str,
                         gate = run_gate(Path(worktree), run)
                         gate_ok = gate.passed
                         if gate.passed:
-                            status = "done"
-                            note = "proof and gate passed"
-                            break
-                        feedback = dispatch._feedback(proof, verdict, gate)
-                        note = f"gate: {gate.reason}"[:300]
+                            lint_ok, lint_note, lint_feedback = _check_tier2a(
+                                Path(worktree), base_sha, files_changed,
+                                include_marker_hint=True)
+                            if lint_ok:
+                                status = "done"
+                                note = "proof and gate passed"
+                                break
+                            feedback = lint_feedback
+                            note = lint_note
+                        else:
+                            feedback = dispatch.build_feedback(proof, verdict, gate)
+                            note = f"gate: {gate.reason}"[:300]
                     else:
-                        feedback = dispatch._feedback(proof, verdict, None)
+                        feedback = dispatch.build_feedback(proof, verdict, None)
                         note = "; ".join(verdict.failures)[:300]
                 except AlreadyFixed as exc:
                     status = "rejected"
                     note = str(exc)[:300]
                     break
                 except Exception as exc:                   # noqa: BLE001
-                    dispatch._restore(Path(worktree))
+                    dispatch.restore_worktree(Path(worktree))
                     status = "failed"
                     note = f"{type(exc).__name__}: {exc}"[:300]
                     break
@@ -734,6 +737,7 @@ def run_trial(client, *, repo: str, task: Task, model_key: str,
                 status = "failed"
                 note = note or "exhausted attempts"
                 break
+            _reset_mixed_to_base(Path(worktree), base_sha)
             try:
                 client.prompt(sid, feedback)
             except Exception as exc:                       # noqa: BLE001
@@ -1167,7 +1171,8 @@ def run_benchmark(*, model_values: Sequence[str],
             raise RuntimeError(f"OpenCode service unavailable: {exc}") from exc
     run = run or run_gradle
     ref_prices, _meta = pricing.reference_catalog()
-    live_prices = _live_prices(client)
+    live_prices = pricing.live_prices(client)
+    prune_orphan_worktrees([rpath for _, rpath in resolved_cases], bench_dir=BENCH_DIR)
     run_id = "bench-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = Path(BENCH_DIR) / run_id
     work_root = run_dir / "worktrees"
@@ -1177,7 +1182,7 @@ def run_benchmark(*, model_values: Sequence[str],
         out_path = run_dir / "result.json"
     else:
         out_path = Path(out_path)
-    started = _iso_now()
+    started = store.utc_stamp()
     results: list[TrialResult] = []
     total_cases = int(trials) * len(resolved_cases) * len(model_refs)
     case_no = 0
@@ -1219,11 +1224,11 @@ def run_benchmark(*, model_values: Sequence[str],
                         poll_interval_s=poll_interval_s,
                         turn_timeout_s=turn_timeout_s)
                 except Exception as exc:                   # noqa: BLE001
-                    price = _rates_for(model_key, ref_prices, live_prices)
+                    price = pricing.rates_for(model_key, ref_prices, live_prices)
                     rates = price["rates"] if isinstance(price, dict) else None
                     result = TrialResult(
                         run_id=run_id, model=model_key,
-                        plan=_plan_for(model_key, rates),
+                        plan=pricing.plan_for(model_key, rates),
                         task_id=case.task.id,
                         task_source=task_source(case.task),
                         trial=trial, status="error", success=False,
@@ -1243,7 +1248,7 @@ def run_benchmark(*, model_values: Sequence[str],
                         remove_worktree(case_repo_path, dest)
                 results.append(result)
                 total_spend += _trial_spend_usd(result)
-                if result.status == "error" and _is_billing_error(result.note):
+                if result.status == "error" and model_pool.is_billing_error(result.note):
                     stop_reason = f"provider billing error: {result.note[:140]}"
                 appstate.write_json(out_path, _build_report(
                     run_id=run_id, repo=report_repo, repo_path=report_repo_path,
@@ -1269,7 +1274,7 @@ def run_benchmark(*, model_values: Sequence[str],
     report = _build_report(
         run_id=run_id, repo=report_repo, repo_path=report_repo_path,
         base_ref=report_base_ref, base_sha=report_base_sha, started=started,
-        finished=_iso_now(),
+        finished=store.utc_stamp(),
         status="stopped" if stop_reason else "completed",
         trials=trials, cases=cases,
         model_refs=model_refs, results=results, weights=weights,

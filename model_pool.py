@@ -123,6 +123,19 @@ _CONTEXT_LIMIT_RE = re.compile(
     r"(?i)\b(context[\s_-]*(length|limit|window)|maximum context|max[\s_-]*tokens"
     r"|prompt is too long|token limit exceeded)\b"
 )
+_BILLING_RE = re.compile(
+    r"(?i)("
+    rf"{_HTTP_PREFIX}402\b"
+    r"|\b402\s*[:=-]"
+    r"|credits\s+are\s+depleted"
+    r"|insufficient[\s_-]*quota"
+    r"|prepayment\s+credits"
+    r"|payment\s+required"
+    r")"
+)
+_EXTRA_QUOTA_RE = re.compile(
+    r"(?i)(provider\.quota|exceeded\s+your\s+current\s+quota)"
+)
 
 
 def _now_utc(now: datetime | None = None) -> datetime:
@@ -168,6 +181,24 @@ def is_rate_limit_error(text: str) -> bool:
 def is_context_limit_error(text: str) -> bool:
     """True when an error message indicates context window exhaustion."""
     return bool(text and _CONTEXT_LIMIT_RE.search(str(text)))
+
+
+def is_billing_error(text: str) -> bool:
+    """True when an error indicates exhausted credits or HTTP 402 payment required."""
+    return bool(text and _BILLING_RE.search(str(text)))
+
+
+def is_quota_error(text: str) -> bool:
+    """True when an error indicates billing, quota, free-limit, or rate-limit failure."""
+    if not text:
+        return False
+    s = str(text)
+    if is_billing_error(s):
+        return True
+    return (
+        classify_error(s) in ("free_limit", "rate_limit")
+        or bool(_EXTRA_QUOTA_RE.search(s))
+    )
 
 
 def _format_error_obj(err: object) -> str:
@@ -223,7 +254,7 @@ def extract_session_error(messages: Sequence[dict] | None) -> str:
 
 
 def classify_error(exc_or_text: str | Exception | None) -> str:
-    """Classify an exception or error text into a canonical failover category."""
+    """Classify an exception or error text into a canonical category."""
     text = str(exc_or_text or "").strip()
     if not text:
         return ""
@@ -235,6 +266,8 @@ def classify_error(exc_or_text: str | Exception | None) -> str:
         return "rate_limit"
     if _CONTEXT_LIMIT_RE.search(text):
         return "context_limit"
+    if _BILLING_RE.search(text):
+        return "billing"
     return ""
 
 

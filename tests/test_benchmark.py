@@ -294,10 +294,33 @@ class ScoringTest(unittest.TestCase):
                 benchmark.parse_weights(bad)
 
     def test_empty_cost_dict_is_not_treated_as_free(self):
-        self.assertEqual(benchmark._rates_from_cost({}), (None, False))
-        rates, tiered = benchmark._rates_from_cost({"input": 0, "output": 0})
+        import pricing
+        import usage as usage_mod
+
+        self.assertEqual(pricing.rates_from_cost({}), (None, False))
+        rates, tiered = pricing.rates_from_cost({"input": 0, "output": 0})
         self.assertEqual(rates["input"], 0.0)
         self.assertFalse(tiered)
+        self.assertEqual(pricing.plan_for("opencode/free-m", rates), "free")
+        self.assertEqual(
+            pricing.plan_for("opencode-go/m", {"input": 1.0, "output": 2.0}),
+            "opencode-go",
+        )
+        self.assertEqual(
+            pricing.plan_for("deepseek/m", {"input": 1.0, "output": 2.0}),
+            "metered",
+        )
+        extracted = usage_mod.extract_session_tokens({
+            "tokens": {"input": 120, "output": 30, "reasoning": 10,
+                       "cache": {"read": 50, "write": 5}},
+            "cost": 0.1234567,
+        })
+        self.assertEqual(extracted["input_tokens"], 120)
+        self.assertEqual(extracted["output_tokens"], 30)
+        self.assertEqual(extracted["reasoning_tokens"], 10)
+        self.assertEqual(extracted["cache_read_tokens"], 50)
+        self.assertEqual(extracted["cache_write_tokens"], 5)
+        self.assertAlmostEqual(extracted["cost_usd"], 0.1234567)
 
     def test_missing_cost_row_uses_known_count_and_nonempty_plan(self):
         rows = [
@@ -777,17 +800,23 @@ class BenchmarkIntegrationTest(BenchmarkTestBase):
         self.assertIn("stopped early", benchmark.format_report(report))
 
     def test_quota_and_billing_errors_are_classified_and_402_aborts(self):
+        import model_pool
+        import session_runner
         from session_runner import PollResult
         save_queue("R", [task("t1"), task("t2")])
 
-        self.assertTrue(benchmark._is_quota_error("provider.quota: 429: rate limit"))
-        self.assertFalse(benchmark._is_billing_error("provider.quota: 429: rate limit"))
-        self.assertTrue(benchmark._is_billing_error("402: Your prepayment credits are depleted."))
+        self.assertTrue(model_pool.is_quota_error("provider.quota: 429: rate limit"))
+        self.assertFalse(model_pool.is_billing_error("provider.quota: 429: rate limit"))
+        self.assertTrue(model_pool.is_billing_error("402: Your prepayment credits are depleted."))
+        self.assertEqual(
+            model_pool.classify_error("402: Your prepayment credits are depleted."),
+            "billing",
+        )
 
         noop = lambda client, sid, n, text: None
         p429 = PollResult(state="failed", outcome="failed",
                           error_note="session failed: provider.quota: 429: rate limit")
-        with patch.object(benchmark, "poll_session", return_value=p429):
+        with patch.object(session_runner, "poll_session", return_value=p429):
             r429 = self.run_bench(noop, task_ids=("t1",))
         self.assertEqual(r429["results"][0]["status"], "error")
         self.assertIn("429", r429["results"][0]["note"])
@@ -797,12 +826,202 @@ class BenchmarkIntegrationTest(BenchmarkTestBase):
             state="failed", outcome="failed",
             error_note="session failed: provider.quota: 402: Your prepayment credits are depleted.",
         )
-        with patch.object(benchmark, "poll_session", return_value=p402):
+        with patch.object(session_runner, "poll_session", return_value=p402):
             r402 = self.run_bench(noop, task_ids=("t1", "t2"))
         self.assertEqual(len(r402["results"]), 1)
         self.assertEqual(r402["results"][0]["status"], "error")
         self.assertEqual(r402["status"], "stopped")
         self.assertIn("billing", r402["stop_reason"])
+
+    def test_tier2a_slop_blocker_fails_proof_trial_and_retries_with_feedback(self):
+        save_queue("R", [task("t1")])
+        slop_code = "fun f() { try { work() } catch (e: Exception) {} }\n"
+        clean_code = "fun f() { try { work() } catch (e: Exception) { log(e) } }\n"
+
+        def slop_run(cmd, path):
+            content = (Path(path) / "X.kt").read_text(encoding="utf-8")
+            if "--tests" in cmd:
+                red = content == "one\n"
+                return Step(command=" ".join(cmd), exit_code=1 if red else 0,
+                            stdout="", stderr="", test_count=4, failures=1 if red else 0)
+            if ":app:testDebugUnitTest" in cmd:
+                return Step(command=" ".join(cmd), exit_code=0, stdout="",
+                            stderr="", test_count=4, failures=0)
+            return Step(command=" ".join(cmd), exit_code=0, stdout="",
+                        stderr="", test_count=None, failures=None)
+
+        def always_slop(client, sid, n, text):
+            d = client.dirs[sid]
+            (d / "X.kt").write_text(slop_code, encoding="utf-8")
+            (d / ".foreman-test").write_text("com.example.Test\n", encoding="utf-8")
+            client.fake.turn(sid)
+
+        client1 = ScriptedClient(self.real_client, self.fake, always_slop)
+        rep1 = benchmark.run_benchmark(
+            repo="R", repo_path=self.repo,
+            model_values=["deepseek/deepseek-v4.1-flash"],
+            task_ids=["t1"], trials=1, base_ref="HEAD",
+            client=client1, run=slop_run, max_attempts=1,
+            poll_interval_s=0.001, turn_timeout_s=5.0,
+        )
+        row1 = rep1["results"][0]
+        self.assertEqual(row1["status"], "failed")
+        self.assertFalse(row1["success"])
+        self.assertTrue(row1["proof_ok"])
+        self.assertTrue(row1["gate_ok"])
+        self.assertIn("slop", row1["note"].lower())
+        self.assertIn("swallowed-exception", row1["note"])
+
+        def fix_on_retry(client, sid, n, text):
+            d = client.dirs[sid]
+            if n == 1:
+                (d / "X.kt").write_text(slop_code, encoding="utf-8")
+            else:
+                self.assertIn("swallowed-exception", text)
+                (d / "X.kt").write_text(clean_code, encoding="utf-8")
+            (d / ".foreman-test").write_text("com.example.Test\n", encoding="utf-8")
+            client.fake.turn(sid)
+
+        client2 = ScriptedClient(self.real_client, self.fake, fix_on_retry)
+        rep2 = benchmark.run_benchmark(
+            repo="R", repo_path=self.repo,
+            model_values=["deepseek/deepseek-v4.1-flash"],
+            task_ids=["t1"], trials=1, base_ref="HEAD",
+            client=client2, run=slop_run, max_attempts=2,
+            poll_interval_s=0.001, turn_timeout_s=5.0,
+        )
+        row2 = rep2["results"][0]
+        self.assertEqual(row2["status"], "done", row2["note"])
+        self.assertTrue(row2["success"])
+        self.assertEqual(row2["attempts"], 2)
+
+    def test_tier2a_slop_blocker_fails_plan_gate_trial(self):
+        save_queue("R", [task("plan:p1", rule_id="plan-task", summary="Add helper")])
+
+        def script(client, sid, n, text):
+            d = client.dirs[sid]
+            (d / "X.kt").write_text(
+                "fun f() { try { work() } catch (e: Exception) {} }\n",
+                encoding="utf-8",
+            )
+            client.fake.turn(sid)
+
+        report = self.run_bench(script, task_ids=("plan:p1",))
+        row = report["results"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertFalse(row["success"])
+        self.assertTrue(row["gate_ok"])
+        self.assertIn("slop", row["note"].lower())
+        self.assertIn("swallowed-exception", row["note"])
+
+    def test_tier2a_kotlin_ast_lint_blocker_and_unavailable_detekt(self):
+        import kotlin_ast_lint
+        from slop_lint import SlopFinding
+
+        save_queue("R", [task("t1")])
+        blocked = kotlin_ast_lint.AstLintReport(
+            available=True, passed=False,
+            findings=(SlopFinding(
+                rule_id="detekt:EmptyCatchBlock", severity="blocker",
+                file="X.kt", line=1, summary="empty catch block",
+            ),),
+            summary="1 detekt AST blocker(s): [detekt:EmptyCatchBlock] X.kt:1",
+        )
+        with patch.object(kotlin_ast_lint, "check_files", return_value=blocked):
+            rep_fail = self.run_bench(self._success_script())
+        row_fail = rep_fail["results"][0]
+        self.assertEqual(row_fail["status"], "failed")
+        self.assertFalse(row_fail["success"])
+        self.assertIn("detekt", row_fail["note"].lower())
+
+        unavailable = kotlin_ast_lint.AstLintReport(
+            available=False, passed=True, findings=(),
+            summary="detekt unavailable",
+        )
+        with patch.object(kotlin_ast_lint, "check_files", return_value=unavailable):
+            rep_ok = self.run_bench(self._success_script())
+        row_ok = rep_ok["results"][0]
+        self.assertEqual(row_ok["status"], "done", row_ok["note"])
+        self.assertTrue(row_ok["success"])
+
+    def test_benchmark_uses_public_dispatch_and_session_runner_apis(self):
+        import ast
+        import dispatch
+        import session_runner
+
+        for fn_name in (
+            "plan_gate_only",
+            "plan_feedback",
+            "restore_worktree",
+            "scope_for_task",
+            "build_feedback",
+        ):
+            self.assertTrue(callable(getattr(dispatch, fn_name)), fn_name)
+
+        src = Path(benchmark.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        private_dispatch_calls = [
+            node.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "dispatch"
+            and node.attr.startswith("_")
+        ]
+        self.assertEqual(private_dispatch_calls, [])
+
+        local_dups = [
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef)
+            and node.name in ("_is_billing_error", "_is_quota_error", "_rates_from_cost")
+        ]
+        self.assertEqual(local_dups, [])
+
+        save_queue("R", [task("t1")])
+        with patch.object(
+            session_runner, "wait_for_turn", wraps=session_runner.wait_for_turn,
+        ) as spy_wait:
+            report = self.run_bench(self._success_script())
+        self.assertEqual(report["results"][0]["status"], "done")
+        self.assertGreaterEqual(spy_wait.call_count, 1)
+
+    def test_startup_prunes_orphaned_benchmark_worktrees_and_preserves_kept(self):
+        import shutil
+        save_queue("R", [task("t1")])
+        sha = benchmark.resolve_base(self.repo, "HEAD")
+
+        orphan_wt = benchmark.BENCH_DIR / "bench-old-orphan" / "worktrees" / "001-stale"
+        benchmark.make_worktree(self.repo, orphan_wt, sha)
+
+        corrupt_run = benchmark.BENCH_DIR / "bench-corrupt"
+        corrupt_wt = corrupt_run / "worktrees" / "001-corrupt"
+        benchmark.make_worktree(self.repo, corrupt_wt, sha)
+        (corrupt_run / "result.json").write_text("{broken", encoding="utf-8")
+
+        deleted_wt = benchmark.BENCH_DIR / "bench-old-deleted" / "worktrees" / "001-gone"
+        benchmark.make_worktree(self.repo, deleted_wt, sha)
+        shutil.rmtree(deleted_wt)
+
+        kept_run = benchmark.BENCH_DIR / "bench-kept"
+        kept_wt = kept_run / "worktrees" / "001-kept"
+        benchmark.make_worktree(self.repo, kept_wt, sha)
+        (kept_run / "result.json").write_text(
+            json.dumps({"id": "bench-kept", "status": "completed", "keep_worktrees": True}),
+            encoding="utf-8",
+        )
+
+        report = self.run_bench(self._success_script())
+        self.assertEqual(report["results"][0]["status"], "done")
+        self.assertFalse(orphan_wt.exists())
+        self.assertFalse(corrupt_wt.exists())
+        self.assertTrue(kept_wt.exists())
+
+        wt_list = git(self.repo, "worktree", "list")
+        self.assertNotIn("bench-old-orphan", wt_list)
+        self.assertNotIn("bench-corrupt", wt_list)
+        self.assertNotIn("bench-old-deleted", wt_list)
+        self.assertIn("bench-kept", wt_list)
 
     def test_cli_splits_models_and_tasks_and_prints_the_report(self):
         import foreman

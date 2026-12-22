@@ -720,7 +720,7 @@ def _advance(repo: str, task_id: str, status: str) -> None:
         pass    # a queue that cannot be updated must not fail the batch
 
 
-def _scope_for(task) -> tuple[str, ...]:
+def scope_for_task(task) -> tuple[str, ...]:
     """The file paths the finding's evidence points at.
 
     Evidence refs look like `app/src/.../FilterBar.kt:51`; the `run-1:0001`
@@ -734,6 +734,9 @@ def _scope_for(task) -> tuple[str, ...]:
         if "/" in path:
             out.append(path)
     return tuple(out)
+
+
+_scope_for = scope_for_task
 
 
 def _head_sha(repo_path: Path) -> str:
@@ -751,7 +754,7 @@ def _restore_worktree(repo: str, repo_path: Path, ref: str = "HEAD") -> None:
     repo_path = Path(repo_path)
     wt = worktree_path(repo)
     if is_linked_worktree(wt, repo_path):
-        _restore(wt, ref)
+        restore_worktree(wt, ref)
         return
     if (repo_path / ".git").exists():
         br = subprocess.run(
@@ -759,11 +762,11 @@ def _restore_worktree(repo: str, repo_path: Path, ref: str = "HEAD") -> None:
             capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
         )
         if br.returncode == 0 and br.stdout.strip() == WORK_BRANCH:
-            _restore(repo_path, ref)
+            restore_worktree(repo_path, ref)
 
 
-def _restore(repo_path: Path, ref: str = "HEAD") -> None:
-    """Undo a failed attempt so the rest of the batch can run.
+def restore_worktree(repo_path: Path, target: str = "HEAD") -> None:
+    """Undo a failed attempt in an isolated worktree so the rest of the batch can run.
 
     The precondition promised a clean tree; a half-finished edit breaks that
     for every later task and leaves the app repo dirty. `reset --hard` is
@@ -771,14 +774,17 @@ def _restore(repo_path: Path, ref: str = "HEAD") -> None:
     `checkout HEAD~1 -- <file>` revert, and restoring the worktree from that
     dirty index (`checkout -- .`) leaves the staged revert behind -- the tree
     stays "not clean" and a later commit would carry the half-reverted fix.
-    The lock is held and the tree was clean at the start, so `ref` (default
+    The lock is held and the tree was clean at the start, so `target` (default
     HEAD, or `pre_attempt_sha` after a committed failed attempt) is exact.
     """
-    target = ref or "HEAD"
-    subprocess.run(["git", "-C", str(repo_path), "reset", "--hard", target],
+    ref = target or "HEAD"
+    subprocess.run(["git", "-C", str(repo_path), "reset", "--hard", ref],
                    capture_output=True, timeout=GIT_TIMEOUT_S)
     subprocess.run(["git", "-C", str(repo_path), "clean", "-fd"],
                    capture_output=True, timeout=GIT_TIMEOUT_S)
+
+
+_restore = restore_worktree
 
 
 def _task(repo: str, task_id: str):
@@ -788,7 +794,7 @@ def _task(repo: str, task_id: str):
     raise ValueError(f"{repo}: no queued task {task_id!r}")
 
 
-def _feedback(proof, verdict, gate) -> str:
+def build_feedback(proof, verdict, gate) -> str:
     lines = ["The automated proof failed. Fix the problem it found, then stop.",
              "Leave .foreman-test naming the covering test, as before."]
     if verdict is not None and not verdict.ok:
@@ -804,6 +810,9 @@ def _feedback(proof, verdict, gate) -> str:
     if gate is not None and not gate.passed:
         lines.append("Gate: " + gate.reason)
     return "\n".join(lines)
+
+
+_feedback = build_feedback
 
 
 def prove_entry(batch_id: str, task_id: str, client, run, repo_path: Path) -> batch_mod.Batch:
@@ -832,7 +841,7 @@ def _current(batch_id: str) -> batch_mod.Batch:
     return batch_mod.load(batch_id)
 
 
-def _plan_gate_only(task, repo_path: Path) -> bool:
+def plan_gate_only(task, repo_path: Path) -> bool:
     """A plan task with no covering test takes the documented gate-only path.
 
     An empty marker is the same as no marker; an `ALREADY FIXED` marker must
@@ -858,7 +867,10 @@ def _plan_gate_only(task, repo_path: Path) -> bool:
     return False
 
 
-def _plan_feedback(gate=None, no_change: bool = False) -> str:
+_plan_gate_only = plan_gate_only
+
+
+def plan_feedback(gate=None, *, no_change: bool = False) -> str:
     if no_change:
         return ("You made no change, so there is nothing to gate. Implement the "
                 "plan task, leave the change in the working tree, and stop. "
@@ -869,6 +881,9 @@ def _plan_feedback(gate=None, no_change: bool = False) -> str:
     if gate is not None:
         lines.append("Gate: " + gate.reason)
     return "\n".join(lines)
+
+
+_plan_feedback = plan_feedback
 
 
 def _retry_or_block_plan(b: batch_mod.Batch, task_id: str, client,
@@ -907,7 +922,7 @@ def _prove_plan_gate(b: batch_mod.Batch, task_id: str, client, run,
         return _retry_or_block_plan(
             b, task_id, client, batch_id,
             "no change landed: the plan task made no edit",
-            _plan_feedback(no_change=True))
+            plan_feedback(no_change=True))
     pre_attempt_sha = _head_sha(Path(repo_path))
     try:
         subprocess.run(["git", "-C", str(repo_path), "add", "-A"],
@@ -918,7 +933,7 @@ def _prove_plan_gate(b: batch_mod.Batch, task_id: str, client, run,
         gate = run_gate(Path(repo_path), run)
         out = _set_gate(batch_id, task_id, gate)
         if out is None:
-            _restore(Path(repo_path), pre_attempt_sha)
+            restore_worktree(Path(repo_path), pre_attempt_sha)
             return _current(batch_id)
         if gate.passed:
             out = _set_if(batch_id, task_id, "proving", status="done",
@@ -930,14 +945,14 @@ def _prove_plan_gate(b: batch_mod.Batch, task_id: str, client, run,
                     model_pool.record_outcome(e.model, True)
                 _advance(b.repo, task_id, "done")
                 return out
-            _restore(Path(repo_path), pre_attempt_sha)
+            restore_worktree(Path(repo_path), pre_attempt_sha)
             return _current(batch_id)
-        _restore(Path(repo_path), pre_attempt_sha)
+        restore_worktree(Path(repo_path), pre_attempt_sha)
         return _retry_or_block_plan(
             b, task_id, client, batch_id,
-            f"gate: {gate.reason}"[:300], _plan_feedback(gate))
+            f"gate: {gate.reason}"[:300], plan_feedback(gate))
     except Exception as exc:                              # noqa: BLE001
-        _restore(Path(repo_path), pre_attempt_sha)
+        restore_worktree(Path(repo_path), pre_attempt_sha)
         out = _set_if(batch_id, task_id, "proving", status="failed",
                       note=f"{type(exc).__name__}: {exc}"[:300], proof=None)
         return out if out is not None else _current(batch_id)
@@ -956,7 +971,7 @@ def _prove_locked(b: batch_mod.Batch, task_id: str, client, run,
         return b
     batch_id = b.id
     task = _task(b.repo, task_id)
-    if _plan_gate_only(task, repo_path):
+    if plan_gate_only(task, repo_path):
         return _prove_plan_gate(b, task_id, client, run, Path(repo_path),
                                 commit_title=task.summary)
     pre_attempt_sha = _head_sha(Path(repo_path))
@@ -965,7 +980,7 @@ def _prove_locked(b: batch_mod.Batch, task_id: str, client, run,
     gate = None
     try:
         proof = prove_from_tree(b.repo, task_id, repo_path, run,
-                                scope=_scope_for(task),
+                                scope=scope_for_task(task),
                                 commit_title=task.summary)
         verdict = verify(proof)
         if verdict.ok:
@@ -973,7 +988,7 @@ def _prove_locked(b: batch_mod.Batch, task_id: str, client, run,
             # The gate ran: the record says so, whether it passed or not.
             b = _set_gate(batch_id, task_id, gate)
             if b is None:
-                _restore(Path(repo_path), pre_attempt_sha)
+                restore_worktree(Path(repo_path), pre_attempt_sha)
                 return _current(batch_id)
             if gate.passed:
                 out = _set_if(batch_id, task_id, "proving", status="done",
@@ -984,7 +999,7 @@ def _prove_locked(b: batch_mod.Batch, task_id: str, client, run,
                         model_pool.record_outcome(e.model, True)
                     _advance(b.repo, task_id, "done")
                     return out
-                _restore(Path(repo_path), pre_attempt_sha)
+                restore_worktree(Path(repo_path), pre_attempt_sha)
                 return _current(batch_id)
     except AlreadyFixed as exc:
         out = _set_if(batch_id, task_id, "proving", status="rejected",
@@ -994,12 +1009,12 @@ def _prove_locked(b: batch_mod.Batch, task_id: str, client, run,
             return out
         return _current(batch_id)
     except Exception as exc:                              # noqa: BLE001
-        _restore(Path(repo_path), pre_attempt_sha)
+        restore_worktree(Path(repo_path), pre_attempt_sha)
         out = _set_if(batch_id, task_id, "proving", status="failed",
                       note=f"{type(exc).__name__}: {exc}"[:300], proof=None)
         return out if out is not None else _current(batch_id)
 
-    _restore(Path(repo_path), pre_attempt_sha)
+    restore_worktree(Path(repo_path), pre_attempt_sha)
     failures = list(verdict.failures) if verdict else []
     if gate is not None and not gate.passed:
         failures.append(f"gate: {gate.reason}")
@@ -1007,7 +1022,7 @@ def _prove_locked(b: batch_mod.Batch, task_id: str, client, run,
     payload = dataclasses.asdict(proof) if proof else None
     if e.attempts < MAX_ATTEMPTS:
         try:
-            client.prompt(e.session_id, _feedback(proof, verdict, gate))
+            client.prompt(e.session_id, build_feedback(proof, verdict, gate))
         except (ServiceError, ServiceUnavailable) as exc:
             out = _set_if(batch_id, task_id, "proving", status="failed",
                           note=f"feedback prompt failed: {exc}"[:300],
@@ -1054,7 +1069,7 @@ def prove_and_record(repo: str, task_id: str, app_root: Path,
     try:
         try:
             p = prove_task(repo, task_id, app_root, run, test_name=test_name,
-                           scope=_scope_for(task) if task is not None else (),
+                           scope=scope_for_task(task) if task is not None else (),
                            lock_held=True,
                            commit_title=task.summary if task is not None else "")
             v = verify(p)

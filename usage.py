@@ -163,6 +163,21 @@ def _write(rec: Usage) -> Usage | None:
     return rec
 
 
+def extract_session_tokens(session: dict | None) -> dict:
+    """Extract raw token counters and cumulative cost from an OpenCode session payload."""
+    s = session if isinstance(session, dict) else {}
+    tokens = s.get("tokens") if isinstance(s.get("tokens"), dict) else {}
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    return {
+        "input_tokens": _int(tokens.get("input")),
+        "output_tokens": _int(tokens.get("output")),
+        "reasoning_tokens": _int(tokens.get("reasoning")),
+        "cache_read_tokens": _int(cache.get("read")),
+        "cache_write_tokens": _int(cache.get("write")),
+        "cost_usd": _float(s.get("cost")),
+    }
+
+
 def record(session: dict, *, role: str, repo: str = "", task_id: str = "",
            model: str = "", model_tier: str = "", source: str = "opencode",
            extra: dict | None = None) -> Usage | None:
@@ -179,8 +194,7 @@ def record(session: dict, *, role: str, repo: str = "", task_id: str = "",
     if not sid:
         return None
 
-    tokens = session.get("tokens") if isinstance(session.get("tokens"), dict) else {}
-    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    extracted = extract_session_tokens(session)
     timing = session.get("time") if isinstance(session.get("time"), dict) else {}
 
     model_ref = session.get("model")
@@ -203,12 +217,12 @@ def record(session: dict, *, role: str, repo: str = "", task_id: str = "",
         model_tier=str(model_tier or _infer_tier(str(model or "")) or ""),
         title=str(session.get("title") or ""),
         outcome=str(session.get("outcome") or ""),
-        cost_usd=_float(session.get("cost")),
-        input_tokens=_int(tokens.get("input")),
-        output_tokens=_int(tokens.get("output")),
-        reasoning_tokens=_int(tokens.get("reasoning")),
-        cache_read_tokens=_int(cache.get("read")),
-        cache_write_tokens=_int(cache.get("write")),
+        cost_usd=extracted["cost_usd"],
+        input_tokens=extracted["input_tokens"],
+        output_tokens=extracted["output_tokens"],
+        reasoning_tokens=extracted["reasoning_tokens"],
+        cache_read_tokens=extracted["cache_read_tokens"],
+        cache_write_tokens=extracted["cache_write_tokens"],
         created_at=_iso_ms(timing.get("created")),
         idle_at=_iso_ms(timing.get("idle")) or _iso_ms(timing.get("updated")),
         recorded_at=_now(),

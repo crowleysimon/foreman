@@ -97,6 +97,18 @@ def poll_session(client, session_id: str) -> PollResult:
 
 
 @dataclass(frozen=True)
+class TurnResult:
+    state: str                         # "succeeded" | "failed" | "parked" | "timeout" | "service_unavailable" | "error" | "settled"
+    note: str = ""
+    error_kind: str = ""
+    error_text: str = ""
+    outcome: str = ""
+    park_snapshot: dict | None = None
+    messages: tuple[dict, ...] = ()
+    value: object = None
+
+
+@dataclass(frozen=True)
 class BlockingResult:
     ok: bool
     value: object = None
@@ -113,6 +125,132 @@ def _interrupt_quietly(client, sid: str) -> None:
         client.interrupt(sid)
     except Exception:  # noqa: BLE001
         pass
+
+
+def wait_for_turn(
+    client,
+    sid: str,
+    *,
+    timeout_s: float = 900.0,
+    poll_interval_s: float = 1.0,
+    unavailable_grace_s: float = 0.0,
+    interrupt_on_park: bool = True,
+    interrupt_on_timeout: bool = True,
+    on_running: Callable[[tuple[dict, ...]], TurnResult | None] | None = None,
+    on_suspended: Callable[[], None] | None = None,
+    on_resumed: Callable[[float], None] | None = None,
+) -> TurnResult:
+    """Wait for a single turn on `sid` to finish, park, time out, or fail.
+
+    When `unavailable_grace_s > 0`, transient `ServiceUnavailable` errors
+    suspend polling and shift the deadline forward rather than aborting
+    immediately. `on_running` may return a `TurnResult` to stop early (used by
+    `run_blocking_session` for settled-output salvage).
+    """
+    started = time.monotonic()
+    deadline = started + max(0.0, float(timeout_s))
+    sleep_s = max(0.001, float(poll_interval_s))
+    grace_s = max(0.0, float(unavailable_grace_s or 0.0))
+    suspended_since: float | None = None
+
+    def _resume() -> None:
+        nonlocal deadline, suspended_since
+        if suspended_since is None:
+            return
+        paused_for = max(0.0, time.monotonic() - suspended_since)
+        deadline += paused_for
+        suspended_since = None
+        if on_resumed is not None:
+            on_resumed(paused_for)
+
+    while True:
+        now = time.monotonic()
+        if now >= deadline and suspended_since is None:
+            if interrupt_on_timeout:
+                _interrupt_quietly(client, sid)
+            return TurnResult(
+                state="timeout",
+                note=f"turn timed out after {timeout_s:g}s",
+                error_kind="timeout",
+            )
+        try:
+            res = poll_session(client, sid)
+        except OSError as exc:
+            return TurnResult(
+                state="error",
+                note=f"service error: {exc}"[:300],
+                error_kind=model_pool.classify_error(str(exc)),
+                error_text=str(exc),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return TurnResult(
+                state="error",
+                note=f"{type(exc).__name__}: {exc}"[:300],
+                error_kind=model_pool.classify_error(str(exc)),
+                error_text=str(exc),
+            )
+
+        if res.state == "paused":
+            if grace_s <= 0.0:
+                return TurnResult(
+                    state="service_unavailable",
+                    note="OpenCode service unavailable during turn",
+                    error_kind="service_unavailable",
+                )
+            err_now = time.monotonic()
+            if suspended_since is None:
+                suspended_since = now
+                if on_suspended is not None:
+                    on_suspended()
+            elapsed_grace = err_now - suspended_since
+            if elapsed_grace >= grace_s:
+                return TurnResult(
+                    state="service_unavailable",
+                    note="OpenCode service unavailable during turn",
+                    error_kind="service_unavailable",
+                )
+            time.sleep(min(sleep_s, max(0.0, grace_s - elapsed_grace)))
+            continue
+
+        _resume()
+        if res.state == "succeeded":
+            return TurnResult(
+                state="succeeded",
+                outcome=res.outcome or "succeeded",
+                messages=res.messages,
+            )
+        if res.state == "parked":
+            if interrupt_on_park:
+                _interrupt_quietly(client, sid)
+            snap = res.park_snapshot or {}
+            title = str(snap.get("title") or "")
+            note = f"agent parked ({snap.get('kind', 'question')})"
+            if title:
+                note += f": {title}"
+            return TurnResult(
+                state="parked",
+                note=note[:300],
+                error_kind="parked_unexpected",
+                park_snapshot=snap,
+            )
+        if res.state == "failed":
+            detail = (res.error_note or res.error_text
+                      or (f"session {res.outcome}" if res.outcome
+                          else "session failed"))
+            state = "failed" if res.outcome else "error"
+            return TurnResult(
+                state=state,
+                note=detail[:300],
+                error_kind=res.error_kind,
+                error_text=res.error_text,
+                outcome=res.outcome,
+                messages=res.messages,
+            )
+        if on_running is not None:
+            early = on_running(res.messages)
+            if early is not None:
+                return early
+        time.sleep(min(sleep_s, max(0.0, deadline - time.monotonic())))
 
 
 def _safe_parse(parse_fn: Callable[[Path], object] | None, path: Path | None):
@@ -237,66 +375,22 @@ def run_blocking_session(
                 _save_checkpoint(state_path, sid, attempt, title, "running")
                 client.prompt(sid, brief_text)
             started_mono = time.monotonic()
-            deadline = started_mono + timeout_s
             wrapup_at = (started_mono + timeout_s * wrapup_ratio) if wrapup_ratio is not None else None
             nudged = False
-            idle = None
-            msgs: list[dict] = []
             last_mtime = -1.0
             ready_since: float | None = None
-            suspended_since: float | None = None
 
-            def _resume_from_suspension() -> None:
-                nonlocal deadline, wrapup_at, suspended_since
-                if suspended_since is None:
-                    return
-                paused_for = max(0.0, time.monotonic() - suspended_since)
-                deadline += paused_for
+            def _on_suspended() -> None:
+                _save_checkpoint(state_path, sid, attempt, title, "suspended")
+
+            def _on_resumed(paused_for: float) -> None:
+                nonlocal wrapup_at
                 if wrapup_at is not None:
                     wrapup_at += paused_for
-                suspended_since = None
                 _save_checkpoint(state_path, sid, attempt, title, "running")
 
-            while True:
-                now = time.monotonic()
-                if now >= deadline and suspended_since is None:
-                    break
-                try:
-                    if client.forms(sid, ok404=True) or client.permissions(sid, ok404=True):
-                        _interrupt_quietly(client, sid)
-                        _clear_checkpoint(state_path)
-                        _notify_finished(on_session_finished, sid, "parked")
-                        return BlockingResult(
-                            ok=False, session_id=sid,
-                            error_kind="parked_unexpected",
-                            error_note="session parked unexpectedly",
-                            attempts=attempt,
-                        )
-                    try:
-                        msgs = client.messages(sid)
-                    except ServiceError as exc:
-                        if exc.status == 404 and session_alive(client, sid):
-                            _resume_from_suspension()
-                            time.sleep(poll_interval_s)
-                            continue
-                        raise
-                    _resume_from_suspension()
-                except ServiceUnavailable:
-                    if grace_s <= 0.0:
-                        raise
-                    err_now = time.monotonic()
-                    if suspended_since is None:
-                        suspended_since = now
-                        _save_checkpoint(state_path, sid, attempt, title, "suspended")
-                    elapsed_grace = err_now - suspended_since
-                    if elapsed_grace >= grace_s:
-                        raise
-                    time.sleep(min(poll_interval_s, max(0.0, grace_s - elapsed_grace)))
-                    continue
-
-                idle = idle_state(msgs)
-                if idle is not None:
-                    break
+            def _on_running(_msgs: tuple[dict, ...]) -> TurnResult | None:
+                nonlocal nudged, last_mtime, ready_since
                 if attempt_out is not None and parse_fn is not None and attempt_out.is_file():
                     try:
                         mt = attempt_out.stat().st_mtime
@@ -309,11 +403,7 @@ def run_blocking_session(
                         early = _safe_parse(parse_fn, attempt_out)
                         if early is not None:
                             _interrupt_quietly(client, sid)
-                            _clear_checkpoint(state_path)
-                            _notify_finished(on_session_finished, sid, "settled")
-                            return BlockingResult(
-                                ok=True, value=early, session_id=sid, attempts=attempt,
-                            )
+                            return TurnResult(state="settled", value=early)
                 elif (
                     wrapup_at is not None
                     and wrapup_prompt is not None
@@ -326,10 +416,37 @@ def run_blocking_session(
                         client.prompt(sid, msg)
                     except (ServiceError, ServiceUnavailable, OSError):
                         pass
-                time.sleep(poll_interval_s)
+                return None
 
-            if idle is None:
-                _interrupt_quietly(client, sid)
+            turn = wait_for_turn(
+                client,
+                sid,
+                timeout_s=timeout_s,
+                poll_interval_s=poll_interval_s,
+                unavailable_grace_s=grace_s,
+                interrupt_on_park=True,
+                interrupt_on_timeout=True,
+                on_running=_on_running,
+                on_suspended=_on_suspended,
+                on_resumed=_on_resumed,
+            )
+
+            if turn.state == "settled":
+                _clear_checkpoint(state_path)
+                _notify_finished(on_session_finished, sid, "settled")
+                return BlockingResult(
+                    ok=True, value=turn.value, session_id=sid, attempts=attempt,
+                )
+            if turn.state == "parked":
+                _clear_checkpoint(state_path)
+                _notify_finished(on_session_finished, sid, "parked")
+                return BlockingResult(
+                    ok=False, session_id=sid,
+                    error_kind="parked_unexpected",
+                    error_note="session parked unexpectedly",
+                    attempts=attempt,
+                )
+            if turn.state == "timeout":
                 _clear_checkpoint(state_path)
                 salvaged = _safe_parse(parse_fn, attempt_out)
                 if salvaged is not None:
@@ -344,17 +461,35 @@ def run_blocking_session(
                     error_note=f"session timed out after {timeout_s}s",
                     attempts=attempt,
                 )
+            if turn.state == "service_unavailable":
+                _interrupt_quietly(client, sid)
+                _clear_checkpoint(state_path)
+                _notify_finished(on_session_finished, sid, "service_unavailable")
+                return BlockingResult(
+                    ok=False, session_id=sid or last_sid,
+                    error_kind="service_unavailable",
+                    error_note=f"service unavailable: {turn.note}"[:300],
+                    attempts=attempt,
+                )
+            if turn.state == "error":
+                _interrupt_quietly(client, sid)
+                _clear_checkpoint(state_path)
+                _notify_finished(on_session_finished, sid, "service_error")
+                detail = turn.error_text or turn.note
+                return BlockingResult(
+                    ok=False, session_id=sid or last_sid,
+                    error_kind=turn.error_kind or model_pool.classify_error(detail),
+                    error_note=f"service error: {detail}"[:300],
+                    attempts=attempt,
+                )
 
             _clear_checkpoint(state_path)
-            _notify_finished(on_session_finished, sid, idle.outcome)
-            if idle.outcome != "succeeded":
-                err_text = model_pool.extract_session_error(msgs)
-                kind = model_pool.classify_error(err_text)
-                detail = f": {err_text}" if err_text else ""
+            _notify_finished(on_session_finished, sid, turn.outcome or turn.state)
+            if turn.state != "succeeded":
                 return BlockingResult(
                     ok=False, session_id=sid,
-                    error_kind=kind,
-                    error_note=f"session {idle.outcome}{detail}"[:300],
+                    error_kind=turn.error_kind,
+                    error_note=turn.note[:300],
                     attempts=attempt,
                 )
         except ServiceUnavailable as exc:

@@ -314,3 +314,81 @@ def reference_catalog(*, now: datetime | None = None) -> tuple[dict, dict]:
         "models": len(prices),
         "stale": stale,
     }
+
+
+def rates_from_cost(cost: object) -> tuple[dict | None, bool]:
+    """Extract normalized per-million-token rates and tiered flag from a catalog cost entry."""
+    if isinstance(cost, list):
+        base = next((c for c in cost if isinstance(c, dict)
+                     and ("input" in c or "output" in c)), None)
+        tiered = len(cost) > 1
+    elif isinstance(cost, dict):
+        if "input" not in cost and "output" not in cost:
+            return None, False
+        base = cost
+        tiered = bool(cost.get("tiers") or cost.get("context_over_200k"))
+    else:
+        return None, False
+    if not isinstance(base, dict):
+        return None, False
+    cache = base.get("cache") if isinstance(base.get("cache"), dict) else {}
+    return {
+        "input": _rate(base.get("input")),
+        "output": _rate(base.get("output")),
+        "cache_read": _rate(base.get("cache_read", cache.get("read"))),
+        "cache_write": _rate(base.get("cache_write", cache.get("write"))),
+    }, tiered
+
+
+def live_prices(client) -> dict[str, dict]:
+    """Fetch live model pricing from an OpenCode client, returning `{}` on failure."""
+    try:
+        rows = client.models()
+    except Exception:                                      # noqa: BLE001
+        return {}
+    out: dict[str, dict] = {}
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        provider = str(row.get("providerID") or "").strip()
+        model_id = str(row.get("modelID") or row.get("id") or "").strip()
+        if not provider or not model_id:
+            continue
+        rates, tiered = rates_from_cost(row.get("cost"))
+        if rates is None:
+            continue
+        key = f"{provider}/{model_id}"
+        out[key] = {
+            "key": key, "provider": provider, "model_id": model_id,
+            "name": str(row.get("name") or model_id), "rates": rates,
+            "tiered": tiered,
+            "free": rates["input"] == 0 and rates["output"] == 0,
+            "aliases": [],
+        }
+    return out
+
+
+def rates_for(model_key: str, ref_prices: dict, live_catalog: dict) -> dict | None:
+    """Resolve pricing metadata for `model_key` across reference and live catalogs."""
+    base = str(model_key or "").partition("#")[0]
+    if base in ref_prices:
+        return ref_prices[base]
+    if base in live_catalog:
+        return live_catalog[base]
+    model_id = base.split("/", 1)[-1]
+    for price in ref_prices.values():
+        if model_id == price.get("model_id") or model_id in (price.get("aliases") or ()):
+            return price
+    for price in live_catalog.values():
+        if model_id == price.get("model_id"):
+            return price
+    return None
+
+
+def plan_for(model_key: str, rates: dict | None) -> str:
+    """Classify a model as `free`, `opencode-go`, or `metered`."""
+    if rates and rates.get("input", 0) == 0 and rates.get("output", 0) == 0:
+        return "free"
+    if str(model_key or "").partition("#")[0].startswith("opencode-go/"):
+        return "opencode-go"
+    return "metered"

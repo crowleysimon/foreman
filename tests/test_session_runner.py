@@ -227,5 +227,91 @@ class SessionRunnerBlockingTest(unittest.TestCase):
             fake.stop()
 
 
+class SessionRunnerWaitForTurnTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.fake = FakeOpenCode()
+        self.url = self.fake.start()
+        self.client = Client(ServiceInfo(url=self.url, password="test-pw"))
+
+    def tearDown(self):
+        self.fake.stop()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_wait_for_turn_returns_succeeded_and_failed_details(self):
+        sid = self.client.create_session(self.tmp, "ok")
+        self.fake.turn(sid, "succeeded")
+        res = session_runner.wait_for_turn(
+            self.client, sid, timeout_s=2.0, poll_interval_s=0.005,
+        )
+        self.assertEqual(res.state, "succeeded")
+        self.assertEqual(res.note, "")
+
+        sid2 = self.client.create_session(self.tmp, "fail")
+        self.fake.state.sessions[sid2]["messages"].append({
+            "type": "assistant",
+            "error": {"type": "provider.quota", "message": "429: rate limit"},
+        })
+        self.fake.state.sessions[sid2]["messages"].append({"type": "idle", "outcome": "failed"})
+        res2 = session_runner.wait_for_turn(
+            self.client, sid2, timeout_s=2.0, poll_interval_s=0.005,
+        )
+        self.assertEqual(res2.state, "failed")
+        self.assertEqual(res2.outcome, "failed")
+        self.assertIn("429", res2.note)
+
+    def test_wait_for_turn_interrupts_on_park_and_formats_note(self):
+        sid = self.client.create_session(self.tmp, "park")
+        self.fake.ask(sid, "Which color?")
+        res = session_runner.wait_for_turn(
+            self.client, sid, timeout_s=2.0, poll_interval_s=0.005,
+            interrupt_on_park=True,
+        )
+        self.assertEqual(res.state, "parked")
+        self.assertIn("Which color?", res.note)
+        self.assertTrue(self.fake.interrupted(sid))
+
+    def test_wait_for_turn_handles_grace_deadline_shift_and_exhaustion(self):
+        sid = self.client.create_session(self.tmp, "grace")
+        orig_forms = self.client.forms
+        state = {"calls": 0}
+
+        def flaky_forms(s, ok404=False):
+            state["calls"] += 1
+            if 3 <= state["calls"] <= 12:
+                raise ServiceUnavailable("restart")
+            if state["calls"] == 14:
+                self.fake.turn(s, "succeeded")
+            return orig_forms(s, ok404=ok404)
+
+        self.client.forms = flaky_forms
+        res = session_runner.wait_for_turn(
+            self.client, sid, timeout_s=0.06, poll_interval_s=0.01,
+            unavailable_grace_s=0.50,
+        )
+        self.assertEqual(res.state, "succeeded")
+
+        def always_down(s, ok404=False):
+            raise ServiceUnavailable("down")
+
+        self.client.forms = always_down
+        res2 = session_runner.wait_for_turn(
+            self.client, sid, timeout_s=0.04, poll_interval_s=0.01,
+            unavailable_grace_s=0.06,
+        )
+        self.assertEqual(res2.state, "service_unavailable")
+
+    def test_wait_for_turn_interrupts_on_timeout(self):
+        sid = self.client.create_session(self.tmp, "timeout")
+        res = session_runner.wait_for_turn(
+            self.client, sid, timeout_s=0.05, poll_interval_s=0.01,
+            interrupt_on_timeout=True,
+        )
+        self.assertEqual(res.state, "timeout")
+        self.assertIn("timed out", res.note)
+        self.assertTrue(self.fake.interrupted(sid))
+
+
 if __name__ == "__main__":
     unittest.main()
