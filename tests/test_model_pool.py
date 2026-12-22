@@ -798,12 +798,18 @@ class ModelPoolDiscoveryAndClassificationTests(unittest.TestCase):
     def test_classify_error_tightened_regexes_match_http_and_ignore_incidental_text(self) -> None:
         # Real HTTP / provider errors still match
         for msg in (
-            "HTTP 401 Unauthorized",
+            "OpenCode service 401: invalid api key",
+            "HTTP 401 Unauthorized: upstream provider rejected",
+            "provider returned status 401",
             "OpenCode service 403: forbidden",
-            "HTTP 404 Not Found",
+            "OpenCode service 404: model not found",
+            "OpenCode service 404: ModelNotFoundError: foo",
+            "model not found",
+            "OpenCode service 404: provider model unavailable",
+            "OpenCode service 404: route not found",
+            "404: route not found",
             '{"status": 401, "message": "bad key"}',
             "status_code=403",
-            "404 not found",
             "model deprecated",
             "model has been decommissioned",
             "HTTP 403 Forbidden: model blocked",
@@ -811,6 +817,10 @@ class ModelPoolDiscoveryAndClassificationTests(unittest.TestCase):
             self.assertEqual(model_pool.classify_error(msg), "model_unavailable", msg)
 
         for msg in (
+            "OpenCode service 429: rate limit",
+            "HTTP 429",
+            "status 429",
+            "429 too many requests",
             "HTTP 429 Too Many Requests",
             "status: 429",
             "OpenCode service 500: internal error",
@@ -824,10 +834,20 @@ class ModelPoolDiscoveryAndClassificationTests(unittest.TestCase):
         ):
             self.assertEqual(model_pool.classify_error(msg), "rate_limit", msg)
 
-        # Incidental Gradle/app text must NOT classify or trigger 6h cooldown
+        # Incidental Gradle/app text and OpenCode session/local-auth errors must NOT classify or trigger cooldowns
         now = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
         m = registry.parse_model("opencode/safe-free")
         for incidental in (
+            "OpenCode service 404: SessionNotFound",
+            'OpenCode service 404: {"_tag": "SessionNotFound"}',
+            "OpenCode service 404: session_not_found",
+            "OpenCode service 404: Not Found",
+            "HTTP 404 Not Found",
+            "404 not found",
+            "OpenCode service 401: Unauthorized",
+            "HTTP 401 Unauthorized",
+            "line 429 failed",
+            "expected 429 got 200",
             "test assert blocked",
             "user blocked",
             "function deprecated warning",

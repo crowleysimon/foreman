@@ -71,6 +71,10 @@ _HTTP_PREFIX = (
     r"(?:http(?:/\d(?:\.\d)?)?|status(?:[\s_-]*code)?|opencode\s+service|error(?:[\s_-]*code)?)"
     r"[\"']?[\s:=]+"
 )
+_401_ANCHOR = rf"(?:{_HTTP_PREFIX}401\b|\b401\s*[:=-]?\s*unauthorized\b)"
+_401_CTX = r"\b(?:provider|upstream|model|(?:api|invalid|bad)[\s_-]*key)\b"
+_404_ANCHOR = rf"(?:{_HTTP_PREFIX}404\b|\b404\s*[:=-]?\s*not[\s_-]*found\b)"
+_404_CTX = r"\b(?:model|route|provider)\b"
 _FREE_LIMIT_RE = re.compile(
     r"(?i)(provider\.free-limit|FreeUsageLimitError|free usage limit reached)"
 )
@@ -81,9 +85,12 @@ _UNAVAILABLE_RE = re.compile(
     r"|model[\s_-]*not[\s_-]*found"
     r"|model[\s_-]*(?:is[\s_-]*|has[\s_-]*been[\s_-]*)?(?:deprecated|decommissioned|blocked)"
     r"|(?:deprecated|decommissioned)[\s_-]+model"
-    rf"|{_HTTP_PREFIX}(?:401|403|404)\b"
-    r"|\b(?:401|403)\s*[:=-]?\s*(?:unauthorized|forbidden)\b"
-    r"|\b404\s*[:=-]?\s*(?:not[\s_-]*found|model)\b"
+    rf"|{_HTTP_PREFIX}403\b"
+    r"|\b403\s*[:=-]?\s*forbidden\b"
+    rf"|{_401_ANCHOR}[^\n]*{_401_CTX}"
+    rf"|{_401_CTX}[^\n]*{_401_ANCHOR}"
+    rf"|(?!.*session[\s_-]*not[\s_-]*found)(?:{_404_ANCHOR}[^\n]*{_404_CTX}|{_404_CTX}[^\n]*{_404_ANCHOR})"
+    r"|\b404\s*[:=-]?\s*(?:model|route|provider)[\s_-]*(?:is[\s_-]*)?(?:not[\s_-]*found|unavailable|unknown|missing)\b"
     r"|provider\.invalid-request.*(?:unavailable|not supported|invalid model|deprecated|decommissioned|blocked)"
     r"|provider\.auth|invalid[\s_-]+api[\s_-]*key"
     r"|unauthorized[\s_-]+(?:request|client|model|provider)"
@@ -93,7 +100,7 @@ _UNAVAILABLE_RE = re.compile(
 _RATE_LIMIT_RE = re.compile(
     r"(?i)("
     rf"{_HTTP_PREFIX}(?:429|500|502|503)\b"
-    r"|\b429\b"
+    r"|\b429\s*[:=-]?\s*(?:too[\s_-]+many[\s_-]+requests|rate[\s_-]*limit(?:ed|ing)?|throttl(?:ed|ing)?|quota|retry)"
     r"|\b(?:500|502|503)\s+(?:internal[\s_-]+server[\s_-]+error|bad[\s_-]+gateway|service[\s_-]+unavailable)\b"
     r"|\b(?:rate[\s_-]*limit(?:ed|ing)?|too[\s_-]+many[\s_-]+requests"
     r"|quota[\s_-]*(?:exceeded|reached|exhausted|limit)"
