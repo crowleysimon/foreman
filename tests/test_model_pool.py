@@ -472,8 +472,10 @@ class ModelPoolTest(unittest.TestCase):
         b = batch_mod.new_batch("Clock", ["Clock:s3"], "2026-11-30T01:00:00Z")
         batch_mod.save(b)
 
-        # Stub preconditions so we don't need a real git repo here
+        # Stub worktree setup and preconditions so we don't need a real git repo here
+        orig_wt = dispatch.ensure_worktree
         orig_pre = dispatch.check_preconditions
+        dispatch.ensure_worktree = lambda repo, path, base_branch="": Path(path)
         dispatch.check_preconditions = lambda repo, path: None
         try:
             client = _FakeClient(
@@ -490,6 +492,7 @@ class ModelPoolTest(unittest.TestCase):
                 paid_fallback=reg.model,
             )
         finally:
+            dispatch.ensure_worktree = orig_wt
             dispatch.check_preconditions = orig_pre
 
         e = out.entries[0]
