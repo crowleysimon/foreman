@@ -227,7 +227,11 @@ def default_clean(repo_path: Path, release_pkg: str = "") -> None:
     if release_pkg:
         try:
             with emu_gate.acquire_emulator_lease(
-                emulator.EMU_SERIAL, f"clean:{release_pkg}", blocking=False
+                emulator.EMU_SERIAL,
+                f"clean:{release_pkg}",
+                blocking=False,
+                wait_for_internal=True,
+                wait_timeout_s=emu_gate.CLEAN_WAIT_TIMEOUT_S,
             ):
                 try:
                     dev = connect(Path(appstate.ADB_DEFAULT), emulator.EMU_SERIAL)

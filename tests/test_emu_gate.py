@@ -589,6 +589,375 @@ class EmuGateTest(unittest.TestCase):
             appstate.RUNS_DIR = orig_runs
             appstate.set_data_dir(orig_data)
 
+    def test_concurrent_run_emu_gate_calls_serialize_and_both_succeed(self):
+        import threading
+        import appstate
+        import probe
+
+        orig_data = appstate.data_dir()
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        try:
+            repo_b = self.tmp / "Clock"
+            (repo_b / "app" / "src" / "main").mkdir(parents=True)
+            (repo_b / "app" / "src" / "main" / "AndroidManifest.xml").write_text(
+                "<manifest/>", encoding="utf-8"
+            )
+            apk_b = repo_b / "app" / "build" / "outputs" / "apk" / "debug"
+            apk_b.mkdir(parents=True)
+            (apk_b / "app-debug.apk").write_bytes(b"fake-apk")
+
+            first_entered = threading.Event()
+            release_first = threading.Event()
+            active_lock = threading.Lock()
+            in_flight = {"n": 0, "max": 0}
+            results: dict[str, emu_gate.EmuOutcome] = {}
+
+            def make_client(repo_name: str, pkg: str):
+                def on_prompt(sid, text, s):
+                    with active_lock:
+                        in_flight["n"] += 1
+                        in_flight["max"] = max(in_flight["max"], in_flight["n"])
+                    try:
+                        if repo_name == "Files":
+                            first_entered.set()
+                            release_first.wait(timeout=5)
+                        for line in text.splitlines():
+                            if f"autoland-{repo_name}-" in line and "/shots/" in line:
+                                start = line.index(str(self.tmp))
+                                end = line.index("/shots/")
+                                bdir = Path(line[start:end])
+                                _write_bundle(
+                                    bdir,
+                                    app=repo_name,
+                                    xmls={
+                                        "0001-home.xml": (
+                                            f'<hierarchy><node text="{repo_name}" '
+                                            f'package="{pkg}.debug" bounds="[0,0][640,960]" /></hierarchy>'
+                                        )
+                                    },
+                                )
+                                break
+                    finally:
+                        with active_lock:
+                            in_flight["n"] -= 1
+                    s["messages"].append({"type": "idle", "outcome": "succeeded"})
+
+                return _FakeClient(on_prompt=on_prompt)
+
+            def run_repo(repo_name: str, rpath: Path, pkg: str):
+                results[repo_name] = emu_gate.run_emu_gate(
+                    repo_name,
+                    rpath,
+                    pkg,
+                    make_client(repo_name, pkg),
+                    None,
+                    self._ok_gradle,
+                    commits=[{"sha": "111", "subject": "fix"}],
+                    task_summaries=[],
+                    files_changed=["Home.kt"],
+                    runs_dir=self.tmp,
+                    connect_fn=lambda s: _FakeDevice(),
+                    sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+                    poll_interval_s=0.01,
+                )
+
+            t1 = threading.Thread(
+                target=run_repo, args=("Files", self.repo_path, "com.crowleysimon.files")
+            )
+            t2 = threading.Thread(
+                target=run_repo, args=("Clock", repo_b, "com.crowleysimon.clock")
+            )
+            t1.start()
+            self.assertTrue(first_entered.wait(timeout=5))
+            t2.start()
+            # Give t2 a moment to hit the held emu_gate:Files lease and wait on it.
+            threading.Event().wait(0.08)
+            release_first.set()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(in_flight["max"], 1)
+            self.assertEqual(results["Files"].status, "passed", results["Files"].note)
+            self.assertEqual(results["Clock"].status, "passed", results["Clock"].note)
+        finally:
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
+    def test_run_emu_gate_waits_for_internal_clean_lease_and_succeeds(self):
+        import threading
+        import appstate
+        import probe
+
+        orig_data = appstate.data_dir()
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        try:
+            def on_prompt(sid, text, s):
+                for line in text.splitlines():
+                    if "autoland-Files-" in line and "/shots/" in line:
+                        start = line.index(str(self.tmp))
+                        end = line.index("/shots/")
+                        bdir = Path(line[start:end])
+                        _write_bundle(
+                            bdir,
+                            app="Files",
+                            xmls={
+                                "0001-home.xml": (
+                                    '<hierarchy><node text="Files" '
+                                    'package="com.crowleysimon.files.debug" bounds="[0,0][640,960]" /></hierarchy>'
+                                )
+                            },
+                        )
+                        break
+                s["messages"].append({"type": "idle", "outcome": "succeeded"})
+
+            clean_held = threading.Event()
+            release_clean = threading.Event()
+
+            def hold_clean():
+                with emu_gate.acquire_emulator_lease(
+                    emulator.EMU_SERIAL, "clean:com.crowleysimon.clock", blocking=False
+                ):
+                    clean_held.set()
+                    release_clean.wait(timeout=5)
+
+            t_clean = threading.Thread(target=hold_clean)
+            t_clean.start()
+            self.assertTrue(clean_held.wait(timeout=5))
+
+            def releaser():
+                threading.Event().wait(0.08)
+                release_clean.set()
+
+            threading.Thread(target=releaser).start()
+            out = emu_gate.run_emu_gate(
+                "Files",
+                self.repo_path,
+                "com.crowleysimon.files",
+                _FakeClient(on_prompt=on_prompt),
+                None,
+                self._ok_gradle,
+                commits=[{"sha": "111", "subject": "fix"}],
+                task_summaries=[],
+                files_changed=["Home.kt"],
+                runs_dir=self.tmp,
+                connect_fn=lambda s: _FakeDevice(),
+                sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+                poll_interval_s=0.01,
+            )
+            t_clean.join(timeout=5)
+            self.assertEqual(out.status, "passed", out.note)
+        finally:
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
+    def test_run_emu_gate_immediately_refuses_external_and_probe_owners(self):
+        import time
+        import appstate
+        import probe
+
+        orig_data = appstate.data_dir()
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        try:
+            for owner in (
+                "adaptive_probe:Files",
+                "fuzz:com.crowleysimon.files.debug",
+                "roam:Files",
+                "hunt:Clock",
+                "probe-start:Clock",
+            ):
+                connect_called = []
+                start = time.monotonic()
+                with emu_gate.acquire_emulator_lease(emulator.EMU_SERIAL, owner, blocking=False):
+                    out = emu_gate.run_emu_gate(
+                        "Files",
+                        self.repo_path,
+                        "com.crowleysimon.files",
+                        _FakeClient(),
+                        None,
+                        self._ok_gradle,
+                        commits=[{"sha": "111", "subject": "fix"}],
+                        task_summaries=[],
+                        files_changed=["Home.kt"],
+                        runs_dir=self.tmp,
+                        connect_fn=lambda s: connect_called.append(s),
+                        sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+                        poll_interval_s=0.01,
+                    )
+                elapsed = time.monotonic() - start
+                self.assertEqual(out.status, "infra_failed", owner)
+                self.assertEqual(connect_called, [], owner)
+                self.assertIn(owner, out.note)
+                self.assertLess(elapsed, 0.5, f"{owner} should refuse immediately, took {elapsed:.3f}s")
+        finally:
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
+    def test_run_emu_gate_aborts_wait_if_active_probe_takes_priority(self):
+        import threading
+        import time
+        import appstate
+        import probe
+
+        orig_data = appstate.data_dir()
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        try:
+            held = threading.Event()
+            release = threading.Event()
+
+            def holder():
+                with emu_gate.acquire_emulator_lease(
+                    emulator.EMU_SERIAL, "emu_gate:Clock", blocking=False
+                ):
+                    held.set()
+                    release.wait(timeout=5)
+
+            t = threading.Thread(target=holder)
+            t.start()
+            self.assertTrue(held.wait(timeout=5))
+
+            def start_probe():
+                threading.Event().wait(0.05)
+                probe.save(probe.Probe(
+                    id="Notes-urgent",
+                    app="Notes",
+                    session_id="ses_u",
+                    status="running",
+                    note="",
+                    question=None,
+                    started="2026-12-22T00:00:00Z",
+                    bundle="probe-Notes-u",
+                    serial=emulator.EMU_SERIAL,
+                ))
+
+            threading.Thread(target=start_probe).start()
+            t0 = time.monotonic()
+            out = emu_gate.run_emu_gate(
+                "Files",
+                self.repo_path,
+                "com.crowleysimon.files",
+                _FakeClient(),
+                None,
+                self._ok_gradle,
+                commits=[{"sha": "111", "subject": "fix"}],
+                task_summaries=[],
+                files_changed=["Home.kt"],
+                runs_dir=self.tmp,
+                connect_fn=lambda s: _FakeDevice(),
+                sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+                poll_interval_s=0.01,
+            )
+            elapsed = time.monotonic() - t0
+            release.set()
+            t.join(timeout=5)
+            self.assertEqual(out.status, "infra_failed")
+            self.assertIn("Notes-urgent", out.note)
+            self.assertLess(elapsed, 1.0)
+        finally:
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
+    def test_run_emu_gate_times_out_waiting_on_stuck_internal_holder(self):
+        import threading
+        from unittest.mock import patch
+        import appstate
+        import probe
+
+        orig_data = appstate.data_dir()
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        try:
+            held = threading.Event()
+            release = threading.Event()
+
+            def holder():
+                with emu_gate.acquire_emulator_lease(
+                    emulator.EMU_SERIAL, "emu_gate:Clock", blocking=False
+                ):
+                    held.set()
+                    release.wait(timeout=5)
+
+            t = threading.Thread(target=holder)
+            t.start()
+            self.assertTrue(held.wait(timeout=5))
+            try:
+                with patch.object(emu_gate, "INTERNAL_WAIT_TIMEOUT_S", 0.15, create=True):
+                    out = emu_gate.run_emu_gate(
+                        "Files",
+                        self.repo_path,
+                        "com.crowleysimon.files",
+                        _FakeClient(),
+                        None,
+                        self._ok_gradle,
+                        commits=[{"sha": "111", "subject": "fix"}],
+                        task_summaries=[],
+                        files_changed=["Home.kt"],
+                        runs_dir=self.tmp,
+                        connect_fn=lambda s: _FakeDevice(),
+                        sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+                        poll_interval_s=0.01,
+                    )
+            finally:
+                release.set()
+                t.join(timeout=5)
+            self.assertEqual(out.status, "infra_failed")
+            self.assertIn("emu_gate:Clock", out.note)
+            self.assertIn("timed out", out.note)
+        finally:
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
+    def test_landing_default_clean_waits_briefly_for_sibling_clean_lease(self):
+        import threading
+        from unittest.mock import patch
+        import appstate
+        import landing
+        import probe
+
+        orig_data = appstate.data_dir()
+        orig_pdir = probe.PROBES_DIR
+        appstate.set_data_dir(self.tmp / "data")
+        probe.PROBES_DIR = self.tmp / "data" / "probes"
+        try:
+            clean_repo = self.tmp / "CleanOnly"
+            clean_repo.mkdir()
+            dev = _FakeDevice(installed_pkgs={"com.crowleysimon.files.debug"})
+            held = threading.Event()
+            release = threading.Event()
+
+            def holder():
+                with emu_gate.acquire_emulator_lease(
+                    emulator.EMU_SERIAL, "clean:com.crowleysimon.clock", blocking=False
+                ):
+                    held.set()
+                    release.wait(timeout=5)
+
+            t = threading.Thread(target=holder)
+            t.start()
+            self.assertTrue(held.wait(timeout=5))
+
+            def releaser():
+                threading.Event().wait(0.08)
+                release.set()
+
+            threading.Thread(target=releaser).start()
+            with patch.object(landing, "connect", return_value=dev):
+                landing.default_clean(clean_repo, "com.crowleysimon.files")
+            t.join(timeout=5)
+            self.assertIn(("uninstall", "com.crowleysimon.files.debug"), dev.calls)
+        finally:
+            probe.PROBES_DIR = orig_pdir
+            appstate.set_data_dir(orig_data)
+
 
 if __name__ == "__main__":
     unittest.main()
