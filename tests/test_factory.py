@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import appstate
 import batch
 import factory
 import landing
@@ -33,7 +34,7 @@ class _FakePlannerClient:
     def create_session(self, repo_path, title, model=None, permissions=None):
         self._seq += 1
         sid = f"fac_ses_{self._seq}"
-        self.sessions[sid] = {"messages": []}
+        self.sessions[sid] = {"messages": [], "permissions": permissions or []}
         return sid
 
     def prompt(self, sid, text):
@@ -175,6 +176,11 @@ class FactoryTest(unittest.TestCase):
             client, None, queue_tasks=True, poll_interval_s=0.01,
         )
         self.assertEqual(job.status, "done", job.note)
+        self.assertEqual(len(client.sessions), 1)
+        perms = next(iter(client.sessions.values()))["permissions"]
+        self.assertEqual(perms, appstate.read_only_permissions(app))
+        self.assertNotIn(appstate.development_permission(), perms)
+        self.assertFalse(any(r.get("action") == "shell" for r in perms))
         plan_file = app / job.plan_path
         self.assertTrue(plan_file.is_file())
         content = plan_file.read_text(encoding="utf-8")

@@ -625,6 +625,21 @@ class SessionLifecycleTest(unittest.TestCase):
                       e.question["title"])
         self.assertEqual(e.question["fields"], [])
 
+    def test_start_entry_scopes_permissions_to_the_managed_worktree(self):
+        import appstate
+
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        wt = runner.worktree_path("R")
+        perms = self.fake.state.sessions[sid]["create_permissions"]
+        self.assertEqual(perms, appstate.coding_permissions(wt))
+        self.assertNotIn(appstate.development_permission(), perms)
+        ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
+        self.assertEqual(
+            ext,
+            {str(wt / "*"), str(appstate.guidelines_path().parent / "*")},
+        )
+
     def test_a_service_outage_pauses_rather_than_fails(self):
         """Review Focus 5's counterpart at the client edge: a dead service is
         not a verdict, so the run stays running and the banner explains."""

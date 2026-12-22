@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import appstate
 import auto_answer
 import dispatch
 from opencode_client import ServiceError
@@ -31,7 +32,12 @@ class _FakeClient:
     def create_session(self, repo_path, title, model=None, permissions=None):
         self._seq += 1
         sid = f"aa_ses_{self._seq}"
-        self.sessions[sid] = {"title": title, "prompts": [], "messages": []}
+        self.sessions[sid] = {
+            "title": title,
+            "prompts": [],
+            "messages": [],
+            "permissions": permissions or [],
+        }
         return sid
 
     def prompt(self, sid, text):
@@ -263,6 +269,15 @@ class AutoAnswerTest(unittest.TestCase):
         decs = auto_answer.decisions_for_landing("Clock", task_ids=["Clock:t1"], lineage_id="")
         self.assertEqual(len(decs), 1)
         self.assertEqual(decs[0]["summary"], "Kept timer helper private inside TimerScreen.kt")
+        self.assertEqual(len(c.sessions), 2)
+        for sess in c.sessions.values():
+            perms = sess["permissions"]
+            self.assertEqual(perms, appstate.read_only_permissions(self.repo_path))
+            self.assertNotIn(appstate.development_permission(), perms)
+            self.assertFalse(
+                any(r.get("action") == "shell" for r in perms),
+                f"auto_answer must not grant shell access: {perms}",
+            )
 
     def test_proposer_significant_short_circuits_verifier_and_escalates(self):
         c = _FakeClient(

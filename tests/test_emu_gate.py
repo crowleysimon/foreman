@@ -52,6 +52,7 @@ class _FakeClient:
             "prompts": [],
             "messages": [],
             "outcome": "succeeded",
+            "permissions": permissions or [],
         }
         return sid
 
@@ -957,6 +958,49 @@ class EmuGateTest(unittest.TestCase):
         finally:
             probe.PROBES_DIR = orig_pdir
             appstate.set_data_dir(orig_data)
+
+    def test_run_emu_gate_uses_scoped_probe_permissions_without_wildcard_shell(self):
+        import appstate
+
+        dev = _FakeDevice()
+        client = _FakeClient()
+        out = emu_gate.run_emu_gate(
+            "Files",
+            self.repo_path,
+            "com.crowleysimon.files",
+            client,
+            None,
+            self._ok_gradle,
+            commits=[{"sha": "111", "subject": "fix"}],
+            task_summaries=[],
+            files_changed=["Home.kt"],
+            runs_dir=self.tmp,
+            connect_fn=lambda s: dev,
+            sanity_fn=lambda d, smoke=False: [("ok", True, "")],
+            poll_interval_s=0.01,
+            timeout_s=0.03,
+        )
+        self.assertEqual(len(client.sessions), 1)
+        perms = next(iter(client.sessions.values()))["permissions"]
+        walk_dir = self.tmp / out.bundle
+        self.assertEqual(perms, appstate.probe_permissions(self.repo_path, walk_dir))
+        self.assertNotIn(appstate.development_permission(), perms)
+        shell_rules = [r for r in perms if r.get("action") == "shell"]
+        self.assertTrue(shell_rules)
+        self.assertFalse(
+            any(r.get("resource") == "*" for r in shell_rules),
+            f"emu_gate must not grant wildcard shell: {perms}",
+        )
+        self.assertTrue(all("walkctl.py" in r.get("resource", "") for r in shell_rules))
+        ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
+        self.assertEqual(
+            ext,
+            {
+                str(self.repo_path / "*"),
+                str(appstate.guidelines_path().parent / "*"),
+                str(walk_dir / "*"),
+            },
+        )
 
 
 if __name__ == "__main__":

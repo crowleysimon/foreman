@@ -7213,7 +7213,8 @@ class ProbeServerTest(LiveServerTestCase):
         p = self.start_probe("R")
         session = self.fake.state.sessions[p.session_id]
         self.assertEqual(session["create_permissions"],
-                         probe.PROBE_PERMISSIONS(self.dir / "R"))
+                         probe.PROBE_PERMISSIONS(self.dir / "R",
+                                                 appstate.RUNS_DIR / p.bundle))
 
     def test_the_serial_falls_back_to_the_emulator_only_when_unset(self):
         p = self.start_probe("S")

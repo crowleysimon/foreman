@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Sequence
 
 import appstate
-from critique import CRITIQUE_PERMISSIONS
 from opencode_client import ServiceError, ServiceUnavailable, idle_state, session_alive
 import usage
 
@@ -372,7 +371,7 @@ def _run_json_agent(
         directory=appstate.FOREMAN_ROOT,
         title=title,
         brief=brief,
-        permissions=CRITIQUE_PERMISSIONS(Path(repo_path)),
+        permissions=appstate.read_only_permissions(Path(repo_path)),
         model=model,
         out_path=out_path,
         parse_fn=_parse,

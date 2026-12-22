@@ -28,15 +28,8 @@ STATUSES = ("queued", "running", "parked", "done", "failed")
 
 
 def CRITIQUE_PERMISSIONS(app_path: Path) -> list[dict]:
-    """The spike's measured ruleset: read the app tree, pre-allow shell.
-
-    The session is rooted in foreman, so the app source is an external
-    directory; without this rule the critique parks on its first read.
-    """
-    return [appstate.development_permission(),
-            {"action": "external_directory",
-             "resource": str(Path(app_path) / "*"), "effect": "allow"},
-            {"action": "shell", "resource": "*", "effect": "allow"}]
+    """Scoped read-only permissions for critique sessions."""
+    return appstate.read_only_permissions(app_path)
 
 
 @dataclass(frozen=True)

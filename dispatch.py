@@ -155,13 +155,9 @@ def brief_for(task, repo_root: Path) -> str:
                          repo_root=str(repo_root))
 
 
-# From the spike: this exact ruleset was accepted by the service; the
-# environment already pre-allows shell, so it is belt-and-braces. The
-# wildcard action was NOT measured, which is why this uses the measured
-# `shell` rule. Permission-request parks are implemented but unverified
-# against the real service -- no request ever appeared to measure.
-PERMISSIONS = [appstate.development_permission(),
-               {"action": "shell", "resource": "*", "effect": "allow"}]
+# Shared coding ruleset scoped to the managed worktree (plus guidelines dir)
+# instead of ~/Development/*. Keep PERMISSIONS for callers without a worktree.
+PERMISSIONS = appstate.coding_permissions(appstate.guidelines_path().parent)
 
 
 def _entry(b: batch_mod.Batch, task_id: str) -> batch_mod.Entry:
@@ -290,7 +286,8 @@ def start_entry(batch_id: str, task_id: str, client, repo_path: Path,
                 try:
                     sid = client.create_session(wt,
                                                 f"foreman: {repo} {task_id}",
-                                                model=active_model, permissions=PERMISSIONS)
+                                                model=active_model,
+                                                permissions=appstate.coding_permissions(wt))
                 except ServiceUnavailable:
                     out = _set_if(batch_id, task_id, "starting", status="queued")
                     return out if out is not None else _current(batch_id)

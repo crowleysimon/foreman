@@ -17,6 +17,7 @@ class _FakeReviewClient:
     def __init__(self, outputs):
         self.outputs = list(outputs)
         self.models_seen = []
+        self.permissions_seen = []
         self.interrupted = []
         self._seq = 0
         self.sessions = {}
@@ -25,6 +26,7 @@ class _FakeReviewClient:
         self._seq += 1
         sid = f"cr_{self._seq}"
         self.models_seen.append(model)
+        self.permissions_seen.append(permissions or [])
         self.sessions[sid] = {"messages": [], "err": False}
         return sid
 
@@ -112,6 +114,9 @@ class CritiqueReviewTest(unittest.TestCase):
         self.assertEqual(rec.kept_count, 1)
         self.assertEqual(rec.dropped_count, 1)
         self.assertEqual(client.models_seen, [rev_model])
+        self.assertEqual(client.permissions_seen, [appstate.read_only_permissions(self.app_path)])
+        self.assertNotIn(appstate.development_permission(), client.permissions_seen[0])
+        self.assertFalse(any(r.get("action") == "shell" for r in client.permissions_seen[0]))
         self.assertFalse(critique_review.needs_review(c.id))
 
         filtered = json.loads(critique.inbox_path(c).read_text(encoding="utf-8"))

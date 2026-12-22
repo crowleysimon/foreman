@@ -29,7 +29,6 @@ import landing
 import plans
 import registry as registry_mod
 import repair
-from critique import CRITIQUE_PERMISSIONS
 from runner import GIT_TIMEOUT_S, Refusal, ensure_worktree
 import session_runner
 import usage
@@ -371,7 +370,7 @@ def _run_planner_json(
         directory=appstate.FOREMAN_ROOT,
         title=f"foreman: factory-plan {repo}",
         brief=brief,
-        permissions=CRITIQUE_PERMISSIONS(Path(repo_path)),
+        permissions=appstate.read_only_permissions(Path(repo_path)),
         model=model,
         out_path=out_path,
         parse_fn=_parse,

@@ -120,6 +120,62 @@ def development_permission() -> dict:
     return {"action": "external_directory",
             "resource": str(DEVELOPMENT_ROOT / "*"), "effect": "allow"}
 
+
+def _external_dir_rule(path: Path) -> dict:
+    return {
+        "action": "external_directory",
+        "resource": str(Path(path) / "*"),
+        "effect": "allow",
+    }
+
+
+def read_only_permissions(repo_path: Path) -> list[dict]:
+    """Scoped read-only repo inspection permissions.
+
+    Grants `read`, `glob`, `grep`, and `external_directory` for `repo_path`
+    and `guidelines_path().parent` without wildcard `shell: *` or
+    `~/Development/*`.
+    """
+    repo = Path(repo_path)
+    guide_dir = guidelines_path().parent
+    rules = [
+        {"action": "read", "resource": "*", "effect": "allow"},
+        {"action": "glob", "resource": "*", "effect": "allow"},
+        {"action": "grep", "resource": "*", "effect": "allow"},
+        _external_dir_rule(repo),
+    ]
+    if guide_dir != repo:
+        rules.append(_external_dir_rule(guide_dir))
+    return rules
+
+
+def probe_permissions(repo_path: Path, walk_dir: Path | None = None) -> list[dict]:
+    """Read-only repo inspection plus scoped `walkctl.py` shell access."""
+    rules = read_only_permissions(repo_path)
+    seen_ext = {r["resource"] for r in rules if r["action"] == "external_directory"}
+    if walk_dir is not None:
+        ext = _external_dir_rule(walk_dir)
+        if ext["resource"] not in seen_ext:
+            rules.append(ext)
+            seen_ext.add(ext["resource"])
+    walkctl = FOREMAN_ROOT / "walkctl.py"
+    rules.extend([
+        {"action": "shell", "resource": f"python3 {walkctl} *", "effect": "allow"},
+        {"action": "shell", "resource": "python3 walkctl.py *", "effect": "allow"},
+    ])
+    return rules
+
+
+def coding_permissions(worktree_path: Path) -> list[dict]:
+    """Permissions for coding and repair sessions inside a managed worktree."""
+    wt = Path(worktree_path)
+    guide_dir = guidelines_path().parent
+    rules = [_external_dir_rule(wt)]
+    if guide_dir != wt:
+        rules.append(_external_dir_rule(guide_dir))
+    rules.append({"action": "shell", "resource": "*", "effect": "allow"})
+    return rules
+
 DATA_DIR = data_dir()
 RUNS_DIR = data_path("runs")
 DECISIONS_DIR = data_path("decisions")

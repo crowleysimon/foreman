@@ -53,22 +53,9 @@ def serial_for(app: str, registry, override: str = "") -> str:
     return ((entry.serial if entry is not None else "") or DEFAULT_SERIAL)
 
 
-def PROBE_PERMISSIONS(app_path: Path) -> list[dict]:
-    """Shell, plus external_directory access to the Development tree and the
-    app tree: reads and writes.
-
-    The permission cannot express read-only, and these rules do not: measured
-    2026-10-05, the `write` tool succeeds under them with no park
-    (OPENCODE-SERVICE.md, "Probe permissions (measured)"). The session
-    is rooted in foreman, so the app source is external; a probe that wants
-    the key map parks without the rule. The brief's forbidden list is the
-    guard, exactly as it is for shell: the ruleset is the small surface, the
-    brief carries the discipline.
-    """
-    return [appstate.development_permission(),
-            {"action": "external_directory",
-             "resource": str(Path(app_path) / "*"), "effect": "allow"},
-            {"action": "shell", "resource": "*", "effect": "allow"}]
+def PROBE_PERMISSIONS(app_path: Path, walk_dir: Path | None = None) -> list[dict]:
+    """Read-only app inspection plus scoped `walkctl.py` shell access."""
+    return appstate.probe_permissions(app_path, walk_dir)
 
 
 @dataclass(frozen=True)
@@ -379,7 +366,7 @@ def start(app: str, serial: str, client, model, out_dir: Path,
               serial=str(serial or ""))
     sid = client.create_session(appstate.FOREMAN_ROOT, f"foreman: probe {app}",
                                 model=model,
-                                permissions=PROBE_PERMISSIONS(app_path))
+                                permissions=appstate.probe_permissions(app_path, out_dir))
     p = replace(p, session_id=sid)
     save(p)
     try:

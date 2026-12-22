@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Sequence
 
 import appstate
-from critique import CRITIQUE_PERMISSIONS
 from opencode_client import ServiceError, ServiceUnavailable, idle_state
 import usage
 
@@ -293,7 +292,7 @@ def run_review(
         directory=appstate.FOREMAN_ROOT,
         title=f"foreman: autoland-review {repo}",
         brief=_make_brief,
-        permissions=CRITIQUE_PERMISSIONS(Path(repo_path)),
+        permissions=appstate.read_only_permissions(Path(repo_path)),
         model=model,
         parse_fn=_parse,
         timeout_s=timeout_s,

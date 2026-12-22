@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import appstate
 import critique
 import harness
 import proposals
@@ -55,13 +56,25 @@ class CritiqueTest(unittest.TestCase):
         self.assertIn("D-pad", brief)
 
     def test_start_carries_the_measured_model_and_permissions(self):
-        """The spike measured the model and the CRITIQUE_PERMISSIONS ruleset:
-        both must reach the session exactly as passed."""
+        """The spike measured the model; permissions must be read-only and
+        scoped to the app repo and guidelines without wildcard shell or
+        ~/Development/*."""
         c = self.start()
         session = self.fake.state.sessions[c.session_id]
         self.assertEqual(session["model"], MODEL)
-        self.assertEqual(session["create_permissions"],
-                         critique.CRITIQUE_PERMISSIONS(Path("/tmp/Clock")))
+        perms = session["create_permissions"]
+        self.assertEqual(perms, critique.CRITIQUE_PERMISSIONS(Path("/tmp/Clock")))
+        self.assertEqual(perms, appstate.read_only_permissions(Path("/tmp/Clock")))
+        self.assertNotIn(appstate.development_permission(), perms)
+        self.assertFalse(
+            any(r.get("action") == "shell" for r in perms),
+            f"critique must not grant shell access: {perms}",
+        )
+        ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
+        self.assertIn(str(Path("/tmp/Clock") / "*"), ext)
+        self.assertIn(str(appstate.guidelines_path().parent / "*"), ext)
+        actions = {r["action"] for r in perms}
+        self.assertTrue({"read", "glob", "grep"}.issubset(actions))
 
     def test_the_brief_lists_recent_denials(self):
         """Constraint 8's loop: what the human rejected must reach the next

@@ -30,7 +30,6 @@ import significance
 from checker import CheckReport
 from device import DeviceError, Refusal, connect
 from opencode_client import ServiceError, ServiceUnavailable, idle_state
-from probe import PROBE_PERMISSIONS
 import usage
 
 EMU_LOCK = threading.Lock()
@@ -532,7 +531,7 @@ def run_emu_gate(
             directory=appstate.FOREMAN_ROOT,
             title=f"foreman: autoland-walk {repo}",
             brief=brief,
-            permissions=PROBE_PERMISSIONS(Path(repo_path)),
+            permissions=appstate.probe_permissions(Path(repo_path), out_dir),
             model=model,
             parse_fn=None,
             timeout_s=timeout_s,

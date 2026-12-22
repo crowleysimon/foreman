@@ -21,8 +21,7 @@ REPAIR_DIR: Path = appstate.data_path("repairs")
 STATUSES = ("running", "parked", "done", "failed")
 WORK = "foreman/work"
 
-REPAIR_PERMISSIONS = [appstate.development_permission(),
-                      {"action": "shell", "resource": "*", "effect": "allow"}]
+REPAIR_PERMISSIONS = appstate.coding_permissions(appstate.guidelines_path().parent)
 
 
 @dataclass(frozen=True)
@@ -253,14 +252,19 @@ Rules, all binding:
 
 
 def start(repo: str, app_path: Path, record, client, model,
-          permissions) -> Repair:
+          permissions=None) -> Repair:
     wt = ensure_worktree(repo, Path(app_path),
                          base_branch=getattr(record, "base", "") or "")
+    effective_perms = (
+        appstate.coding_permissions(wt)
+        if permissions is None or permissions is REPAIR_PERMISSIONS
+        else permissions
+    )
     r = Repair(id=new_id(repo), repo=repo, session_id="", status="running",
                note="", question=None, started=_stamp(), landing=record.id,
                lineage_id=getattr(record, "lineage_id", ""))
     sid = client.create_session(wt, f"foreman: repair {repo}",
-                                model=model, permissions=permissions)
+                                model=model, permissions=effective_perms)
     r = replace(r, session_id=sid)
     save(r)
     try:

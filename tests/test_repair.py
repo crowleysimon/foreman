@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import appstate
 import repair
 import runner
 from fake_opencode import FakeOpenCode
@@ -101,7 +102,9 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(session["directory"], str(wt))
         self.assertEqual(session["model"], MODEL)
         self.assertEqual(session["create_permissions"],
-                         repair.REPAIR_PERMISSIONS)
+                         appstate.coding_permissions(wt))
+        self.assertNotIn(appstate.development_permission(),
+                         session["create_permissions"])
 
     def test_a_conflict_brief_names_the_merge_to_make(self):
         rec = a_failed_landing(note="merge conflict; resolve by hand",

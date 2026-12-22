@@ -106,35 +106,42 @@ class ProbeTest(unittest.TestCase):
         session = self.fake.state.sessions[p.session_id]
         self.assertEqual(session["model"], MODEL)
         self.assertEqual(session["create_permissions"],
-                         probe.PROBE_PERMISSIONS(self.dir / "Clock"))
+                         appstate.probe_permissions(self.dir / "Clock", self.out))
 
-    def test_the_permissions_are_shell_plus_app_tree_access(self):
-        """The ruleset grants shell plus external_directory access to the
-        Development tree and to the app tree: reads and writes. It cannot
-        express read-only -- measured 2026-10-05: with these rules the
-        `write` tool succeeds with no park. The brief's forbidden list is
-        the guard, exactly as it is for shell; the ruleset is the small
-        surface."""
+    def test_the_permissions_scope_shell_to_walkctl_and_external_dirs_to_repo_and_walk_dir(self):
         app = self.dir / "Clock"
-        self.assertEqual(probe.PROBE_PERMISSIONS(app),
-                         [appstate.development_permission(),
-                          {"action": "external_directory",
-                           "resource": str(app / "*"), "effect": "allow"},
-                          {"action": "shell", "resource": "*",
-                           "effect": "allow"}])
-        self.assertIn("reads and writes", probe.PROBE_PERMISSIONS.__doc__)
+        perms = probe.PROBE_PERMISSIONS(app, self.out)
+        self.assertEqual(perms, appstate.probe_permissions(app, self.out))
+        self.assertNotIn(appstate.development_permission(), perms)
+        shell_rules = [r for r in perms if r.get("action") == "shell"]
+        self.assertTrue(shell_rules)
+        self.assertFalse(any(r.get("resource") == "*" for r in shell_rules))
+        self.assertTrue(all("walkctl.py" in r.get("resource", "") for r in shell_rules))
+        ext = {r["resource"] for r in perms if r.get("action") == "external_directory"}
+        self.assertEqual(
+            ext,
+            {
+                str(app / "*"),
+                str(appstate.guidelines_path().parent / "*"),
+                str(self.out / "*"),
+            },
+        )
+        actions = {r["action"] for r in perms}
+        self.assertTrue({"read", "glob", "grep"}.issubset(actions))
 
-    def test_every_session_type_reaches_the_development_tree(self):
-        """The default the operator asked for: fix sessions, critiques and
-        probes may read anything under ~/Development, so they stop parking on
-        sibling repos and on foreman itself (writes stay bound by the
-        briefs)."""
+    def test_no_session_type_grants_the_whole_development_tree(self):
         import critique
         import dispatch
-        for rules in (dispatch.PERMISSIONS,
-                      critique.CRITIQUE_PERMISSIONS(Path("/tmp/Clock")),
-                      probe.PROBE_PERMISSIONS(Path("/tmp/Clock"))):
-            self.assertIn(appstate.development_permission(), rules)
+        import repair
+        wt = self.dir / "wt"
+        for rules in (
+            appstate.coding_permissions(wt),
+            dispatch.PERMISSIONS,
+            repair.REPAIR_PERMISSIONS,
+            critique.CRITIQUE_PERMISSIONS(Path("/tmp/Clock")),
+            probe.PROBE_PERMISSIONS(Path("/tmp/Clock")),
+        ):
+            self.assertNotIn(appstate.development_permission(), rules)
 
     def test_poll_parks_on_a_question(self):
         p = self.start()
