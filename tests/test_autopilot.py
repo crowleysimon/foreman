@@ -363,6 +363,14 @@ class AutopilotTest(unittest.TestCase):
                 "Clock",
             )
 
+    def test_update_state_retains_last_prune_and_prune_due_is_false(self):
+        autopilot.update_state(lambda s: s.__setitem__("last_prune", "2026-12-22T00:00:00Z"))
+        st = autopilot.load_state()
+        self.assertEqual(st.get("last_prune"), "2026-12-22T00:00:00Z")
+        self.assertFalse(
+            autopilot.prune_due(st, now=datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

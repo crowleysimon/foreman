@@ -468,6 +468,7 @@ MODEL.save = async () => {
     MODEL.saving = false;
     MODEL.repaint(MODEL.current);
     MODEL.repaintReviewer(MODEL.reviewerCurrent);
+    MODEL.repaintClassifier(MODEL.classifierCurrent);
   }
 };
 

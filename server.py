@@ -194,7 +194,7 @@ def _host_is_local(host_header: str) -> bool:
     if not host:
         return True  # absent Host is accepted (non-browser client)
     if host.startswith("["):
-        hostname = host.split("]", 1)[0] + "]"
+        hostname = host[1:].split("]", 1)[0] if "]" in host else host
     elif ":" in host:
         hostname = host.rsplit(":", 1)[0]
     else:

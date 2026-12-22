@@ -135,6 +135,30 @@ class ApiTest(LiveServerTestCase):
         self.assertEqual(status, 400)
         self.assertIn(b"meta.json", body)
 
+    def test_metrics_returns_json_and_falls_back_on_bad_days(self):
+        orig_l, orig_r = landing.LANDINGS_DIR, landing.REVERTS_DIR
+        landing.LANDINGS_DIR = self.tmp / "landings"
+        landing.REVERTS_DIR = self.tmp / "reverts"
+        try:
+            status, _h, body = self.request("GET", "/api/metrics?days=7")
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["days"], 7)
+
+            status, _h, body = self.request("GET", "/api/metrics?days=bad")
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["days"], 30)
+        finally:
+            landing.LANDINGS_DIR = orig_l
+            landing.REVERTS_DIR = orig_r
+
+    def test_model_save_repaints_classifier_in_finally(self):
+        status, _h, body = self.request("GET", "/static/js/rail.js")
+        self.assertEqual(status, 200)
+        rail = body.decode("utf-8")
+        block = rail.split("MODEL.save = async () => {", 1)[1].split("MODEL.saveReviewer", 1)[0]
+        finally_block = block.split("} finally {", 1)[1]
+        self.assertIn("MODEL.repaintClassifier(MODEL.classifierCurrent);", finally_block)
+
 
 class RemovedRoutesTest(LiveServerTestCase):
     """Finding 2: removed routes must appear in Review."""
@@ -323,6 +347,18 @@ class SecurityTest(LiveServerTestCase):
             "GET", "/api/runs", headers={"Host": "evil.example"}
         )
         self.assertEqual(status, 403)
+
+    def test_ipv6_loopback_host_header_is_accepted(self):
+        for host in ("[::1]:8766", "[::1]"):
+            status, _h, body = self.request(
+                "GET", "/api/status", headers={"Host": host}
+            )
+            self.assertEqual(status, 200, (host, body))
+        for host in ("[::2]:8766", "[::1"):
+            status, _h, _b = self.request(
+                "GET", "/api/status", headers={"Host": host}
+            )
+            self.assertEqual(status, 403, host)
 
     def test_legitimate_localhost_origin_is_accepted(self):
         harness.build_sample(appstate.RUNS_DIR / "run-1")

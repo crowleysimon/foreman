@@ -57,6 +57,30 @@ class PruningTest(unittest.TestCase):
             self.assertGreater(rep.bytes_freed, 0)
             self.assertEqual(len(list(runs.iterdir())), 1)
 
+    def test_is_active_json_detects_active_batch_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            active_batch = root / "batch-active.json"
+            active_batch.write_text(
+                json.dumps({"entries": [{"status": "running"}]}),
+                encoding="utf-8",
+            )
+            self.assertTrue(pruning._is_active_json(active_batch))
+
+            mixed_batch = root / "batch-mixed.json"
+            mixed_batch.write_text(
+                json.dumps({"entries": [{"status": "done"}, {"status": "parked"}]}),
+                encoding="utf-8",
+            )
+            self.assertTrue(pruning._is_active_json(mixed_batch))
+
+            done_batch = root / "batch-done.json"
+            done_batch.write_text(
+                json.dumps({"entries": [{"status": "done"}]}),
+                encoding="utf-8",
+            )
+            self.assertFalse(pruning._is_active_json(done_batch))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,6 +68,7 @@ def handle_get(req, api, path):
         return req._json(200, api._overview_payload())
     if path == "/api/metrics":
         import metrics as metrics_mod
+        qs = api.parse_qs(api.urlparse(req.path).query)
         raw_days = (qs.get("days") or ["30"])[0]
         try:
             days = max(0, int(raw_days))

@@ -73,6 +73,13 @@ def _is_active_json(path: Path) -> bool:
         status = str(raw.get("status") or "").strip().lower()
         if status in _ACTIVE_STATUSES:
             return True
+        entries = raw.get("entries")
+        if isinstance(entries, list):
+            for item in entries:
+                if isinstance(item, dict):
+                    est = str(item.get("status") or "").strip().lower()
+                    if est in _ACTIVE_STATUSES:
+                        return True
     return False
 
 

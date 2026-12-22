@@ -149,6 +149,7 @@ def load_state() -> dict:
     raw = appstate.read_json(AUTOPILOT_STATE_PATH, {}, want=dict)
     return {
         "last_budget_period": str(raw.get("last_budget_period") or ""),
+        "last_prune": str(raw.get("last_prune") or ""),
         "last_hunt": dict(raw.get("last_hunt") or {}),
         "last_hunt_sha": dict(raw.get("last_hunt_sha") or {}),
         "last_critiqued_bundle": dict(raw.get("last_critiqued_bundle") or {}),
