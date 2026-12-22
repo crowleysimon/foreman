@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import appstate
 import auto_answer
 import dispatch
+import usage
 from opencode_client import ServiceError
 
 
@@ -393,6 +394,49 @@ class AutoAnswerTest(unittest.TestCase):
         auto_answer.save(stale)
         self.assertEqual(auto_answer.reconcile_interrupted(), 1)
         self.assertEqual(auto_answer.load("Clock-stale").status, "escalated")
+
+    def test_usage_recorded_for_proposer_and_verifier_attributes_repo(self):
+        orig_usage_dir = usage.USAGE_DIR
+        usage.USAGE_DIR = self.tmp / "usage"
+        try:
+            c = _FakeClient(
+                forms=[self.sample_form],
+                agent_outputs=[
+                    {
+                        "significance": "routine",
+                        "answer": {"location": "same_file"},
+                        "reasoning": "Local helper.",
+                        "summary": "Keep helper local",
+                    },
+                    {
+                        "verdict": "approve",
+                        "reason": "Routine refactor.",
+                        "summary": "Keep helper local",
+                    },
+                ],
+            )
+            rec = auto_answer.resolve_question(
+                repo="Clock",
+                repo_path=self.repo_path,
+                source_kind="batch",
+                source_id="Clock-b1",
+                task_id="Clock:t1",
+                lineage_id="",
+                session_id="ses_live",
+                form_id="form_1",
+                client=c,
+                model=None,
+                poll_interval_s=0.01,
+            )
+            self.assertEqual(rec.status, "answered")
+            records, _ = usage.load_all()
+            by_role = {r.role: r for r in records}
+            self.assertIn("auto_answer_proposer", by_role)
+            self.assertIn("auto_answer_verifier", by_role)
+            self.assertEqual(by_role["auto_answer_proposer"].repo, "Clock")
+            self.assertEqual(by_role["auto_answer_verifier"].repo, "Clock")
+        finally:
+            usage.USAGE_DIR = orig_usage_dir
 
 
 if __name__ == "__main__":

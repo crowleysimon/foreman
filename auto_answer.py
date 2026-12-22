@@ -355,6 +355,7 @@ def _run_json_agent(
     out_path: Path,
     model: dict | None,
     *,
+    repo: str = "",
     poll_interval_s: float,
     timeout_s: float,
     role: str = "auto_answer",
@@ -379,7 +380,7 @@ def _run_json_agent(
         poll_interval_s=poll_interval_s,
         max_attempts=2,
         on_session_finished=lambda sid, _out: usage.record_from_client(
-            client, sid, role=role, extra={"title": title},
+            client, sid, role=role, repo=repo, extra={"title": title},
         ),
     )
     if res.ok and isinstance(res.value, dict):
@@ -484,6 +485,7 @@ def resolve_question(
             p_data, p_err = _run_json_agent(
                 client, Path(repo_path), f"foreman: auto-answer proposer {repo}",
                 p_brief, prop_path, active_prop,
+                repo=repo,
                 poll_interval_s=poll_interval_s, timeout_s=timeout_s,
                 role="auto_answer_proposer",
             )
@@ -548,6 +550,7 @@ def resolve_question(
         v_data, v_err = _run_json_agent(
             client, Path(repo_path), f"foreman: auto-answer verifier {repo}",
             v_brief, ver_path, reviewer_model if reviewer_model is not None else model,
+            repo=repo,
             poll_interval_s=poll_interval_s, timeout_s=timeout_s,
             role="auto_answer_verifier",
         )

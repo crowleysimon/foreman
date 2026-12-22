@@ -165,6 +165,67 @@ class SessionRunnerBlockingTest(unittest.TestCase):
         finally:
             fake.stop()
 
+    def test_blocking_outage_past_initial_deadline_within_grace_recovers_and_succeeds(self):
+        fake = FakeOpenCode()
+        url = fake.start()
+        try:
+            client = Client(ServiceInfo(url=url, password="test-pw"))
+            orig_forms = client.forms
+            state = {"calls": 0}
+
+            def flaky_forms(sid, ok404=False):
+                state["calls"] += 1
+                # Calls 1-2: normal running; calls 3-12 (~0.10s): ServiceUnavailable
+                # (> timeout_s=0.06s, < unavailable_grace_s=0.50s); call 13: recovered
+                # (still running); call 14+: session succeeded.
+                if 3 <= state["calls"] <= 12:
+                    raise ServiceUnavailable("transient restart")
+                if state["calls"] == 14:
+                    fake.turn(sid, "succeeded")
+                return orig_forms(sid, ok404=ok404)
+
+            client.forms = flaky_forms
+            res = session_runner.run_blocking_session(
+                client,
+                directory=self.tmp,
+                title="t",
+                brief="hi",
+                permissions=[],
+                model=None,
+                timeout_s=0.06,
+                poll_interval_s=0.01,
+                unavailable_grace_s=0.50,
+            )
+            self.assertTrue(res.ok, f"expected recovery instead of {res.error_kind}: {res.error_note}")
+        finally:
+            fake.stop()
+
+    def test_blocking_outage_exceeding_grace_past_deadline_returns_service_unavailable(self):
+        fake = FakeOpenCode()
+        url = fake.start()
+        try:
+            client = Client(ServiceInfo(url=url, password="test-pw"))
+
+            def always_down_forms(sid, ok404=False):
+                raise ServiceUnavailable("persistent outage")
+
+            client.forms = always_down_forms
+            res = session_runner.run_blocking_session(
+                client,
+                directory=self.tmp,
+                title="t",
+                brief="hi",
+                permissions=[],
+                model=None,
+                timeout_s=0.04,
+                poll_interval_s=0.01,
+                unavailable_grace_s=0.08,
+            )
+            self.assertFalse(res.ok)
+            self.assertEqual(res.error_kind, "service_unavailable")
+        finally:
+            fake.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

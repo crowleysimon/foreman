@@ -246,7 +246,21 @@ def run_blocking_session(
             ready_since: float | None = None
             suspended_since: float | None = None
 
-            while time.monotonic() < deadline:
+            def _resume_from_suspension() -> None:
+                nonlocal deadline, wrapup_at, suspended_since
+                if suspended_since is None:
+                    return
+                paused_for = max(0.0, time.monotonic() - suspended_since)
+                deadline += paused_for
+                if wrapup_at is not None:
+                    wrapup_at += paused_for
+                suspended_since = None
+                _save_checkpoint(state_path, sid, attempt, title, "running")
+
+            while True:
+                now = time.monotonic()
+                if now >= deadline and suspended_since is None:
+                    break
                 try:
                     if client.forms(sid, ok404=True) or client.permissions(sid, ok404=True):
                         _interrupt_quietly(client, sid)
@@ -262,26 +276,22 @@ def run_blocking_session(
                         msgs = client.messages(sid)
                     except ServiceError as exc:
                         if exc.status == 404 and session_alive(client, sid):
+                            _resume_from_suspension()
                             time.sleep(poll_interval_s)
                             continue
                         raise
-                    if suspended_since is not None:
-                        paused_for = max(0.0, time.monotonic() - suspended_since)
-                        deadline += paused_for
-                        if wrapup_at is not None:
-                            wrapup_at += paused_for
-                        suspended_since = None
-                        _save_checkpoint(state_path, sid, attempt, title, "running")
+                    _resume_from_suspension()
                 except ServiceUnavailable:
                     if grace_s <= 0.0:
                         raise
-                    now_m = time.monotonic()
+                    err_now = time.monotonic()
                     if suspended_since is None:
-                        suspended_since = now_m
+                        suspended_since = now
                         _save_checkpoint(state_path, sid, attempt, title, "suspended")
-                    if (now_m - suspended_since) >= grace_s:
+                    elapsed_grace = err_now - suspended_since
+                    if elapsed_grace >= grace_s:
                         raise
-                    time.sleep(poll_interval_s)
+                    time.sleep(min(poll_interval_s, max(0.0, grace_s - elapsed_grace)))
                     continue
 
                 idle = idle_state(msgs)
