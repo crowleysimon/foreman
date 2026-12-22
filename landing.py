@@ -27,7 +27,8 @@ import kotlin_ast_lint
 import slop_lint
 from device import DeviceError, Refusal as DeviceRefusal, connect
 from gate import run_gate
-from runner import GIT_TIMEOUT_S, Refusal
+from runner import (GIT_TIMEOUT_S, Refusal, cleanup_worktree, ensure_worktree,
+                    is_linked_worktree, prune_worktrees, worktree_path)
 
 LANDINGS_DIR: Path = appstate.data_path("landings")
 REVERTS_DIR: Path = appstate.data_path("reverts")
@@ -489,22 +490,25 @@ def revert_commit(repo: str, path: Path, sha: str) -> Revert:
         match = next((c for c in pending_commits(path) if c["sha"] == sha), None)
         if match is None:
             raise Refusal(f"{repo}: {sha} is not a pending fix")
-        if current_branch(path) != WORK_BRANCH:
-            _git(path, "checkout", "-q", WORK_BRANCH)
+        wt = ensure_worktree(repo, path, base_branch=base_branch(path))
+        wt_dirty = _git(wt, "status", "--porcelain").strip()
+        if wt_dirty:
+            raise Refusal(f"{repo}: worktree is not clean "
+                          f"({len(wt_dirty.splitlines())} change(s))")
         r = Revert(id=new_revert_id(repo), repo=repo, sha=sha,
                    subject=match["subject"], status="reverted", note="",
                    at=_stamp())
-        p = subprocess.run(["git", "-C", str(path), "revert", "--no-edit", sha],
+        p = subprocess.run(["git", "-C", str(wt), "revert", "--no-edit", sha],
                            capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
         if p.returncode != 0:
-            subprocess.run(["git", "-C", str(path), "revert", "--abort"],
+            subprocess.run(["git", "-C", str(wt), "revert", "--abort"],
                            capture_output=True, timeout=GIT_TIMEOUT_S)
             note = "revert conflict; resolve by hand"
-            if _git(path, "status", "--porcelain", check=False).strip():
+            if _git(wt, "status", "--porcelain", check=False).strip():
                 note += "; tree left mid-conflict"
             r = replace(r, status="failed", note=note)
         else:
-            r = replace(r, revert_sha=_git(path, "rev-parse", "--short", "HEAD",
+            r = replace(r, revert_sha=_git(wt, "rev-parse", "--short", "HEAD",
                                            check=False).strip())
         save_revert(r)
         return r
@@ -527,7 +531,9 @@ def discard_branch(
         all_commits = pending_commits(path)
         active_shas = tuple(c["sha"] for c in active_pending_commits(repo, path, all_commits))
         pre = ref_sha(path, base)
-        _git(path, "checkout", "-q", base)
+        cleanup_worktree(repo, path)
+        if current_branch(path) == WORK_BRANCH:
+            _git(path, "checkout", "-q", base)
         _git(path, "branch", "-D", WORK_BRANCH)
 
         latest = latest_for(repo)
@@ -553,6 +559,12 @@ def preconditions(repo: str, path: Path) -> tuple[str, str, list[dict]]:
     if dirty:
         raise Refusal(f"{repo}: working tree is not clean "
                       f"({len(dirty.splitlines())} change(s))")
+    wt = worktree_path(repo)
+    if is_linked_worktree(wt, path):
+        wt_dirty = _git(wt, "status", "--porcelain").strip()
+        if wt_dirty:
+            raise Refusal(f"{repo}: worktree is not clean "
+                          f"({len(wt_dirty.splitlines())} change(s))")
     base = base_branch(path)
     commits = pending_commits(path)
     if not commits:
@@ -566,6 +578,8 @@ def land(repo: str, path: Path, run, record: Landing | None = None,
         path = Path(path)
         srun = _locked_run(run)
         base, from_branch, commits = preconditions(repo, path)
+        wt = ensure_worktree(repo, path, base_branch=base)
+        primary_branch = base if from_branch == WORK_BRANCH else from_branch
         active = active_pending_commits(repo, path, commits)
         lineage = lineage_for(active or commits)
         pre = ref_sha(path, base)
@@ -584,15 +598,32 @@ def land(repo: str, path: Path, run, record: Landing | None = None,
             if cur == base:
                 subprocess.run(["git", "-C", str(path), "reset", "--hard", pre],
                                capture_output=True, timeout=GIT_TIMEOUT_S)
-            subprocess.run(["git", "-C", str(path), "checkout", "-q", from_branch],
-                           capture_output=True, timeout=GIT_TIMEOUT_S)
+            if primary_branch and primary_branch != WORK_BRANCH and cur != primary_branch:
+                subprocess.run(["git", "-C", str(path), "checkout", "-q", primary_branch],
+                               capture_output=True, timeout=GIT_TIMEOUT_S)
 
         try:
-            _git(path, "checkout", "-q", base)
-            ff = subprocess.run(["git", "-C", str(path), "merge", "--ff-only",
-                                 WORK_BRANCH], capture_output=True, text=True,
-                                timeout=GIT_TIMEOUT_S)
-            if ff.returncode != 0:
+            is_ff = subprocess.run(
+                ["git", "-C", str(path), "merge-base", "--is-ancestor", base, WORK_BRANCH],
+                capture_output=True, timeout=GIT_TIMEOUT_S,
+            ).returncode == 0
+            if is_ff:
+                gate = run_gate(wt, srun)
+                if not gate.passed:
+                    return finish(record, "failed", f"gate: {gate.reason}", gate=gate,
+                                  tier="gate")
+                if current_branch(path) != base:
+                    _git(path, "checkout", "-q", base)
+                ff = subprocess.run(["git", "-C", str(path), "merge", "--ff-only",
+                                     WORK_BRANCH], capture_output=True, text=True,
+                                    timeout=GIT_TIMEOUT_S)
+                if ff.returncode != 0:
+                    restore()
+                    return finish(record, "failed", "merge conflict; resolve by hand",
+                                  tier="merge")
+            else:
+                if current_branch(path) != base:
+                    _git(path, "checkout", "-q", base)
                 m = subprocess.run(["git", "-C", str(path), "merge", "--no-edit",
                                     WORK_BRANCH], capture_output=True, text=True,
                                    timeout=GIT_TIMEOUT_S)
@@ -600,11 +631,11 @@ def land(repo: str, path: Path, run, record: Landing | None = None,
                     restore()
                     return finish(record, "failed", "merge conflict; resolve by hand",
                                   tier="merge")
-            gate = run_gate(path, srun)
-            if not gate.passed:
-                restore()
-                return finish(record, "failed", f"gate: {gate.reason}", gate=gate,
-                              tier="gate")
+                gate = run_gate(path, srun)
+                if not gate.passed:
+                    restore()
+                    return finish(record, "failed", f"gate: {gate.reason}", gate=gate,
+                                  tier="gate")
             post = ref_sha(path, base, short=True)
             out = finish(record, "passed", "", post=post, gate=gate,
                          field_note_id=record.id)
@@ -615,6 +646,7 @@ def land(repo: str, path: Path, run, record: Landing | None = None,
             if decisions:
                 fn = replace(fn, decisions=tuple(decisions))
             fieldnotes.save(fn)
+            cleanup_worktree(repo, path)
             subprocess.run(["git", "-C", str(path), "branch", "-d", WORK_BRANCH],
                            capture_output=True, timeout=GIT_TIMEOUT_S)
             (clean_fn or default_clean)(path, "")
@@ -692,6 +724,8 @@ def autoland(
         path = Path(path)
         srun = _locked_run(run)
         base, from_branch, all_commits = preconditions(repo, path)
+        wt = ensure_worktree(repo, path, base_branch=base)
+        primary_branch = base if from_branch == WORK_BRANCH else from_branch
         active = active_pending_commits(repo, path, all_commits)
         if not active:
             raise Refusal(f"{repo}: no active pending commits on {WORK_BRANCH}")
@@ -730,18 +764,15 @@ def autoland(
             if cur == base:
                 subprocess.run(["git", "-C", str(path), "reset", "--hard", pre],
                                capture_output=True, timeout=GIT_TIMEOUT_S)
-            if _has_branch(path, WORK_BRANCH):
-                subprocess.run(["git", "-C", str(path), "checkout", "-q", WORK_BRANCH],
+            if primary_branch and primary_branch != WORK_BRANCH and cur != primary_branch:
+                subprocess.run(["git", "-C", str(path), "checkout", "-q", primary_branch],
                                capture_output=True, timeout=GIT_TIMEOUT_S)
 
         try:
-            if current_branch(path) != WORK_BRANCH:
-                _git(path, "checkout", "-q", WORK_BRANCH)
-
-            diff_text = _git(path, "-c", "color.ui=false", "diff", f"{base}..{WORK_BRANCH}")
+            diff_text = _git(wt, "-c", "color.ui=false", "diff", f"{base}..{WORK_BRANCH}")
             files_changed = [
                 ln.strip()
-                for ln in _git(path, "diff", "--name-only", f"{base}..{WORK_BRANCH}").splitlines()
+                for ln in _git(wt, "diff", "--name-only", f"{base}..{WORK_BRANCH}").splitlines()
                 if ln.strip()
             ]
             approved = bool(
@@ -761,7 +792,7 @@ def autoland(
 
             # Tier 2a: deterministic anti-slop static diff + Kotlin AST check (fast fail before Gradle)
             slop_report = slop_lint.check_diff(diff_text, files_changed)
-            ast_report = kotlin_ast_lint.check_files(path, files_changed)
+            ast_report = kotlin_ast_lint.check_files(wt, files_changed)
             combined_blockers = slop_report.blockers + ast_report.blockers
             combined_warnings = slop_report.warnings + ast_report.warnings
             if combined_blockers:
@@ -776,8 +807,8 @@ def autoland(
                     findings=slop_dicts,
                 )
 
-            # Tier 2b: two-step JVM + Lint gate on foreman/work
-            gate = run_gate(path, srun)
+            # Tier 2b: two-step JVM + Lint gate on foreman/work inside worktree
+            gate = run_gate(wt, srun)
             if not gate.passed:
                 return fail_or_exhaust(f"gate: {gate.reason}", tier="gate", gate=gate)
 
@@ -794,7 +825,7 @@ def autoland(
                 emu_cb = emu_runner or emu_gate.run_emu_gate
                 emu_out = emu_cb(
                     repo=repo,
-                    repo_path=path,
+                    repo_path=wt,
                     release_pkg=release_pkg,
                     client=client,
                     model=model,
@@ -821,7 +852,7 @@ def autoland(
             # Tier 4: independent adversarial spec & contract reviewer
             rev_cb = review_runner or autoland_review.run_review
             bundle_root = (
-                appstate.RUNS_DIR / emu_out.bundle if emu_out.bundle else path
+                appstate.RUNS_DIR / emu_out.bundle if emu_out.bundle else wt
             )
             review_check_summary = emu_out.note
             if combined_warnings:
@@ -833,7 +864,7 @@ def autoland(
             rev_out = rev_cb(
                 landing_id=record.id,
                 repo=repo,
-                repo_path=path,
+                repo_path=wt,
                 client=client,
                 model=reviewer_model if reviewer_model is not None else model,
                 diff_text=diff_text,
@@ -874,13 +905,13 @@ def autoland(
                 )
 
             # Verify read-only Tier 3/4 sessions did not dirty, switch, or advance foreman/work
-            post_walk_branch = current_branch(path)
-            post_walk_dirty = _git(path, "status", "--porcelain").strip()
-            post_walk_tip = ref_sha(path, WORK_BRANCH, short=True)
+            post_walk_branch = current_branch(wt)
+            post_walk_dirty = _git(wt, "status", "--porcelain").strip()
+            post_walk_tip = ref_sha(wt, WORK_BRANCH, short=True)
             if post_walk_branch != WORK_BRANCH or post_walk_dirty or post_walk_tip != work_tip:
                 if post_walk_branch != WORK_BRANCH:
                     co = subprocess.run(
-                        ["git", "-C", str(path), "checkout", "-f", WORK_BRANCH],
+                        ["git", "-C", str(wt), "checkout", "-f", WORK_BRANCH],
                         capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
                     )
                     if co.returncode != 0:
@@ -891,16 +922,16 @@ def autoland(
                             tier="review", gate=gate, bundle=emu_out.bundle,
                             review_id=rev_out.review_id,
                         )
-                restored_branch = current_branch(path)
+                restored_branch = current_branch(wt)
                 if restored_branch != WORK_BRANCH:
                     return fail_or_exhaust(
                         f"read-only verification mutated work tree; checkout back to {WORK_BRANCH} failed (still on {restored_branch or 'unknown'})",
                         tier="review", gate=gate, bundle=emu_out.bundle,
                         review_id=rev_out.review_id,
                     )
-                subprocess.run(["git", "-C", str(path), "reset", "--hard", work_tip],
+                subprocess.run(["git", "-C", str(wt), "reset", "--hard", work_tip],
                                capture_output=True, timeout=GIT_TIMEOUT_S)
-                subprocess.run(["git", "-C", str(path), "clean", "-fd"],
+                subprocess.run(["git", "-C", str(wt), "clean", "-fd"],
                                capture_output=True, timeout=GIT_TIMEOUT_S)
                 return fail_or_exhaust(
                     "read-only verification mutated work tree; reset cleanly",
@@ -908,13 +939,14 @@ def autoland(
                     review_id=rev_out.review_id,
                 )
 
-            # Merge into base
+            # Merge into base on primary checkout
             live_pre = ref_sha(path, base)
             if live_pre != pre:
                 pre = live_pre
                 record = replace(record, pre=pre)
                 save(record)
-            _git(path, "checkout", "-q", base)
+            if current_branch(path) != base:
+                _git(path, "checkout", "-q", base)
             ff = subprocess.run(["git", "-C", str(path), "merge", "--ff-only",
                                  WORK_BRANCH], capture_output=True, text=True,
                                 timeout=GIT_TIMEOUT_S)
@@ -956,6 +988,7 @@ def autoland(
                 landed_at=out.finished,
             )
             fieldnotes.save(fn)
+            cleanup_worktree(repo, path)
             subprocess.run(["git", "-C", str(path), "branch", "-d", WORK_BRANCH],
                            capture_output=True, timeout=GIT_TIMEOUT_S)
             (clean_fn or default_clean)(path, release_pkg)
@@ -1085,6 +1118,7 @@ def reconcile_interrupted(path_for) -> int:
             continue
         if (path / ".git").exists():
             if not _has_branch(path, l.from_branch) or not _has_branch(path, WORK_BRANCH):
+                cleanup_worktree(l.repo, path)
                 finish(l, "failed",
                        "interrupted: the fix branch is gone; base left as found")
                 n += 1
@@ -1097,10 +1131,13 @@ def reconcile_interrupted(path_for) -> int:
                 subprocess.run(["git", "-C", str(path), "reset", "--hard", l.pre],
                                capture_output=True, timeout=GIT_TIMEOUT_S)
                 cur = l.base
-            if cur == l.base:
+            if cur == l.base and not (
+                l.from_branch == WORK_BRANCH and is_linked_worktree(worktree_path(l.repo), path)
+            ):
                 subprocess.run(["git", "-C", str(path), "checkout", "-q",
                                 l.from_branch], capture_output=True,
                                timeout=GIT_TIMEOUT_S)
+            prune_worktrees(path)
         finish(l, "failed", "interrupted: the server restarted while this ran")
         n += 1
     return n

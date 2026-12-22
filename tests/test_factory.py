@@ -186,6 +186,77 @@ class FactoryTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 factory.bootstrap_app(bad, self.dev, config_path=registry.CONFIG_PATH)
 
+    def _init_git_app(self, name: str, pkg: str) -> Path:
+        app = self._make_scaffold_app(name, pkg)
+        subprocess.run(["git", "-C", str(app), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(app), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(app), "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", str(app), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(app), "commit", "-qm", "init"], check=True)
+        return app
+
+    def test_plan_feature_acquires_repolock_and_refuses_dirty_git_repo(self):
+        from sweepbridge import RepoLock
+        app = self._init_git_app("Clock", "com.crowleysimon.clock")
+        plan_json = {
+            "slug": "snooze-mode",
+            "title": "Snooze Mode",
+            "tasks": [{"title": "Add snooze", "summary": "s", "files": [], "detail": "d"}],
+        }
+
+        # Held RepoLock fails cleanly before invoking planner
+        client_locked = _FakePlannerClient([plan_json])
+        with RepoLock("Clock", blocking=False):
+            locked_job = factory.plan_feature(
+                "Clock", app, "Add snooze", client_locked, None, poll_interval_s=0.01,
+            )
+        self.assertEqual(locked_job.status, "failed")
+        self.assertIn("lock", locked_job.note.lower())
+        self.assertEqual(client_locked.sessions, {})
+
+        # Dirty git repo fails cleanly before invoking planner
+        (app / "PLAN.md").write_text("dirty change\n", encoding="utf-8")
+        client_dirty = _FakePlannerClient([plan_json])
+        dirty_job = factory.plan_feature(
+            "Clock", app, "Add snooze", client_dirty, None, poll_interval_s=0.01,
+        )
+        self.assertEqual(dirty_job.status, "failed")
+        self.assertIn("clean", dirty_job.note.lower())
+        self.assertEqual(client_dirty.sessions, {})
+        self.assertEqual((app / "PLAN.md").read_text(encoding="utf-8"), "dirty change\n")
+
+    def test_plan_feature_on_clean_git_repo_commits_plan_in_worktree_leaving_main_clean(self):
+        import runner
+        app = self._init_git_app("Clock", "com.crowleysimon.clock")
+        plan_json = {
+            "slug": "pomodoro-wt",
+            "title": "Pomodoro WT",
+            "tasks": [{"title": "Add state", "summary": "s", "files": ["A.kt"], "detail": "d"}],
+        }
+        client = _FakePlannerClient([plan_json])
+        job = factory.plan_feature(
+            "Clock", app, "Add pomodoro", client, None, queue_tasks=True, poll_interval_s=0.01,
+        )
+        self.assertEqual(job.status, "done", job.note)
+        # Primary checkout stays completely clean on main (no untracked plan file!)
+        br = subprocess.run(["git", "-C", str(app), "rev-parse", "--abbrev-ref", "HEAD"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+        st = subprocess.run(["git", "-C", str(app), "status", "--porcelain"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(br, "main")
+        self.assertEqual(st, "")
+        self.assertFalse((app / job.plan_path).exists())
+        # Plan file lives cleanly committed in the managed worktree on foreman/work
+        wt = runner.worktree_path("Clock")
+        self.assertTrue((wt / job.plan_path).is_file())
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(wt), "status", "--porcelain"],
+                           capture_output=True, text=True, check=True).stdout.strip(),
+            "",
+        )
+        self.assertEqual(len(job.queued_tasks), 1)
+        runner.cleanup_worktree("Clock", app)
+
 
 if __name__ == "__main__":
     unittest.main()

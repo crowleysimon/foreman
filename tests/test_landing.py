@@ -167,35 +167,50 @@ class LandTest(unittest.TestCase):
         self.assertIn("two", (repo / "X.kt").read_text())
 
     def test_a_failed_gate_rolls_the_base_back_and_keeps_the_fixes(self):
+        import runner
         repo = a_repo(self.dir)
         pre = git(repo, "rev-parse", "main").strip()
         out = landing.land("R", repo, red)
-        self.assertEqual(out.status, "failed")
-        self.assertIn("gate", out.note.lower())
-        self.assertEqual(git(repo, "rev-parse", "main").strip(), pre)
-        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                         landing.WORK_BRANCH)
-        self.assertEqual(len(landing.pending_commits(repo)), 1)
-        self.assertIn("two", (repo / "X.kt").read_text())
-        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        wt = runner.worktree_path("R")
+        try:
+            self.assertEqual(out.status, "failed")
+            self.assertIn("gate", out.note.lower())
+            self.assertEqual(git(repo, "rev-parse", "main").strip(), pre)
+            self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             "main")
+            self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             landing.WORK_BRANCH)
+            self.assertEqual(len(landing.pending_commits(repo)), 1)
+            self.assertIn("two", (wt / "X.kt").read_text())
+            self.assertEqual(git(wt, "status", "--porcelain"), "")
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+        finally:
+            runner.cleanup_worktree("R", repo)
 
     def test_a_conflict_aborts_and_changes_nothing(self):
+        import runner
         repo = a_repo(self.dir)
         git(repo, "checkout", "-q", "main")
         (repo / "X.kt").write_text("main version\n")
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "conflicting main work")
         main_head = git(repo, "rev-parse", "main").strip()
-        git(repo, "checkout", "-q", landing.WORK_BRANCH)
         out = landing.land("R", repo, green)
-        self.assertEqual(out.status, "failed")
-        self.assertIn("conflict", out.note.lower())
-        self.assertEqual(git(repo, "rev-parse", "main").strip(), main_head)
-        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                         landing.WORK_BRANCH)
-        self.assertEqual(len(landing.pending_commits(repo)), 1)
-        self.assertIn("two", (repo / "X.kt").read_text())
-        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        wt = runner.worktree_path("R")
+        try:
+            self.assertEqual(out.status, "failed")
+            self.assertIn("conflict", out.note.lower())
+            self.assertEqual(git(repo, "rev-parse", "main").strip(), main_head)
+            self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             "main")
+            self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             landing.WORK_BRANCH)
+            self.assertEqual(len(landing.pending_commits(repo)), 1)
+            self.assertIn("two", (wt / "X.kt").read_text())
+            self.assertEqual(git(wt, "status", "--porcelain"), "")
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+        finally:
+            runner.cleanup_worktree("R", repo)
 
     def test_a_dirty_tree_is_refused_before_anything_runs(self):
         repo = a_repo(self.dir)
@@ -360,34 +375,43 @@ class RevertTest(unittest.TestCase):
         landing.REVERTS_DIR = self._rev
 
     def test_revert_restores_the_file_and_records_on_the_work_branch(self):
+        import runner
         repo = a_repo(self.dir)
         sha = landing.pending_commits(repo)[0]["sha"]
         git(repo, "checkout", "-q", "main")   # the caller need not be on work
         r = landing.revert_commit("R", repo, sha)
-        self.assertEqual(r.status, "reverted")
-        self.assertEqual(r.repo, "R")
-        self.assertEqual(r.sha, sha)
-        self.assertEqual(r.subject, "fix(R): t1")
-        self.assertEqual(r.note, "")
-        self.assertTrue(r.id)
-        self.assertTrue(r.at)
-        self.assertEqual((repo / "X.kt").read_text(), "one\n",
-                         "the fix's change is undone")
-        self.assertEqual(
-            r.revert_sha,
-            git(repo, "rev-parse", "--short", landing.WORK_BRANCH).strip(),
-            "the appended revert commit is recorded on the discard")
-        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                         landing.WORK_BRANCH)
-        self.assertEqual(git(repo, "status", "--porcelain"), "")
-        self.assertEqual(landing.load_revert(r.id), r)
-        self.assertEqual(landing.list_reverts(), [r.id])
-        self.assertEqual(landing.reverted_shas("R"), {sha})
-        self.assertEqual(landing.reverted_revert_shas("R"), {r.revert_sha})
-        subjects = [c["subject"] for c in landing.pending_commits(repo)]
-        self.assertTrue(any(s.startswith("Revert") for s in subjects), subjects)
+        wt = runner.worktree_path("R")
+        try:
+            self.assertEqual(r.status, "reverted")
+            self.assertEqual(r.repo, "R")
+            self.assertEqual(r.sha, sha)
+            self.assertEqual(r.subject, "fix(R): t1")
+            self.assertEqual(r.note, "")
+            self.assertTrue(r.id)
+            self.assertTrue(r.at)
+            self.assertEqual((wt / "X.kt").read_text(), "one\n",
+                             "the fix's change is undone in the worktree")
+            self.assertEqual(
+                r.revert_sha,
+                git(repo, "rev-parse", "--short", landing.WORK_BRANCH).strip(),
+                "the appended revert commit is recorded on the discard")
+            self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             "main", "primary checkout stays on main")
+            self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             landing.WORK_BRANCH)
+            self.assertEqual(git(wt, "status", "--porcelain"), "")
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+            self.assertEqual(landing.load_revert(r.id), r)
+            self.assertEqual(landing.list_reverts(), [r.id])
+            self.assertEqual(landing.reverted_shas("R"), {sha})
+            self.assertEqual(landing.reverted_revert_shas("R"), {r.revert_sha})
+            subjects = [c["subject"] for c in landing.pending_commits(repo)]
+            self.assertTrue(any(s.startswith("Revert") for s in subjects), subjects)
+        finally:
+            runner.cleanup_worktree("R", repo)
 
     def test_a_conflicting_revert_aborts_clean_and_records_failed(self):
+        import runner
         repo = a_repo(self.dir)
         first = landing.pending_commits(repo)[0]["sha"]
         (repo / "X.kt").write_text("three\n")
@@ -395,21 +419,26 @@ class RevertTest(unittest.TestCase):
         git(repo, "commit", "-qm", "fix(R): t2")
         head = git(repo, "rev-parse", landing.WORK_BRANCH).strip()
         r = landing.revert_commit("R", repo, first)
-        self.assertEqual(r.status, "failed")
-        self.assertIn("conflict", r.note.lower())
-        self.assertEqual(r.revert_sha, "",
-                         "a failed revert wrote no machinery commit")
-        self.assertEqual(git(repo, "status", "--porcelain"), "",
-                         "the half-done revert is aborted, "
-                         "not left in the tree")
-        self.assertEqual(
-            git(repo, "rev-parse", landing.WORK_BRANCH).strip(), head)
-        self.assertEqual((repo / "X.kt").read_text(), "three\n")
-        self.assertEqual(landing.load_revert(r.id), r)
-        self.assertEqual(landing.reverted_shas("R"), set(),
-                         "a failed revert must not hide the commit")
+        wt = runner.worktree_path("R")
+        try:
+            self.assertEqual(r.status, "failed")
+            self.assertIn("conflict", r.note.lower())
+            self.assertEqual(r.revert_sha, "",
+                             "a failed revert wrote no machinery commit")
+            self.assertEqual(git(wt, "status", "--porcelain"), "",
+                             "the half-done revert is aborted, "
+                             "not left in the tree")
+            self.assertEqual(
+                git(repo, "rev-parse", landing.WORK_BRANCH).strip(), head)
+            self.assertEqual((wt / "X.kt").read_text(), "three\n")
+            self.assertEqual(landing.load_revert(r.id), r)
+            self.assertEqual(landing.reverted_shas("R"), set(),
+                             "a failed revert must not hide the commit")
+        finally:
+            runner.cleanup_worktree("R", repo)
 
     def test_a_stuck_abort_is_named_in_the_failed_note(self):
+        import runner
         repo = a_repo(self.dir)
         first = landing.pending_commits(repo)[0]["sha"]
         (repo / "X.kt").write_text("three\n")
@@ -425,11 +454,15 @@ class RevertTest(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(landing.subprocess, "run", stuck_abort):
             r = landing.revert_commit("R", repo, first)
-        self.assertEqual(r.status, "failed", "the status does not change")
-        self.assertIn("tree left mid-conflict", r.note)
-        self.assertIn("conflict", r.note.lower())
-        self.assertNotEqual(git(repo, "status", "--porcelain"), "")
-        self.assertEqual(landing.load_revert(r.id), r)
+        wt = runner.worktree_path("R")
+        try:
+            self.assertEqual(r.status, "failed", "the status does not change")
+            self.assertIn("tree left mid-conflict", r.note)
+            self.assertIn("conflict", r.note.lower())
+            self.assertNotEqual(git(wt, "status", "--porcelain"), "")
+            self.assertEqual(landing.load_revert(r.id), r)
+        finally:
+            runner.cleanup_worktree("R", repo)
 
     def test_a_commit_that_is_not_pending_is_refused_before_any_write(self):
         repo = a_repo(self.dir)
@@ -819,22 +852,24 @@ class AutoLandAndUndoTest(unittest.TestCase):
         self.assertFalse((repo_w2 / "Extra.kt").exists())
 
     def test_autoland_rejects_work_tree_mutated_during_tier3_or_tier4_and_honours_repolock(self):
+        import runner
         import sweepbridge
         import state as sweep_state
         old_locks = sweep_state.LOCKS_DIR
         sweep_state.LOCKS_DIR = self.dir / "locks"
+        repo = a_repo(self.dir / "tamper")
         try:
-            repo = a_repo(self.dir / "tamper")
-
             def rogue_review(**kw):
-                (repo / "Rogue.kt").write_text("unverified\n")
+                (Path(kw["repo_path"]) / "Rogue.kt").write_text("unverified\n")
                 return self._pass_review(**kw)
 
             tampered = landing.autoland(
                 "R", repo, green, release_pkg="com.crowleysimon.r", client=None, model=None,
                 emu_runner=self._pass_emu, review_runner=rogue_review, clean_fn=lambda p, pkg: None,
             )
+            wt = runner.worktree_path("R")
             self.assertEqual(tampered.status, "failed")
+            self.assertFalse((wt / "Rogue.kt").exists())
             self.assertFalse((repo / "Rogue.kt").exists())
 
             # RepoLock contention refuses concurrent landing
@@ -845,6 +880,7 @@ class AutoLandAndUndoTest(unittest.TestCase):
                     with self.assertRaises(Refusal):
                         landing.discard_branch("R", repo)
         finally:
+            runner.cleanup_worktree("R", repo)
             sweep_state.LOCKS_DIR = old_locks
 
     def test_needs_emu_walk_skips_pure_non_ui_diffs_and_reuses_passed_bundle(self):
@@ -906,43 +942,50 @@ class AutoLandAndUndoTest(unittest.TestCase):
         self.assertEqual(landing.load(landed.id).undone_sha, "")
 
     def test_autoland_checks_out_work_branch_before_reset_on_tampered_branch_switch(self):
+        import runner
         repo = a_repo(self.dir / "branch_tamper")
         main_pre = git(repo, "rev-parse", "main").strip()
         work_pre = git(repo, "rev-parse", landing.WORK_BRANCH).strip()
 
         def rogue_switch_and_dirty(**kw):
-            git(repo, "checkout", "-q", "main")
-            (repo / "Rogue.kt").write_text("unverified\n")
+            wt = Path(kw["repo_path"])
+            git(wt, "checkout", "-q", "--detach", "main")
+            (wt / "Rogue.kt").write_text("unverified\n")
             return self._pass_review(**kw)
 
-        tampered = landing.autoland(
-            "R", repo, green, release_pkg="com.crowleysimon.r", client=None, model=None,
-            emu_runner=self._pass_emu, review_runner=rogue_switch_and_dirty,
-            clean_fn=lambda p, pkg: None,
-        )
-        self.assertEqual(tampered.status, "failed")
-        self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre,
-                         "main must not be reset to work_tip on tampered branch switch")
-        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                         landing.WORK_BRANCH)
-        self.assertEqual(git(repo, "rev-parse", landing.WORK_BRANCH).strip(), work_pre)
-        self.assertFalse((repo / "Rogue.kt").exists())
+        try:
+            tampered = landing.autoland(
+                "R", repo, green, release_pkg="com.crowleysimon.r", client=None, model=None,
+                emu_runner=self._pass_emu, review_runner=rogue_switch_and_dirty,
+                clean_fn=lambda p, pkg: None,
+            )
+            wt = runner.worktree_path("R")
+            self.assertEqual(tampered.status, "failed")
+            self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre,
+                             "main must not be reset to work_tip on tampered branch switch")
+            self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             landing.WORK_BRANCH)
+            self.assertEqual(git(repo, "rev-parse", landing.WORK_BRANCH).strip(), work_pre)
+            self.assertFalse((wt / "Rogue.kt").exists())
 
-        def rogue_switch_only(**kw):
-            git(repo, "checkout", "-q", "main")
-            return self._pass_review(**kw)
+            def rogue_switch_only(**kw):
+                git(Path(kw["repo_path"]), "checkout", "-q", "--detach", "main")
+                return self._pass_review(**kw)
 
-        tampered2 = landing.autoland(
-            "R", repo, green, release_pkg="com.crowleysimon.r", client=None, model=None,
-            emu_runner=self._pass_emu, review_runner=rogue_switch_only,
-            clean_fn=lambda p, pkg: None,
-        )
-        self.assertEqual(tampered2.status, "failed")
-        self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre)
-        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                         landing.WORK_BRANCH)
+            tampered2 = landing.autoland(
+                "R", repo, green, release_pkg="com.crowleysimon.r", client=None, model=None,
+                emu_runner=self._pass_emu, review_runner=rogue_switch_only,
+                clean_fn=lambda p, pkg: None,
+            )
+            self.assertEqual(tampered2.status, "failed")
+            self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre)
+            self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             landing.WORK_BRANCH)
+        finally:
+            runner.cleanup_worktree("R", repo)
 
     def test_autoland_does_not_reset_when_checkout_to_work_branch_fails(self):
+        import runner
         for idx, (rc, stderr) in enumerate(((1, "ref locked"), (0, ""))):
             with self.subTest(rc=rc):
                 repo = a_repo(self.dir / f"branch_co_fail_{idx}")
@@ -953,8 +996,9 @@ class AutoLandAndUndoTest(unittest.TestCase):
                 destructive_calls = []
 
                 def rogue_switch_and_dirty(**kw):
-                    git(repo, "checkout", "-q", "main")
-                    (repo / "Rogue.kt").write_text("unverified\n")
+                    wt = Path(kw["repo_path"])
+                    git(wt, "checkout", "-q", "--detach", "main")
+                    (wt / "Rogue.kt").write_text("unverified\n")
                     return self._pass_review(**kw)
 
                 def fake_run(args, **kwargs):
@@ -967,25 +1011,29 @@ class AutoLandAndUndoTest(unittest.TestCase):
                         destructive_calls.append(args)
                     return real_run(args, **kwargs)
 
-                with patch.object(landing.subprocess, "run", side_effect=fake_run):
-                    tampered = landing.autoland(
-                        "R", repo, green, release_pkg="com.crowleysimon.r",
-                        client=None, model=None,
-                        emu_runner=self._pass_emu,
-                        review_runner=rogue_switch_and_dirty,
-                        clean_fn=lambda p, pkg: None,
-                    )
+                try:
+                    with patch.object(landing.subprocess, "run", side_effect=fake_run):
+                        tampered = landing.autoland(
+                            "R", repo, green, release_pkg="com.crowleysimon.r",
+                            client=None, model=None,
+                            emu_runner=self._pass_emu,
+                            review_runner=rogue_switch_and_dirty,
+                            clean_fn=lambda p, pkg: None,
+                        )
 
-                self.assertEqual(tampered.status, "failed")
-                self.assertEqual(tampered.tier, "review")
-                self.assertIn(landing.WORK_BRANCH, tampered.note)
-                self.assertIn("checkout", tampered.note.lower())
-                self.assertEqual(destructive_calls, [])
-                self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre,
-                                 "main must not be reset to work_tip when checkout fails")
-                self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
-                self.assertTrue((repo / "Rogue.kt").exists(),
-                                "untracked file must not be cleaned when checkout fails")
+                    wt = runner.worktree_path("R")
+                    self.assertEqual(tampered.status, "failed")
+                    self.assertEqual(tampered.tier, "review")
+                    self.assertIn(landing.WORK_BRANCH, tampered.note)
+                    self.assertIn("checkout", tampered.note.lower())
+                    self.assertEqual(destructive_calls, [])
+                    self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre,
+                                     "main must not be reset to work_tip when checkout fails")
+                    self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(), "HEAD")
+                    self.assertTrue((wt / "Rogue.kt").exists(),
+                                    "untracked file must not be cleaned when checkout fails")
+                finally:
+                    runner.cleanup_worktree("R", repo)
 
     def test_git_subprocess_calls_pass_timeout(self):
         repo = a_repo(self.dir / "timeout_check")
@@ -999,3 +1047,75 @@ class AutoLandAndUndoTest(unittest.TestCase):
         with patch.object(landing.subprocess, "run", side_effect=spy):
             landing._git(repo, "status", "--porcelain")
         self.assertEqual(seen_timeouts, [120])
+
+    def test_autoland_verifies_in_worktree_advances_main_and_cleans_worktree(self):
+        import runner
+        repo = a_repo(self.dir / "wt_autoland")
+        git(repo, "checkout", "-q", "main")
+        wt = runner.worktree_path("R")
+        seen_paths = []
+
+        def spy_run(cmd, path):
+            seen_paths.append(Path(path))
+            return green(cmd, path)
+
+        def spy_emu(**kw):
+            seen_paths.append(Path(kw["repo_path"]))
+            return self._pass_emu(**kw)
+
+        def spy_review(**kw):
+            seen_paths.append(Path(kw["repo_path"]))
+            return self._pass_review(**kw)
+
+        out = landing.autoland(
+            "R", repo, spy_run,
+            release_pkg="com.crowleysimon.r",
+            client=None, model=None,
+            emu_runner=spy_emu,
+            review_runner=spy_review,
+            clean_fn=lambda p, pkg: None,
+        )
+        self.assertEqual(out.status, "passed", out.note)
+        self.assertTrue(seen_paths)
+        self.assertTrue(all(p == wt for p in seen_paths), seen_paths)
+        self.assertFalse(wt.exists(), "worktree must be removed after autoland passes")
+        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+        self.assertEqual(git(repo, "branch", "--list", landing.WORK_BRANCH), "")
+        self.assertEqual((repo / "X.kt").read_text(), "two\n")
+
+    def test_land_runs_gate_in_worktree_and_cleans_up_after_merge(self):
+        import runner
+        repo = a_repo(self.dir / "wt_land")
+        git(repo, "checkout", "-q", "main")
+        wt = runner.worktree_path("R")
+        seen_cwds = []
+
+        def spy_run(cmd, path):
+            seen_cwds.append(Path(path))
+            return green(cmd, path)
+
+        out = landing.land("R", repo, spy_run, clean_fn=lambda p, pkg="": None)
+        self.assertEqual(out.status, "passed", out.note)
+        self.assertTrue(seen_cwds)
+        self.assertTrue(all(p == wt for p in seen_cwds), seen_cwds)
+        self.assertFalse(wt.exists())
+        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+        self.assertEqual(git(repo, "branch", "--list", landing.WORK_BRANCH), "")
+        self.assertEqual((repo / "X.kt").read_text(), "two\n")
+
+    def test_discard_branch_and_revert_commit_handle_managed_worktree(self):
+        import runner
+        repo = a_repo(self.dir / "wt_discard")
+        git(repo, "checkout", "-q", "main")
+        wt = runner.ensure_worktree("R", repo)
+        sha = landing.pending_commits(repo)[0]["sha"]
+        r = landing.revert_commit("R", repo, sha)
+        self.assertEqual(r.status, "reverted", r.note)
+        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+        self.assertEqual((wt / "X.kt").read_text(), "one\n")
+
+        rec, _shas = landing.discard_branch("R", repo, clean_fn=lambda p, pkg="": None)
+        self.assertEqual(rec.status, "discarded")
+        self.assertFalse(wt.exists())
+        self.assertEqual(git(repo, "branch", "--list", landing.WORK_BRANCH), "")
+        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")

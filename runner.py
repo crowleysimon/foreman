@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import signal
 import subprocess
 import xml.etree.ElementTree as ET
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+import appstate
 from proof import MutationCheck, Proof, Step
 from sweepbridge import RepoLock
 
@@ -190,6 +192,179 @@ class Preconditions:
     clean_tree: bool
     branch: str
     repo_path: Path
+
+
+def _git_run(repo_path: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo_path), *args],
+        capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+    )
+
+
+def worktree_path(repo: str) -> Path:
+    """Return the managed worktree directory for `repo` under `appstate.data_dir()`."""
+    base = appstate.data_path("worktrees")
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(repo or "").strip()).strip("._") or "repo"
+    cand = base / safe
+    if cand.resolve().parent != base.resolve():
+        raise Refusal(f"invalid worktree repo name: {repo!r}")
+    return cand
+
+
+def _git_common_dir(repo_path: Path) -> Path | None:
+    res = _git_run(repo_path, "rev-parse", "--git-common-dir")
+    if res.returncode != 0:
+        return None
+    raw = res.stdout.strip()
+    if not raw:
+        return None
+    return (Path(repo_path) / raw).resolve()
+
+
+def is_linked_worktree(wt: Path, repo_path: Path) -> bool:
+    """Whether `wt` is a live git worktree sharing `repo_path`'s common git dir."""
+    wt = Path(wt)
+    repo_path = Path(repo_path)
+    if not wt.is_dir() or not (wt / ".git").exists() or not (repo_path / ".git").exists():
+        return False
+    wt_common = _git_common_dir(wt)
+    repo_common = _git_common_dir(repo_path)
+    if wt_common is None or repo_common is None or wt_common != repo_common:
+        return False
+    return _git_run(wt, "status", "--porcelain").returncode == 0
+
+
+def _copy_local_properties(source: Path, dest: Path) -> None:
+    """Copy gitignored `local.properties` so Gradle finds Android SDK in the worktree."""
+    local_props = Path(source) / "local.properties"
+    dest_props = Path(dest) / "local.properties"
+    if (local_props.is_file() and not dest_props.exists()
+            and _git_run(source, "check-ignore", "-q", "local.properties").returncode == 0):
+        shutil.copy2(local_props, dest_props)
+
+
+def _work_branch_checked_out_at(repo_path: Path) -> Path | None:
+    res = _git_run(repo_path, "worktree", "list", "--porcelain")
+    if res.returncode != 0:
+        return None
+    cur_wt: Path | None = None
+    want_ref = f"refs/heads/{WORK_BRANCH}"
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            cur_wt = Path(line[len("worktree "):].strip())
+        elif line.startswith("branch ") and line[len("branch "):].strip() == want_ref:
+            return cur_wt.resolve() if cur_wt is not None else None
+        elif not line.strip():
+            cur_wt = None
+    return None
+
+
+def _resolve_base_branch(repo_path: Path, base_branch: str = "") -> str:
+    candidates = [base_branch] if base_branch else []
+    for name in PROTECTED_BRANCHES:
+        if name not in candidates:
+            candidates.append(name)
+    for name in candidates:
+        if _git_run(repo_path, "rev-parse", "--verify", "--quiet",
+                    f"refs/heads/{name}").returncode == 0:
+            return name
+    return ""
+
+
+def prune_worktrees(repo_path: Path) -> None:
+    """Prune stale git worktree metadata refs for `repo_path`."""
+    repo_path = Path(repo_path)
+    if (repo_path / ".git").exists():
+        _git_run(repo_path, "worktree", "prune")
+
+
+def cleanup_worktree(repo: str, repo_path: Path) -> None:
+    """Remove the managed worktree for `repo` and prune stale worktree refs."""
+    repo_path = Path(repo_path)
+    wt = worktree_path(repo)
+    if wt.exists() and (repo_path / ".git").exists():
+        res = _git_run(repo_path, "worktree", "remove", "--force", str(wt))
+        if res.returncode != 0 and wt.exists():
+            shutil.rmtree(wt, ignore_errors=True)
+    elif wt.exists():
+        shutil.rmtree(wt, ignore_errors=True)
+    prune_worktrees(repo_path)
+
+
+def ensure_worktree(repo: str, repo_path: Path, base_branch: str = "") -> Path:
+    """Create or reuse the managed worktree on `WORK_BRANCH` for `repo`.
+
+    Keeps the primary checkout untouched on its base branch. A clean legacy
+    primary checkout currently sitting on `foreman/work` is switched back to
+    `base_branch` (or `main`/`master`) first; a dirty one raises `Refusal`.
+    """
+    repo_path = Path(repo_path)
+    if not (repo_path / ".git").exists():
+        raise Refusal(f"{repo_path} is not a git repository")
+    head_check = _git_run(repo_path, "rev-parse", "--verify", "HEAD")
+    if head_check.returncode != 0:
+        raise Refusal(f"git rev-parse failed for {repo}: {head_check.stderr.strip()}")
+
+    wt = worktree_path(repo)
+    if is_linked_worktree(wt, repo_path):
+        br = _git_run(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if br == WORK_BRANCH:
+            _copy_local_properties(repo_path, wt)
+            return wt
+
+    if wt.exists():
+        _git_run(repo_path, "worktree", "remove", "--force", str(wt))
+        if wt.exists():
+            shutil.rmtree(wt, ignore_errors=True)
+    prune_worktrees(repo_path)
+
+    checked_out_at = _work_branch_checked_out_at(repo_path)
+    if checked_out_at is not None:
+        if checked_out_at == repo_path.resolve():
+            st = _git_run(repo_path, "status", "--porcelain")
+            if st.returncode != 0:
+                raise Refusal(f"git status failed for {repo}: {st.stderr.strip()}")
+            if st.stdout.strip():
+                raise Refusal(
+                    f"{repo}: {WORK_BRANCH} is checked out with uncommitted "
+                    f"changes in {repo_path}; commit or stash before running "
+                    f"in a worktree ({len(st.stdout.strip().splitlines())} change(s))"
+                )
+            target_base = _resolve_base_branch(repo_path, base_branch)
+            if not target_base:
+                raise Refusal(
+                    f"{repo}: cannot move {repo_path} off {WORK_BRANCH} "
+                    f"(no base branch found)"
+                )
+            co = _git_run(repo_path, "checkout", "-q", target_base)
+            if co.returncode != 0:
+                raise Refusal(
+                    f"{repo}: failed to switch {repo_path} to {target_base}: "
+                    f"{(co.stderr or co.stdout).strip()}"
+                )
+            print(f"foreman: {repo_path.name} moved off {WORK_BRANCH!r} onto {target_base!r}")
+        elif not checked_out_at.exists():
+            prune_worktrees(repo_path)
+        elif checked_out_at != wt.resolve():
+            raise Refusal(
+                f"{repo}: {WORK_BRANCH} is already checked out at {checked_out_at}"
+            )
+
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    have_branch = _git_run(
+        repo_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{WORK_BRANCH}"
+    ).returncode == 0
+    if have_branch:
+        add = _git_run(repo_path, "worktree", "add", str(wt), WORK_BRANCH)
+    else:
+        start_ref = _resolve_base_branch(repo_path, base_branch) or "HEAD"
+        add = _git_run(repo_path, "worktree", "add", "-b", WORK_BRANCH, str(wt), start_ref)
+    if add.returncode != 0:
+        raise Refusal(
+            f"{repo}: git worktree add failed: {(add.stderr or add.stdout).strip()}"
+        )
+    _copy_local_properties(repo_path, wt)
+    return wt
 
 
 def ensure_branch(repo_path: Path, branch: str) -> str:

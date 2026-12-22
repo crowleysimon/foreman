@@ -26,7 +26,9 @@ import usage
 PLAN_TASK_RULE = "plan-task"
 from proof import verify
 from runner import (AlreadyFixed, GIT_TIMEOUT_S, NAMED_TEST_FILE, Refusal,
-                    check_preconditions, format_commit_message, prove_from_tree)
+                    WORK_BRANCH, check_preconditions, ensure_worktree,
+                    format_commit_message, is_linked_worktree, prove_from_tree,
+                    worktree_path)
 from sweepbridge import load_queue
 
 MAX_ATTEMPTS = 3
@@ -266,7 +268,8 @@ def start_entry(batch_id: str, task_id: str, client, repo_path: Path,
     created_sid = ""
     try:
         try:
-            check_preconditions(repo, Path(repo_path))
+            wt = ensure_worktree(repo, Path(repo_path))
+            check_preconditions(repo, wt)
         except Refusal as exc:
             out = _set_if(batch_id, task_id, "starting", status="failed",
                           note=str(exc)[:300])
@@ -285,7 +288,7 @@ def start_entry(batch_id: str, task_id: str, client, repo_path: Path,
                            if isinstance(active_model, dict) else str(active_model or ""))
             if not sid:
                 try:
-                    sid = client.create_session(Path(repo_path),
+                    sid = client.create_session(wt,
                                                 f"foreman: {repo} {task_id}",
                                                 model=active_model, permissions=PERMISSIONS)
                 except ServiceUnavailable:
@@ -349,7 +352,7 @@ def start_entry(batch_id: str, task_id: str, client, repo_path: Path,
             try:
                 msgs = client.messages(sid)
                 if not any(m.get("type") == "user" for m in msgs):
-                    client.prompt(sid, brief_for(task, Path(repo_path)))
+                    client.prompt(sid, brief_for(task, wt))
             except ServiceUnavailable:
                 out = _set_if(batch_id, task_id, "starting", status="starting")
                 return out if out is not None else _current(batch_id)
@@ -541,7 +544,7 @@ def poll_once(batch_id: str, client, path_for=None) -> batch_mod.Batch:
                     pass
                 else:
                     try:
-                        _restore(path_for(cur.repo))
+                        _restore_worktree(cur.repo, path_for(cur.repo))
                     finally:
                         lock.__exit__(None, None, None)
             if fresh != cur_e:
@@ -581,7 +584,7 @@ def abort_entry(batch_id: str, task_id: str, client, repo_path: Path) -> batch_m
                 note="aborted by hand (a proof was running; its result will "
                      "be discarded)")
         try:
-            _restore(Path(repo_path))
+            _restore_worktree(b.repo, Path(repo_path))
         finally:
             lock.__exit__(None, None, None)
         return _set(b, task_id, status="aborted", question=None,
@@ -608,7 +611,7 @@ def _reconcile_stranded(path_for) -> set[str]:
                     note="interrupted: the server restarted while this ran"))
                 changed = True
             elif e.status == "proving" and not e.proof:
-                _restore(path_for(b.repo))
+                _restore_worktree(b.repo, path_for(b.repo))
                 entries.append(replace(
                     e, status="failed",
                     note="interrupted by a restart before the proof recorded"))
@@ -668,13 +671,13 @@ def reconcile(client, path_for=None) -> int:
             try:
                 fresh = _refresh(client, e, b.repo)
                 if fresh.status in ("failed", "queued"):
-                    _restore(path_for(b.repo))
+                    _restore_worktree(b.repo, path_for(b.repo))
                 if fresh != e:
                     b = replace(b, entries=tuple(
                         fresh if x is e else x for x in b.entries))
                     changed = True
             except ServiceError as exc:
-                _restore(path_for(b.repo))
+                _restore_worktree(b.repo, path_for(b.repo))
                 b = replace(b, entries=tuple(
                     replace(e, status="failed",
                             note=f"reconcile failed for session {e.session_id}: "
@@ -761,6 +764,26 @@ def _head_sha(repo_path: Path) -> str:
     return res.stdout.strip() if res.returncode == 0 else "HEAD"
 
 
+def _restore_worktree(repo: str, repo_path: Path, ref: str = "HEAD") -> None:
+    """Restore only the managed worktree (or a legacy checkout on `WORK_BRANCH`).
+
+    Never runs `git reset --hard` or `git clean -fd` on a primary checkout
+    sitting on `main` or another user branch.
+    """
+    repo_path = Path(repo_path)
+    wt = worktree_path(repo)
+    if is_linked_worktree(wt, repo_path):
+        _restore(wt, ref)
+        return
+    if (repo_path / ".git").exists():
+        br = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+        )
+        if br.returncode == 0 and br.stdout.strip() == WORK_BRANCH:
+            _restore(repo_path, ref)
+
+
 def _restore(repo_path: Path, ref: str = "HEAD") -> None:
     """Undo a failed attempt so the rest of the batch can run.
 
@@ -815,7 +838,13 @@ def prove_entry(batch_id: str, task_id: str, client, run, repo_path: Path) -> ba
     except BlockingIOError:
         return b
     try:
-        return _prove_locked(b, task_id, client, run, Path(repo_path))
+        try:
+            wt = ensure_worktree(b.repo, Path(repo_path))
+        except Refusal as exc:
+            out = _set_if(batch_id, task_id, "proving", status="failed",
+                          note=str(exc)[:300])
+            return out if out is not None else _current(batch_id)
+        return _prove_locked(b, task_id, client, run, wt)
     finally:
         lock.__exit__(None, None, None)
 

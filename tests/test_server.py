@@ -1360,6 +1360,7 @@ class StartupReconcileTest(unittest.TestCase):
         """A restart mid-proof must not strand the batch: the prover thread
         is gone with the process, and a `proving` row left behind keeps the
         repo busy forever. Startup fails it by name so Landing works again."""
+        import runner
         repo = self.dir / "R"
         repo.mkdir()
         git(repo, "init", "-q", "-b", "work")
@@ -1368,8 +1369,9 @@ class StartupReconcileTest(unittest.TestCase):
         (repo / "X.kt").write_text("one\n")
         git(repo, "add", "X.kt")
         git(repo, "commit", "-qm", "init")
+        wt = runner.ensure_worktree("R", repo)
         b = self._batch("R", "t1", "proving", "")
-        (repo / "X.kt").write_text("half a proof\n")
+        (wt / "X.kt").write_text("half a proof\n")
         touched = server.startup_reconcile(self.client)
         self.assertEqual(touched, 1)
         got = batch_mod.load(b.id).entries[0]
@@ -1378,8 +1380,10 @@ class StartupReconcileTest(unittest.TestCase):
                          "interrupted by a restart before the proof recorded")
         self.assertNotIn("R", server._busy_repos(),
                          "a stranded proof must not keep the repo busy")
+        self.assertFalse(wt.exists(),
+                         "startup reconciliation prunes the orphaned worktree")
         self.assertEqual(git(repo, "status", "--porcelain"), "",
-                         "the stranded proof's tree must be restored")
+                         "primary checkout stays clean")
 
     def test_serve_reconciles_stranded_proofs_with_the_service_down(self):
         """The incident's restart: OpenCode down and a proving entry stranded.
@@ -1388,6 +1392,7 @@ class StartupReconcileTest(unittest.TestCase):
         which may be never. The client-free pass must run regardless."""
         import contextlib
         import io
+        import runner
         from unittest.mock import patch
 
         repo = self.dir / "R"
@@ -1398,8 +1403,9 @@ class StartupReconcileTest(unittest.TestCase):
         (repo / "X.kt").write_text("one\n")
         git(repo, "add", "X.kt")
         git(repo, "commit", "-qm", "init")
+        wt = runner.ensure_worktree("R", repo)
         b = self._batch("R", "t1", "proving", "")
-        (repo / "X.kt").write_text("half a proof\n")
+        (wt / "X.kt").write_text("half a proof\n")
 
         class FakeThread:
             def __init__(self, target=None, daemon=None):
@@ -1428,8 +1434,10 @@ class StartupReconcileTest(unittest.TestCase):
                          "interrupted by a restart before the proof recorded")
         self.assertNotIn("R", server._busy_repos(),
                          "a stranded proof must not keep the repo busy")
+        self.assertFalse(wt.exists(),
+                         "startup reconciliation prunes the orphaned worktree")
         self.assertEqual(git(repo, "status", "--porcelain"), "",
-                         "the stranded proof's tree must be restored")
+                         "primary checkout stays clean")
 
 
 class BriefRouteTest(LiveServerTestCase):
@@ -2197,17 +2205,24 @@ class SessionServerTest(LiveServerTestCase):
         self.assertEqual(got.entries[1].status, "running")
 
     def test_a_repo_on_main_is_moved_to_a_branch_not_refused(self):
-        """Nothing refuses main: the tick's start_entry branches off it."""
+        """Nothing refuses main: the tick's start_entry uses a foreman/work worktree."""
         import contextlib
         import io
+        import runner
         repo = self.dir / "T"
         git(repo, "checkout", "-q", "-b", "main")
         s, _, body = self.dispatch("T")
         self.assertEqual(s, 202, body)
-        with contextlib.redirect_stdout(io.StringIO()):
-            server.tick()
-        self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                         "foreman/work")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                server.tick()
+            self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             "main")
+            wt = runner.worktree_path("T")
+            self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                             "foreman/work")
+        finally:
+            runner.cleanup_worktree("T", repo)
 
 
 class LiveViewTest(LiveServerTestCase):
@@ -7006,60 +7021,75 @@ class ProposalsServerTest(LiveServerTestCase):
         """The refusal counter lives on the task, where the human's explicit
         re-run can reset it -- not derived from batch records, which outlive
         the counter and would re-block a revived task instantly."""
+        import runner
         self.approve_proposal()
-        (self.dir / "R" / "leftover.txt").write_text("untracked\n")
-        server.tick()
-        t = load_queue("R")[0]
-        self.assertEqual(t.status, "pending", "a refused start is not a verdict")
-        self.assertEqual(t.attempts, 1)
+        wt = runner.ensure_worktree("R", self.dir / "R")
+        try:
+            (wt / "leftover.txt").write_text("untracked\n")
+            server.tick()
+            t = load_queue("R")[0]
+            self.assertEqual(t.status, "pending", "a refused start is not a verdict")
+            self.assertEqual(t.attempts, 1)
+        finally:
+            runner.cleanup_worktree("R", self.dir / "R")
 
     def test_three_refused_starts_block_and_the_block_waits(self):
         """Three refusals leave the task pending with `attempts` 3; the next
         tick advances it to blocked without burning a fourth batch."""
+        import runner
         pid = self.approve_proposal()
-        (self.dir / "R" / "leftover.txt").write_text("untracked\n")
-        for _ in range(3):
+        wt = runner.ensure_worktree("R", self.dir / "R")
+        try:
+            (wt / "leftover.txt").write_text("untracked\n")
+            for _ in range(3):
+                server.tick()
+            t = load_queue("R")[0]
+            self.assertEqual((t.status, t.attempts), ("pending", 3))
+            before = len(batch_mod.list_batches())
             server.tick()
-        t = load_queue("R")[0]
-        self.assertEqual((t.status, t.attempts), ("pending", 3))
-        before = len(batch_mod.list_batches())
-        server.tick()
-        self.assertEqual(load_queue("R")[0].status, "blocked")
-        self.assertEqual(len(batch_mod.list_batches()), before,
-                         "the block must not burn a fourth refused batch")
-        # And the human's re-run clears the counter, or the first tick after
-        # dispatching it would block it again before it ever started.
-        s, _, body = self.request(
-            "POST", "/api/batches/dispatch",
-            json.dumps({"repo": "R", "tasks": [pid]}), HTTP)
-        self.assertEqual(s, 202, body)
-        revived = load_queue("R")[0]
-        self.assertEqual((revived.status, revived.attempts), ("pending", 0))
+            self.assertEqual(load_queue("R")[0].status, "blocked")
+            self.assertEqual(len(batch_mod.list_batches()), before,
+                             "the block must not burn a fourth refused batch")
+            # And the human's re-run clears the counter, or the first tick after
+            # dispatching it would block it again before it ever started.
+            s, _, body = self.request(
+                "POST", "/api/batches/dispatch",
+                json.dumps({"repo": "R", "tasks": [pid]}), HTTP)
+            self.assertEqual(s, 202, body)
+            revived = load_queue("R")[0]
+            self.assertEqual((revived.status, revived.attempts), ("pending", 0))
+        finally:
+            runner.cleanup_worktree("R", self.dir / "R")
 
     def test_the_queue_row_carries_why_the_task_stopped(self):
         """The refusal note that used to live only in batch records reaches
         the Queue row, and a later non-failure clears it: the reason is the
         task's latest recorded step, not its oldest scar."""
+        import runner
         pid = self.approve_proposal()
-        (self.dir / "R" / "leftover.txt").write_text("untracked\n")
-        for _ in range(4):
+        wt = runner.ensure_worktree("R", self.dir / "R")
+        try:
+            (wt / "leftover.txt").write_text("untracked\n")
+            for _ in range(4):
+                server.tick()
+            _, _, body = self.request("GET", "/api/queue")
+            row = [r for r in json.loads(body) if r["id"] == pid][0]
+            self.assertEqual(row["status"], "blocked")
+            self.assertIn("working tree is not clean", row["last_error"])
+            # Clean the tree, revive the task, and let it start: the newest
+            # batch entry is running now, so the old refusal is history.
+            (wt / "leftover.txt").unlink()
+            s, _, _ = self.request(
+                "POST", "/api/batches/dispatch",
+                json.dumps({"repo": "R", "tasks": [pid]}), HTTP)
+            self.assertEqual(s, 202)
             server.tick()
-        _, _, body = self.request("GET", "/api/queue")
-        row = [r for r in json.loads(body) if r["id"] == pid][0]
-        self.assertEqual(row["status"], "blocked")
-        self.assertIn("working tree is not clean", row["last_error"])
-        # Clean the tree, revive the task, and let it start: the newest
-        # batch entry is running now, so the old refusal is history.
-        (self.dir / "R" / "leftover.txt").unlink()
-        s, _, _ = self.request(
-            "POST", "/api/batches/dispatch",
-            json.dumps({"repo": "R", "tasks": [pid]}), HTTP)
-        self.assertEqual(s, 202)
-        server.tick()
-        _, _, body = self.request("GET", "/api/queue")
-        row = [r for r in json.loads(body) if r["id"] == pid][0]
-        self.assertEqual(row["status"], "in_progress")
-        self.assertEqual(row["last_error"], "")
+            _, _, body = self.request("GET", "/api/queue")
+            row = [r for r in json.loads(body) if r["id"] == pid][0]
+            self.assertEqual(row["status"], "in_progress")
+            self.assertEqual(row["last_error"], "")
+        finally:
+            runner.cleanup_worktree("R", self.dir / "R")
 
     def test_auto_dispatch_blocks_a_task_at_three_counted_attempts(self):
         """A start refused on preconditions leaves the queue task pending; the
@@ -7810,6 +7840,8 @@ class LandingServerTest(LiveServerTestCase):
         server.prove_run = green
 
     def tearDown(self):
+        import runner
+        runner.cleanup_worktree("R", self.repo)
         server.prove_run = self._prove
         batch_mod.BATCH_DIR = self._batch_dir
         sweep_state.QUEUE_DIR = self._queue_dir
@@ -8060,14 +8092,16 @@ class LandingServerTest(LiveServerTestCase):
         self.assertEqual(by_id["R:prefix"], "pending")
 
     def test_the_discarded_count_drops_once_the_fixes_are_gone(self):
+        import runner
         sha = landing.pending_commits(self.repo)[0]["sha"]
         s, _, body = self.request("POST", "/api/repos/R/revert",
                                   json.dumps({"sha": sha}), HTTP)
         self.assertEqual(s, 200, body)
         self.assertEqual(self.pending()[0]["reverted"], 1)
-        # Empty foreman/work the way a landing does: merge, then delete.
+        # Empty foreman/work the way a landing does: merge, remove worktree, delete.
         git(self.repo, "checkout", "-q", "main")
         git(self.repo, "merge", "--ff-only", landing.WORK_BRANCH)
+        runner.cleanup_worktree("R", self.repo)
         git(self.repo, "branch", "-D", landing.WORK_BRANCH)
         self.assertEqual(self.pending()[0]["reverted"], 0,
                          "a fresh/empty branch must not show old discards")
@@ -8209,6 +8243,8 @@ class RepairServerTest(LiveServerTestCase):
         server.client = lambda: Client(ServiceInfo(url=url, password="test-pw"))
 
     def tearDown(self):
+        import runner
+        runner.cleanup_worktree("R", self.repo)
         server.prove_run = self._prove
         server.client = self._client
         self.fake.stop()
@@ -8243,18 +8279,21 @@ class RepairServerTest(LiveServerTestCase):
         return repair.load(json.loads(body)["repair"])
 
     def test_repair_starts_a_session_with_the_failure_in_the_brief(self):
+        import runner
         self.failed_landing()
         r = self.start_repair()
+        wt = runner.worktree_path("R")
         self.assertEqual(r.status, "running")
         self.assertEqual(r.landing, "R-20261017T120000000001Z")
         brief = self.fake.prompts(r.session_id)[0]
-        self.assertIn(str(self.repo), brief)
+        self.assertIn(str(wt), brief)
         self.assertIn("gate: :app:testDebugUnitTest failed (exit 1)", brief)
         self.assertIn(
             "BrowseFlowTest > theSavedBookmarkIsVisibleOnTheBookmarksScreen "
             "FAILED", brief)
         session = self.fake.state.sessions[r.session_id]
-        self.assertEqual(session["directory"], str(self.repo))
+        self.assertEqual(session["directory"], str(wt))
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
 
     def test_repair_refuses_without_a_repairable_failed_landing(self):
         s, _, body = self.request("POST", "/api/repos/R/repair", None, {})

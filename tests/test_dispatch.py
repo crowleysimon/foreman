@@ -10,6 +10,7 @@ import state as sweep_state
 import batch as batch_mod
 import model_pool
 import registry
+import runner
 from batch import Entry, new_batch
 from dispatch import (_set_if, abort_entry, brief_for, poll_once, prove_entry,
                       reconcile, start_entry)
@@ -100,6 +101,7 @@ class ProveCycleTest(unittest.TestCase):
         self.red_calls = 0
 
     def tearDown(self):
+        runner.cleanup_worktree("R", self.repo)
         self.fake.stop()
         batch_mod.BATCH_DIR = self._batch_dir
         sweep_state.QUEUE_DIR = self._queue_dir
@@ -113,8 +115,8 @@ class ProveCycleTest(unittest.TestCase):
                     stderr="", test_count=8, failures=3 if red else 0)
 
     def an_editing_agent(self, sid):
-        """The session's turn edits the file, then goes idle succeeded."""
-        (self.repo / "X.kt").write_text("two\n")
+        """The session's turn edits the file in the worktree, then goes idle succeeded."""
+        (runner.worktree_path("R") / "X.kt").write_text("two\n")
         self.fake.turn(sid)
 
     def test_a_green_cycle_lands_done_and_marks_the_queue(self):
@@ -243,7 +245,7 @@ class ProveCycleTest(unittest.TestCase):
     def test_already_fixed_is_rejected_and_terminal(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sid = b.entries[0].session_id
-        (self.repo / ".foreman-test").write_text("ALREADY FIXED\n")
+        (runner.worktree_path("R") / ".foreman-test").write_text("ALREADY FIXED\n")
         self.fake.turn(sid)
         poll_once(self.b.id, self.client)
         b = prove_entry(self.b.id, "t1", self.client, self.proof_run, self.repo)
@@ -313,12 +315,13 @@ class PlanTaskProveTest(unittest.TestCase):
         batch_mod.save(self.b)
 
     def tearDown(self):
+        runner.cleanup_worktree("R", self.repo)
         self.fake.stop()
         batch_mod.BATCH_DIR = self._batch_dir
         sweep_state.QUEUE_DIR = self._queue_dir
 
     def edit_turn(self, sid):
-        (self.repo / "X.kt").write_text("two\n")
+        (runner.worktree_path("R") / "X.kt").write_text("two\n")
         self.fake.turn(sid)
 
     def gate_run(self, fail_tests=False):
@@ -349,12 +352,14 @@ class PlanTaskProveTest(unittest.TestCase):
         self.assertTrue(any(":app:lintDebug" in c for c in calls))
         self.assertFalse(any("--tests" in c for c in calls))
         self.assertEqual(load_queue("R")[0].status, "done")
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-        self.assertEqual(git(self.repo, "log", "-1", "--format=%s").strip(),
+        wt = runner.worktree_path("R")
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertEqual(git(wt, "log", "-1", "--format=%s").strip(),
                          "feat: Add the feature")
         self.assertIn("Foreman-Task: plan:p1",
-                      git(self.repo, "log", "-1", "--format=%b"))
-        self.assertFalse((self.repo / ".foreman-test").exists())
+                      git(wt, "log", "-1", "--format=%b"))
+        self.assertFalse((wt / ".foreman-test").exists())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertTrue(batch_mod.load(self.b.id).gate["passed"])
 
     def test_no_marker_and_no_change_is_fed_back_not_passed(self):
@@ -386,8 +391,9 @@ class PlanTaskProveTest(unittest.TestCase):
     def test_a_marker_keeps_the_red_green_proof(self):
         b = start_entry(self.b.id, "plan:p1", self.client, self.repo)
         sid = b.entries[0].session_id
-        (self.repo / "X.kt").write_text("two\n")
-        (self.repo / ".foreman-test").write_text(
+        wt = runner.worktree_path("R")
+        (wt / "X.kt").write_text("two\n")
+        (wt / ".foreman-test").write_text(
             "com.example.FeatureTest.coversIt\n")
         self.fake.turn(sid)
         poll_once(self.b.id, self.client)
@@ -405,7 +411,7 @@ class PlanTaskProveTest(unittest.TestCase):
         b = prove_entry(self.b.id, "plan:p1", self.client, red_green, self.repo)
         self.assertEqual(b.entries[0].status, "done", b.entries[0].note)
         self.assertIsNotNone(b.entries[0].proof)
-        self.assertFalse((self.repo / ".foreman-test").exists())
+        self.assertFalse((wt / ".foreman-test").exists())
 
 
 class SetIfTest(unittest.TestCase):
@@ -463,6 +469,7 @@ class SessionLifecycleTest(unittest.TestCase):
         batch_mod.save(self.b)
 
     def tearDown(self):
+        runner.cleanup_worktree("R", self.repo)
         self.fake.stop()
         batch_mod.BATCH_DIR = self._batch_dir
         sweep_state.QUEUE_DIR = self._queue_dir
@@ -531,19 +538,21 @@ class SessionLifecycleTest(unittest.TestCase):
     def test_a_failed_turn_restores_the_tree_and_names_the_session(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sid = b.entries[0].session_id
-        (self.repo / "X.kt").write_text("half an edit\n")
+        wt = runner.worktree_path("R")
+        (wt / "X.kt").write_text("half an edit\n")
         self.fake.turn(sid, outcome="failed")
         b = poll_once(self.b.id, self.client, path_for=lambda repo: self.repo)
         e = b.entries[0]
         self.assertEqual(e.status, "failed")
         self.assertIn(sid, e.note)
         self.assertIn("failed", e.note)
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "",
+        self.assertEqual(git(wt, "status", "--porcelain"), "",
                          "a failed session's partial edits must be restored")
 
     def test_a_poll_error_restores_the_tree_and_names_the_session(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)
-        (self.repo / "X.kt").write_text("half an edit\n")
+        wt = runner.worktree_path("R")
+        (wt / "X.kt").write_text("half an edit\n")
         ghost = dataclasses.replace(
             b, entries=(dataclasses.replace(b.entries[0],
                                             session_id="ses_ghost"),))
@@ -553,7 +562,7 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertEqual(e.status, "failed")
         self.assertIn("ses_ghost", e.note)
         self.assertIn("poll failed", e.note)
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "",
+        self.assertEqual(git(wt, "status", "--porcelain"), "",
                          "a dead session's partial edits must be restored")
 
     def test_a_transient_missing_session_is_not_read_as_dead(self):
@@ -590,14 +599,15 @@ class SessionLifecycleTest(unittest.TestCase):
     def test_reconcile_restores_a_session_that_failed_while_down(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sid = b.entries[0].session_id
-        (self.repo / "X.kt").write_text("half an edit\n")
+        wt = runner.worktree_path("R")
+        (wt / "X.kt").write_text("half an edit\n")
         self.fake.turn(sid, outcome="failed")
         n = reconcile(self.client, path_for=lambda repo: self.repo)
         self.assertEqual(n, 1)
         got = batch_mod.load(self.b.id).entries[0]
         self.assertEqual(got.status, "failed")
         self.assertIn(sid, got.note)
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "",
+        self.assertEqual(git(wt, "status", "--porcelain"), "",
                          "reconcile must restore a session's partial edits")
 
     def test_a_permission_request_parks_like_a_question(self):
@@ -636,18 +646,20 @@ class SessionLifecycleTest(unittest.TestCase):
     def test_abort_interrupts_restores_and_frees(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sig = b.entries[0].session_id
-        (self.repo / "X.kt").write_text("half\n")
+        wt = runner.worktree_path("R")
+        (wt / "X.kt").write_text("half\n")
         b = abort_entry(self.b.id, "t1", self.client, self.repo)
         self.assertEqual(b.entries[0].status, "aborted")
         self.assertTrue(self.fake.interrupted(sig))
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
 
     def test_abort_during_a_running_proof_is_not_overwritten(self):
         """Critical: the prover held a stale snapshot. Abort while Gradle is
         blocked must win; the prover's later CAS writes must all refuse."""
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sid = b.entries[0].session_id
-        (self.repo / "X.kt").write_text("two\n")
+        wt = runner.worktree_path("R")
+        (wt / "X.kt").write_text("two\n")
         self.fake.turn(sid)
         poll_once(self.b.id, self.client, path_for=lambda repo: self.repo)
         entered = threading.Event()
@@ -677,7 +689,7 @@ class SessionLifecycleTest(unittest.TestCase):
         e = aborted.entries[0]
         self.assertEqual(e.status, "aborted")
         self.assertIn("proof was running", e.note)
-        self.assertEqual((self.repo / "X.kt").read_text(), "one\n",
+        self.assertEqual((wt / "X.kt").read_text(), "one\n",
                          "abort must not restore under a running proof")
         release.set()
         t.join(10)
@@ -751,11 +763,12 @@ class SessionLifecycleTest(unittest.TestCase):
         e = Entry(task_id="t1", repo="R", status="proving", note="",
                   proof=None, session_id="")
         batch_mod.save(dataclasses.replace(self.b, entries=(e,)))
-        (self.repo / "X.kt").write_text("two\n")
-        git(self.repo, "add", "X.kt")
-        git(self.repo, "commit", "-qm", "fix(R): t1")
-        git(self.repo, "checkout", "HEAD~1", "--", "X.kt")
-        self.assertEqual(git(self.repo, "status", "--porcelain").strip(),
+        wt = runner.ensure_worktree("R", self.repo)
+        (wt / "X.kt").write_text("two\n")
+        git(wt, "add", "X.kt")
+        git(wt, "commit", "-qm", "fix(R): t1")
+        git(wt, "checkout", "HEAD~1", "--", "X.kt")
+        self.assertEqual(git(wt, "status", "--porcelain").strip(),
                          "M  X.kt", "the test must start mid-red, staged")
         n = reconcile(self.client, path_for=lambda repo: self.repo)
         self.assertEqual(n, 1)
@@ -765,7 +778,7 @@ class SessionLifecycleTest(unittest.TestCase):
                          "interrupted by a restart before the proof recorded")
         self.assertNotIn(got.status, batch_mod.ACTIVE,
                          "a failed entry must free the repo")
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "",
+        self.assertEqual(git(wt, "status", "--porcelain"), "",
                          "a stranded proof's staged revert must be restored")
 
     def test_the_stranded_pass_runs_without_a_client(self):
@@ -775,14 +788,15 @@ class SessionLifecycleTest(unittest.TestCase):
         e = Entry(task_id="t1", repo="R", status="proving", note="",
                   proof=None, session_id="")
         batch_mod.save(dataclasses.replace(self.b, entries=(e,)))
-        (self.repo / "X.kt").write_text("half a proof\n")
+        wt = runner.ensure_worktree("R", self.repo)
+        (wt / "X.kt").write_text("half a proof\n")
         n = reconcile_stranded(path_for=lambda repo: self.repo)
         self.assertEqual(n, 1)
         got = batch_mod.load(self.b.id).entries[0]
         self.assertEqual(got.status, "failed")
         self.assertEqual(got.note,
                          "interrupted by a restart before the proof recorded")
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "",
+        self.assertEqual(git(wt, "status", "--porcelain"), "",
                          "a stranded proof's tree must be restored")
 
     def test_a_proving_entry_with_a_recorded_proof_is_left_alone(self):
@@ -834,7 +848,7 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         save_queue("R", [a_task()])
         self.repo = self.dir / "R"
         self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "foreman/work")
+        git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "config", "user.email", "t@t")
         git(self.repo, "config", "user.name", "t")
         (self.repo / "X.kt").write_text("one\n")
@@ -847,6 +861,7 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         batch_mod.save(self.b)
 
     def tearDown(self):
+        runner.cleanup_worktree("R", self.repo)
         self.fake.stop()
         batch_mod.BATCH_DIR = self._batch_dir
         sweep_state.QUEUE_DIR = self._queue_dir
@@ -994,9 +1009,9 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
     def test_failed_proof_resets_head_to_pre_attempt_sha_before_feedback(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sid = b.entries[0].session_id
-        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        wt = runner.worktree_path("R")
+        pre_sha = git(wt, "rev-parse", "HEAD").strip()
         outer = self.client
-        repo = self.repo
         observed_before_prompt = {}
 
         class ObservingClient:
@@ -1004,13 +1019,13 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
                 return getattr(outer, name)
 
             def prompt(self, session_id, text):
-                observed_before_prompt["head"] = git(repo, "rev-parse", "HEAD").strip()
-                observed_before_prompt["status"] = git(repo, "status", "--porcelain")
+                observed_before_prompt["head"] = git(wt, "rev-parse", "HEAD").strip()
+                observed_before_prompt["status"] = git(wt, "status", "--porcelain")
                 observed_before_prompt["text"] = text
                 return outer.prompt(session_id, text)
 
-        (self.repo / "X.kt").write_text("bad attempt 1\n")
-        test_file = self.repo / "app" / "src" / "test" / "Attempt1Test.kt"
+        (wt / "X.kt").write_text("bad attempt 1\n")
+        test_file = wt / "app" / "src" / "test" / "Attempt1Test.kt"
         test_file.parent.mkdir(parents=True, exist_ok=True)
         test_file.write_text("class Attempt1Test\n")
         self.fake.turn(sid)
@@ -1031,7 +1046,7 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
                          "file added in failed attempt survived rollback")
 
         # Attempt 2 commits cleanly on top of pre_sha, not on attempt 1.
-        (self.repo / "X.kt").write_text("good attempt 2\n")
+        (wt / "X.kt").write_text("good attempt 2\n")
         self.fake.turn(sid)
         poll_once(self.b.id, self.client, path_for=lambda r: self.repo)
         calls = {"n": 0}
@@ -1045,7 +1060,7 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
 
         b = prove_entry(self.b.id, "t1", self.client, red_green, self.repo)
         self.assertEqual(b.entries[0].status, "done", b.entries[0].note)
-        commit_count = int(git(self.repo, "rev-list", "--count", f"{pre_sha}..HEAD").strip())
+        commit_count = int(git(wt, "rev-list", "--count", f"{pre_sha}..HEAD").strip())
         self.assertEqual(commit_count, 1, "broken attempt 1 commit stacked on foreman/work")
 
     def test_failed_plan_gate_resets_head_to_pre_attempt_sha_before_feedback(self):
@@ -1059,9 +1074,9 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         batch_mod.save(b)
         b = start_entry(b.id, "plan:p1", self.client, self.repo)
         sid = b.entries[0].session_id
-        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        wt = runner.worktree_path("R")
+        pre_sha = git(wt, "rev-parse", "HEAD").strip()
         outer = self.client
-        repo = self.repo
         observed = {}
 
         class ObservingClient:
@@ -1069,12 +1084,12 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
                 return getattr(outer, name)
 
             def prompt(self, session_id, text):
-                observed["head"] = git(repo, "rev-parse", "HEAD").strip()
-                observed["status"] = git(repo, "status", "--porcelain")
+                observed["head"] = git(wt, "rev-parse", "HEAD").strip()
+                observed["status"] = git(wt, "status", "--porcelain")
                 return outer.prompt(session_id, text)
 
-        (self.repo / "X.kt").write_text("bad plan attempt\n")
-        (self.repo / "junk.txt").write_text("untracked\n")
+        (wt / "X.kt").write_text("bad plan attempt\n")
+        (wt / "junk.txt").write_text("untracked\n")
         self.fake.turn(sid)
         poll_once(b.id, self.client, path_for=lambda r: self.repo)
 
@@ -1094,12 +1109,13 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
     def test_poll_once_skips_restore_when_repo_lock_is_held(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sid = b.entries[0].session_id
-        (self.repo / "X.kt").write_text("in-flight\n")
+        wt = runner.worktree_path("R")
+        (wt / "X.kt").write_text("in-flight\n")
         self.fake.turn(sid, outcome="failed")
         with RepoLock("R", blocking=False):
             out = poll_once(self.b.id, self.client, path_for=lambda repo: self.repo)
         self.assertEqual(out.entries[0].status, "failed")
-        self.assertEqual((self.repo / "X.kt").read_text(), "in-flight\n",
+        self.assertEqual((wt / "X.kt").read_text(), "in-flight\n",
                          "poll_once must not restore while RepoLock is held")
 
     def _abort_in_thread(self, batch_id: str, task_id: str):
@@ -1115,8 +1131,9 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
     def test_abort_during_prove_locked_gate_resets_head_to_pre_attempt_sha(self):
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sid = b.entries[0].session_id
-        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
-        (self.repo / "X.kt").write_text("attempt 1\n")
+        wt = runner.worktree_path("R")
+        pre_sha = git(wt, "rev-parse", "HEAD").strip()
+        (wt / "X.kt").write_text("attempt 1\n")
         self.fake.turn(sid)
         poll_once(self.b.id, self.client, path_for=lambda r: self.repo)
 
@@ -1136,10 +1153,10 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         out = prove_entry(self.b.id, "t1", self.client, abort_on_gate, self.repo)
         self.assertTrue(calls["aborted"])
         self.assertEqual(out.entries[0].status, "aborted")
-        self.assertEqual(git(self.repo, "rev-parse", "HEAD").strip(), pre_sha,
+        self.assertEqual(git(wt, "rev-parse", "HEAD").strip(), pre_sha,
                          "aborted attempt commit remained on foreman/work after gate CAS refused")
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertEqual((wt / "X.kt").read_text(), "one\n")
 
     def test_abort_during_prove_locked_done_cas_resets_head_to_pre_attempt_sha(self):
         from unittest import mock
@@ -1147,8 +1164,9 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
 
         b = start_entry(self.b.id, "t1", self.client, self.repo)
         sid = b.entries[0].session_id
-        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
-        (self.repo / "X.kt").write_text("attempt 1\n")
+        wt = runner.worktree_path("R")
+        pre_sha = git(wt, "rev-parse", "HEAD").strip()
+        (wt / "X.kt").write_text("attempt 1\n")
         self.fake.turn(sid)
         poll_once(self.b.id, self.client, path_for=lambda r: self.repo)
 
@@ -1171,10 +1189,10 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         with mock.patch.object(dispatch_mod, "_set_gate", side_effect=set_gate_then_abort):
             out = prove_entry(self.b.id, "t1", self.client, red_green_gate, self.repo)
         self.assertEqual(out.entries[0].status, "aborted")
-        self.assertEqual(git(self.repo, "rev-parse", "HEAD").strip(), pre_sha,
+        self.assertEqual(git(wt, "rev-parse", "HEAD").strip(), pre_sha,
                          "aborted attempt commit remained on foreman/work after done CAS refused")
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertEqual((wt / "X.kt").read_text(), "one\n")
 
     def test_abort_during_prove_plan_gate_resets_head_to_pre_attempt_sha(self):
         task = Task(id="plan:p1", repo="R", rule_id="plan-task",
@@ -1187,8 +1205,9 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         batch_mod.save(b)
         b = start_entry(b.id, "plan:p1", self.client, self.repo)
         sid = b.entries[0].session_id
-        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
-        (self.repo / "X.kt").write_text("plan attempt\n")
+        wt = runner.worktree_path("R")
+        pre_sha = git(wt, "rev-parse", "HEAD").strip()
+        (wt / "X.kt").write_text("plan attempt\n")
         self.fake.turn(sid)
         poll_once(b.id, self.client, path_for=lambda r: self.repo)
 
@@ -1205,10 +1224,10 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         out = prove_entry(b.id, "plan:p1", self.client, abort_on_gate, self.repo)
         self.assertTrue(aborted_flag["done"])
         self.assertEqual(out.entries[0].status, "aborted")
-        self.assertEqual(git(self.repo, "rev-parse", "HEAD").strip(), pre_sha,
+        self.assertEqual(git(wt, "rev-parse", "HEAD").strip(), pre_sha,
                          "aborted plan commit remained on foreman/work after gate CAS refused")
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertEqual((wt / "X.kt").read_text(), "one\n")
 
     def test_abort_during_prove_plan_gate_done_cas_resets_head_to_pre_attempt_sha(self):
         from unittest import mock
@@ -1224,8 +1243,9 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         batch_mod.save(b)
         b = start_entry(b.id, "plan:p1", self.client, self.repo)
         sid = b.entries[0].session_id
-        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
-        (self.repo / "X.kt").write_text("plan attempt\n")
+        wt = runner.worktree_path("R")
+        pre_sha = git(wt, "rev-parse", "HEAD").strip()
+        (wt / "X.kt").write_text("plan attempt\n")
         self.fake.turn(sid)
         poll_once(b.id, self.client, path_for=lambda r: self.repo)
 
@@ -1243,10 +1263,10 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         with mock.patch.object(dispatch_mod, "_set_gate", side_effect=set_gate_then_abort):
             out = prove_entry(b.id, "plan:p1", self.client, pass_gate, self.repo)
         self.assertEqual(out.entries[0].status, "aborted")
-        self.assertEqual(git(self.repo, "rev-parse", "HEAD").strip(), pre_sha,
+        self.assertEqual(git(wt, "rev-parse", "HEAD").strip(), pre_sha,
                          "aborted plan commit remained on foreman/work after done CAS refused")
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertEqual((wt / "X.kt").read_text(), "one\n")
 
     def test_start_entry_unexpected_exception_in_preconditions_marks_failed(self):
         from unittest import mock
@@ -1317,3 +1337,85 @@ class ConcurrencyAndRollbackTest(unittest.TestCase):
         self.assertEqual(out.entries[0].status, "failed")
         self.assertIn("KeyError", out.entries[0].note)
         self.assertEqual(interrupted_sids, [])
+
+
+class WorktreeIsolationTest(unittest.TestCase):
+    """Autonomous dispatch, prove, abort, and restore isolate work in worktrees."""
+
+    def setUp(self):
+        import runner
+        self.runner = runner
+        self.dir = Path(tempfile.mkdtemp())
+        self._batch_dir = batch_mod.BATCH_DIR
+        batch_mod.BATCH_DIR = self.dir / "batches"
+        self._queue_dir = sweep_state.QUEUE_DIR
+        sweep_state.QUEUE_DIR = self.dir / "queues"
+        save_queue("WTApp", [a_task()])
+        self.repo = self.dir / "WTApp"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.email", "t@t")
+        git(self.repo, "config", "user.name", "t")
+        (self.repo / "X.kt").write_text("one\n")
+        git(self.repo, "add", "X.kt")
+        git(self.repo, "commit", "-qm", "init")
+        self.fake = FakeOpenCode()
+        self.url = self.fake.start()
+        self.client = Client(ServiceInfo(url=self.url, password="test-pw"))
+        self.b = new_batch("WTApp", ["t1"], "2026-12-22T10:00:00Z")
+        batch_mod.save(self.b)
+
+    def tearDown(self):
+        self.runner.cleanup_worktree("WTApp", self.repo)
+        self.fake.stop()
+        batch_mod.BATCH_DIR = self._batch_dir
+        sweep_state.QUEUE_DIR = self._queue_dir
+
+    def test_start_and_prove_keep_primary_checkout_clean_on_main(self):
+        # User has uncommitted work in their primary checkout on main
+        (self.repo / "USER_WIP.txt").write_text("keep me\n")
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        self.assertEqual(b.entries[0].status, "running", b.entries[0].note)
+        sid = b.entries[0].session_id
+        wt = self.runner.worktree_path("WTApp")
+        self.assertEqual(self.fake.state.sessions[sid]["directory"], str(wt))
+        self.assertIn(str(wt), self.fake.prompts(sid)[0])
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+
+        # Agent edits inside the worktree
+        (wt / "X.kt").write_text("two\n")
+        self.fake.turn(sid)
+        b = poll_once(self.b.id, self.client, path_for=lambda _r: self.repo)
+        self.assertEqual(b.entries[0].status, "proving")
+
+        seen_cwds = []
+        calls = {"n": 0}
+
+        def red_green(cmd, path):
+            calls["n"] += 1
+            seen_cwds.append(Path(path))
+            red = calls["n"] == 1
+            return Step(command=" ".join(cmd), exit_code=1 if red else 0,
+                        stdout="", stderr="", test_count=8, failures=2 if red else 0)
+
+        b = prove_entry(self.b.id, "t1", self.client, red_green, self.repo)
+        self.assertEqual(b.entries[0].status, "done", b.entries[0].note)
+        self.assertTrue(all(p == wt for p in seen_cwds), seen_cwds)
+        # Primary checkout stays untouched on main with user's WIP intact
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+        self.assertEqual((self.repo / "USER_WIP.txt").read_text(), "keep me\n")
+        # Fix commit lives on foreman/work in wt
+        self.assertEqual((wt / "X.kt").read_text(), "two\n")
+
+    def test_abort_restores_worktree_without_wiping_primary_main(self):
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        wt = self.runner.worktree_path("WTApp")
+        (wt / "X.kt").write_text("half agent edit\n")
+        (self.repo / "USER_WIP.txt").write_text("do not wipe\n")
+        out = abort_entry(self.b.id, "t1", self.client, self.repo)
+        self.assertEqual(out.entries[0].status, "aborted")
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertEqual((wt / "X.kt").read_text(), "one\n")
+        self.assertEqual((self.repo / "USER_WIP.txt").read_text(), "do not wipe\n")

@@ -27,10 +27,10 @@ import fixqueue
 import plans
 import registry as registry_mod
 from critique import CRITIQUE_PERMISSIONS
-from runner import GIT_TIMEOUT_S
+from runner import GIT_TIMEOUT_S, ensure_worktree
 import session_runner
 import usage
-from sweepbridge import Evidence, Finding
+from sweepbridge import Evidence, Finding, RepoLock
 
 FACTORY_DIR: Path = appstate.data_path("factory_runs")
 GUIDELINES_PATH: Path = appstate.guidelines_path()
@@ -408,17 +408,40 @@ def plan_feature(
         save_job(out)
         return out
 
+    lock = None
     try:
         if client is None:
             return _fail("OpenCode service unavailable")
         if not prompt.strip():
             return _fail("prompt must be non-empty")
 
+        lock = RepoLock(repo, blocking=False)
+        try:
+            lock.__enter__()
+        except BlockingIOError:
+            lock = None
+            return _fail(f"{repo}: another worker holds the repo lock")
+
+        repo_path = Path(repo_path)
+        is_git = (repo_path / ".git").exists()
+        if is_git:
+            st = subprocess.run(
+                ["git", "-C", str(repo_path), "status", "--porcelain"],
+                capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+            )
+            if st.returncode != 0:
+                return _fail(f"{repo}: git status failed: {st.stderr.strip()}")
+            if st.stdout.strip():
+                return _fail(
+                    f"{repo}: working tree is not clean "
+                    f"({len(st.stdout.strip().splitlines())} change(s))"
+                )
+
         out_path = FACTORY_DIR / f"{jid}-plan.json"
         state_path = FACTORY_DIR / f"{jid}-session.json"
-        brief = _planner_brief(repo, Path(repo_path), prompt, out_path)
+        brief = _planner_brief(repo, repo_path, prompt, out_path)
         data, err = _run_planner_json(
-            client, repo, Path(repo_path), brief, out_path, model,
+            client, repo, repo_path, brief, out_path, model,
             poll_interval_s=poll_interval_s, timeout_s=timeout_s,
             state_path=state_path,
         )
@@ -433,19 +456,42 @@ def plan_feature(
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         rel_plan = f"docs/plans/{today}-{slug}.md"
-        abs_plan = Path(repo_path) / rel_plan
+        target_root = ensure_worktree(repo, repo_path) if is_git else repo_path
+        abs_plan = target_root / rel_plan
         abs_plan.parent.mkdir(parents=True, exist_ok=True)
         program_design = data.get("program_design") if isinstance(data.get("program_design"), dict) else None
         abs_plan.write_text(
             _render_plan_markdown(title, prompt, tasks_raw, program_design=program_design),
             encoding="utf-8",
         )
+        if is_git:
+            try:
+                st_plan = subprocess.run(
+                    ["git", "-C", str(target_root), "status", "--porcelain", "--", rel_plan],
+                    capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+                )
+                if st_plan.stdout.strip():
+                    subprocess.run(
+                        ["git", "-C", str(target_root), "add", "--", rel_plan],
+                        check=True, timeout=GIT_TIMEOUT_S,
+                    )
+                    subprocess.run(
+                        ["git", "-C", str(target_root), "commit", "-qm",
+                         f"docs: add plan {slug}", "--", rel_plan],
+                        check=True, timeout=GIT_TIMEOUT_S,
+                    )
+            except Exception:
+                try:
+                    abs_plan.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
         plans.invalidate_cache()
 
         queued_ids: list[str] = []
         if queue_tasks:
             scanned = [
-                it for it in plans.scan(Path(repo_path), repo)
+                it for it in plans.scan(target_root, repo)
                 if it.source_path == rel_plan and it.kind == "plan_task" and not it.done
             ]
             findings = [
@@ -477,3 +523,6 @@ def plan_feature(
         return done
     except Exception as exc:  # noqa: BLE001
         return _fail(f"internal error: {type(exc).__name__}: {exc}")
+    finally:
+        if lock is not None:
+            lock.__exit__(None, None, None)

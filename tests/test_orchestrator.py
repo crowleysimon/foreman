@@ -132,6 +132,47 @@ class OrchestratorTest(unittest.TestCase):
             server._LANDING.discard("Clock")
         self.assertNotIn("Clock", orchestrator._busy_repos())
 
+    def test_startup_worktrees_prunes_orphaned_and_keeps_active_worktrees(self):
+        import subprocess
+        import batch as batch_mod
+        import runner
+        import state as sweep_state
+
+        orig_bdir = batch_mod.BATCH_DIR
+        orig_qdir = sweep_state.QUEUE_DIR
+        batch_mod.BATCH_DIR = self.tmp / "batches"
+        sweep_state.QUEUE_DIR = self.tmp / "queues"
+        notes_dir = self.tmp / "Notes"
+        notes_dir.mkdir()
+        for d in (self.app_dir, notes_dir):
+            subprocess.run(["git", "-C", str(d), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(d), "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(d), "config", "user.name", "t"], check=True)
+            (d / "A.kt").write_text("one\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(d), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(d), "commit", "-qm", "init"], check=True)
+        registry.CONFIG_PATH.write_text(json.dumps({
+            "apps": {
+                "Clock": {"path": str(self.app_dir), "package": "com.crowleysimon.clock"},
+                "Notes": {"path": str(notes_dir), "package": "com.crowleysimon.notes"},
+            },
+            "autopilot": {"enabled": False},
+        }), encoding="utf-8")
+        try:
+            wt_clock = runner.ensure_worktree("Clock", self.app_dir)
+            wt_notes = runner.ensure_worktree("Notes", notes_dir)
+            # Active batch holds Clock; Notes is orphaned
+            b = batch_mod.new_batch("Clock", ["t1"], "2026-12-22T00:00:00Z")
+            batch_mod.save(b)
+            removed = orchestrator.startup_worktrees()
+            self.assertEqual(removed, 1)
+            self.assertTrue(wt_clock.exists())
+            self.assertFalse(wt_notes.exists())
+            runner.cleanup_worktree("Clock", self.app_dir)
+        finally:
+            batch_mod.BATCH_DIR = orig_bdir
+            sweep_state.QUEUE_DIR = orig_qdir
+
     def test_prove_queued_retains_key_while_job_executes_blocking_duplicate_enqueue(self):
         import queue
         import threading

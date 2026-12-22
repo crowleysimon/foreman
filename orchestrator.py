@@ -35,8 +35,8 @@ import registry
 import repair
 from bundle import read_bundle
 from device import Refusal as DeviceRefusal
-from runner import GIT_TIMEOUT_S, Refusal
-from sweepbridge import TERMINAL, advance, load_queue
+from runner import GIT_TIMEOUT_S, Refusal, cleanup_worktree, prune_worktrees, worktree_path
+from sweepbridge import RepoLock, TERMINAL, advance, load_queue
 
 _HOST = None
 
@@ -1439,7 +1439,44 @@ def startup_critique_reviews() -> int:
         return 0
 
 
-def startup_reconcile(c) -> int:
+def startup_worktrees() -> int:
+    """Prune stale worktree refs and remove orphaned managed worktrees."""
+    try:
+        reg = _h("_registry", _default_registry)()
+    except ValueError as exc:
+        print(f"foreman: cannot read registry for worktree cleanup: {exc}")
+        return 0
+    active_repos = set(_busy_repos(include_waiting_autopilot=True))
+    removed = 0
+    for repo in reg.names():
+        try:
+            repo_path = reg.path(repo)
+        except (ValueError, KeyError, OSError):
+            continue
+        if not (repo_path / ".git").exists():
+            continue
+        prune_worktrees(repo_path)
+        if repo in active_repos:
+            continue
+        wt = worktree_path(repo)
+        if not wt.exists():
+            continue
+        lock = RepoLock(repo, blocking=False)
+        try:
+            lock.__enter__()
+        except BlockingIOError:
+            continue
+        try:
+            cleanup_worktree(repo, repo_path)
+            removed += 1
+        except (Refusal, OSError):
+            continue
+        finally:
+            lock.__exit__(None, None, None)
+    return removed
+
+
+def startup_reconcile(c, *, prune: bool = True) -> int:
     import opencode_client
 
     try:
@@ -1456,17 +1493,21 @@ def startup_reconcile(c) -> int:
 
     if c is None:
         try:
-            return dispatch.reconcile_stranded(path_for=path_for)
+            touched = dispatch.reconcile_stranded(path_for=path_for)
         except ValueError as exc:
             print(f"foreman: reconcile incomplete: {exc}")
             return 0
-    try:
-        return dispatch.reconcile(c, path_for=path_for)
-    except opencode_client.ServiceUnavailable:
-        return 0
-    except ValueError as exc:
-        print(f"foreman: reconcile incomplete: {exc}")
-        return 0
+    else:
+        try:
+            touched = dispatch.reconcile(c, path_for=path_for)
+        except opencode_client.ServiceUnavailable:
+            return 0
+        except ValueError as exc:
+            print(f"foreman: reconcile incomplete: {exc}")
+            return 0
+    if prune:
+        startup_worktrees()
+    return touched
 
 
 def startup_reconcile_all(c) -> dict[str, int]:
@@ -1476,5 +1517,6 @@ def startup_reconcile_all(c) -> dict[str, int]:
         "auto_answers": startup_auto_answers(),
         "installs": startup_installs(),
         "critique_reviews": startup_critique_reviews(),
-        "batches": startup_reconcile(c),
+        "batches": startup_reconcile(c, prune=False),
+        "worktrees": startup_worktrees(),
     }

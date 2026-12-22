@@ -614,3 +614,145 @@ class LogTailTest(unittest.TestCase):
     def test_a_short_log_is_untouched(self):
         from runner import _tail
         self.assertEqual(_tail("short"), "short")
+
+
+class WorktreeTest(unittest.TestCase):
+    """Managed per-repo git worktree lifecycle under appstate.data_dir()."""
+
+    def setUp(self):
+        import appstate
+        self.tmp = Path(tempfile.mkdtemp())
+        self.data_root = self.tmp / "data"
+        self._prev_data_dir = appstate._DATA_DIR_OVERRIDE
+        appstate.set_data_dir(self.data_root)
+        self.repo = self.tmp / "Clock"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.email", "t@t")
+        git(self.repo, "config", "user.name", "t")
+        (self.repo / "X.kt").write_text("one\n")
+        (self.repo / ".gitignore").write_text("local.properties\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "init")
+
+    def tearDown(self):
+        import appstate
+        appstate.set_data_dir(self._prev_data_dir)
+
+    def test_ensure_worktree_creates_under_data_dir_and_leaves_main_clean(self):
+        from runner import cleanup_worktree, ensure_worktree, worktree_path
+        (self.repo / "local.properties").write_text("sdk.dir=/fake/sdk\n")
+        wt = ensure_worktree("Clock", self.repo)
+        self.assertEqual(wt, worktree_path("Clock"))
+        self.assertEqual(wt, self.data_root / "worktrees" / "Clock")
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                         "foreman/work")
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                         "main")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((wt / "local.properties").read_text(), "sdk.dir=/fake/sdk\n")
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        cleanup_worktree("Clock", self.repo)
+        self.assertFalse(wt.exists())
+
+    def test_ensure_worktree_reuses_valid_worktree_even_when_dirty(self):
+        from runner import cleanup_worktree, ensure_worktree
+        wt1 = ensure_worktree("Clock", self.repo)
+        (wt1 / "X.kt").write_text("wip\n")
+        wt2 = ensure_worktree("Clock", self.repo)
+        self.assertEqual(wt1, wt2)
+        self.assertEqual((wt2 / "X.kt").read_text(), "wip\n")
+        cleanup_worktree("Clock", self.repo)
+
+    def test_ensure_worktree_recreates_stale_or_wrong_repo_directory(self):
+        from runner import cleanup_worktree, ensure_worktree, worktree_path
+        wt = worktree_path("Clock")
+        wt.mkdir(parents=True)
+        (wt / "stale.txt").write_text("broken\n")
+        got = ensure_worktree("Clock", self.repo)
+        self.assertEqual(got, wt)
+        self.assertFalse((got / "stale.txt").exists())
+        self.assertEqual(git(got, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                         "foreman/work")
+
+        # Pointing worktrees/Clock at a different repo recreates it for self.repo
+        other = self.tmp / "Other"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+        git(other, "config", "user.email", "t@t")
+        git(other, "config", "user.name", "t")
+        (other / "Y.kt").write_text("other\n")
+        git(other, "add", "-A")
+        git(other, "commit", "-qm", "other init")
+        got_other = ensure_worktree("Clock", other)
+        self.assertEqual(got_other, wt)
+        self.assertTrue((got_other / "Y.kt").exists())
+        self.assertFalse((got_other / "X.kt").exists())
+        cleanup_worktree("Clock", other)
+
+    def test_ensure_worktree_handles_legacy_primary_checkout_on_work_branch(self):
+        from runner import cleanup_worktree, ensure_worktree
+        git(self.repo, "checkout", "-q", "-b", "foreman/work")
+        (self.repo / "X.kt").write_text("two\n")
+        git(self.repo, "add", "X.kt")
+        git(self.repo, "commit", "-qm", "fix")
+
+        # Dirty legacy primary checkout refuses without modifying anything
+        (self.repo / "X.kt").write_text("dirty\n")
+        with self.assertRaises(Refusal) as ctx:
+            ensure_worktree("Clock", self.repo)
+        self.assertIn("foreman/work", str(ctx.exception))
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                         "foreman/work")
+
+        # Clean legacy primary checkout switches back to main and mounts worktree
+        (self.repo / "X.kt").write_text("two\n")
+        wt = ensure_worktree("Clock", self.repo)
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                         "main")
+        self.assertEqual((self.repo / "X.kt").read_text(), "one\n")
+        self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                         "foreman/work")
+        self.assertEqual((wt / "X.kt").read_text(), "two\n")
+        cleanup_worktree("Clock", self.repo)
+
+    def test_ensure_worktree_refuses_legacy_work_branch_with_no_base_branch(self):
+        from runner import ensure_worktree
+        solo = self.tmp / "Solo"
+        solo.mkdir()
+        git(solo, "init", "-q", "-b", "foreman/work")
+        git(solo, "config", "user.email", "t@t")
+        git(solo, "config", "user.name", "t")
+        (solo / "X.kt").write_text("one\n")
+        git(solo, "add", "X.kt")
+        git(solo, "commit", "-qm", "init")
+        with self.assertRaises(Refusal):
+            ensure_worktree("Solo", solo)
+
+    def test_ensure_worktree_refuses_non_git_and_no_commit_repos(self):
+        from runner import ensure_worktree
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        with self.assertRaises(Refusal):
+            ensure_worktree("Plain", plain)
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        git(empty, "init", "-q", "-b", "main")
+        with self.assertRaises(Refusal):
+            ensure_worktree("Empty", empty)
+
+    def test_cleanup_worktree_allows_branch_deletion_and_prune_clears_stale(self):
+        import shutil
+        from runner import cleanup_worktree, ensure_worktree, prune_worktrees
+        wt = ensure_worktree("Clock", self.repo)
+        cleanup_worktree("Clock", self.repo)
+        self.assertFalse(wt.exists())
+        git(self.repo, "branch", "-D", "foreman/work")
+        self.assertEqual(git(self.repo, "branch", "--list", "foreman/work"), "")
+
+        wt2 = ensure_worktree("Clock", self.repo)
+        shutil.rmtree(wt2)
+        prune_worktrees(self.repo)
+        listed = git(self.repo, "worktree", "list", "--porcelain")
+        self.assertNotIn(str(wt2), listed)

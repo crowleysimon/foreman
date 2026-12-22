@@ -1,9 +1,11 @@
 import dataclasses
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 import repair
+import runner
 from fake_opencode import FakeOpenCode
 from landing import Landing
 from opencode_client import Client, ServiceInfo
@@ -49,12 +51,20 @@ class RepairTest(unittest.TestCase):
         self._real = repair.REPAIR_DIR
         repair.REPAIR_DIR = self.dir / "repairs"
         self.repo_path = self.dir / "Clock"
+        self.repo_path.mkdir()
+        subprocess.run(["git", "-C", str(self.repo_path), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(self.repo_path), "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", str(self.repo_path), "config", "user.name", "t"], check=True)
+        (self.repo_path / "X.kt").write_text("one\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo_path), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo_path), "commit", "-qm", "init"], check=True)
         self.fake = FakeOpenCode()
         url = self.fake.start()
         self.client = Client(ServiceInfo(url=url, password="test-pw"))
         self.record = a_failed_landing()
 
     def tearDown(self):
+        runner.cleanup_worktree("Clock", self.repo_path)
         self.fake.stop()
         repair.REPAIR_DIR = self._real
 
@@ -64,11 +74,12 @@ class RepairTest(unittest.TestCase):
 
     def test_start_creates_a_session_and_prompts_the_brief(self):
         r = self.start()
+        wt = runner.worktree_path("Clock")
         self.assertEqual(r.status, "running")
         self.assertEqual(r.landing, self.record.id)
         brief = self.fake.prompts(r.session_id)[0]
         self.assertIn("Clock", brief)
-        self.assertIn(str(self.repo_path), brief)
+        self.assertIn(str(wt), brief)
         self.assertIn("foreman/work", brief)
         self.assertIn("main", brief)
         self.assertIn("gate: :app:testDebugUnitTest failed (exit 1)", brief)
@@ -77,11 +88,17 @@ class RepairTest(unittest.TestCase):
             "FAILED", brief)
         self.assertIn("question", brief)
         self.assertIn("Commit the fix", brief)
+        cur = subprocess.run(
+            ["git", "-C", str(self.repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(cur, "main")
 
     def test_start_roots_the_session_in_the_app_repo_with_the_model(self):
         r = self.start()
+        wt = runner.worktree_path("Clock")
         session = self.fake.state.sessions[r.session_id]
-        self.assertEqual(session["directory"], str(self.repo_path))
+        self.assertEqual(session["directory"], str(wt))
         self.assertEqual(session["model"], MODEL)
         self.assertEqual(session["create_permissions"],
                          repair.REPAIR_PERMISSIONS)

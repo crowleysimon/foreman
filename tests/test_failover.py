@@ -19,9 +19,9 @@ import summaries
 from sweepbridge import Task, load_queue, save_queue
 
 
-def _init_git_repo(repo_dir: Path) -> None:
+def _init_git_repo(repo_dir: Path, branch: str = "main") -> None:
     repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "foreman/work"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-b", branch], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@t"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "T"], check=True, capture_output=True)
     (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
@@ -88,7 +88,7 @@ def test_dispatch_async_free_failover_resets_to_queued_and_restores_worktree(tmp
     monkeypatch.setattr(batch_mod, "BATCH_DIR", tmp_path / "batches")
     monkeypatch.setattr(model_pool, "STATE_PATH", tmp_path / "mp.json")
     repo_dir = tmp_path / "App"
-    _init_git_repo(repo_dir)
+    _init_git_repo(repo_dir, branch="foreman/work")
     # Simulate partial edit made by agent before free-limit hit
     (repo_dir / "dirty.txt").write_text("half done\n", encoding="utf-8")
 
@@ -118,35 +118,38 @@ def test_dispatch_async_free_failover_resets_to_queued_and_restores_worktree(tmp
 
 
 def test_dispatch_sync_failover_leaves_queued_when_free_only_exhausted(tmp_path, monkeypatch):
+    import runner
     monkeypatch.setattr(batch_mod, "BATCH_DIR", tmp_path / "batches")
     monkeypatch.setattr(model_pool, "STATE_PATH", tmp_path / "mp.json")
     monkeypatch.setattr(sweep_state, "QUEUE_DIR", tmp_path / "queues")
     repo_dir = tmp_path / "App"
-    _init_git_repo(repo_dir)
+    _init_git_repo(repo_dir, branch="main")
+    try:
+        save_queue("App", [Task(
+            id="App:t1", repo="App", rule_id="sweep", finding_id="f1",
+            severity="S3", summary="Small fix", evidence=(),
+            status="pending", attempts=0,
+        )])
+        b = batch_mod.new_batch("App", ["App:t1"], "2026-12-03T00:00:00Z", origin="autopilot")
+        batch_mod.save(b)
 
-    save_queue("App", [Task(
-        id="App:t1", repo="App", rule_id="sweep", finding_id="f1",
-        severity="S3", summary="Small fix", evidence=(),
-        status="pending", attempts=0,
-    )])
-    b = batch_mod.new_batch("App", ["App:t1"], "2026-12-03T00:00:00Z", origin="autopilot")
-    batch_mod.save(b)
-
-    m1 = registry.parse_model("opencode/dead-1")
-    m2 = registry.parse_model("opencode/dead-2")
-    client = _AsyncFailClient(create_errors={
-        "opencode/dead-1": opencode_client.ServiceError(400, "provider.no-route: Model unavailable"),
-        "opencode/dead-2": opencode_client.ServiceError(400, "Upstream request failed: Model is unavailable."),
-    })
-    out = dispatch.start_entry(
-        b.id, "App:t1", client, repo_dir,
-        model=m1, model_tier="free", free_pool=(m1, m2), paid_fallback=None,
-    )
-    fresh = out.entries[0]
-    assert fresh.status == "queued"
-    assert fresh.session_id == ""
-    assert "waiting" in fresh.note.lower()
-    assert load_queue("App")[0].attempts == 0
+        m1 = registry.parse_model("opencode/dead-1")
+        m2 = registry.parse_model("opencode/dead-2")
+        client = _AsyncFailClient(create_errors={
+            "opencode/dead-1": opencode_client.ServiceError(400, "provider.no-route: Model unavailable"),
+            "opencode/dead-2": opencode_client.ServiceError(400, "Upstream request failed: Model is unavailable."),
+        })
+        out = dispatch.start_entry(
+            b.id, "App:t1", client, repo_dir,
+            model=m1, model_tier="free", free_pool=(m1, m2), paid_fallback=None,
+        )
+        fresh = out.entries[0]
+        assert fresh.status == "queued"
+        assert fresh.session_id == ""
+        assert "waiting" in fresh.note.lower()
+        assert load_queue("App")[0].attempts == 0
+    finally:
+        runner.cleanup_worktree("App", repo_dir)
 
 
 def test_critique_async_free_failover_resets_to_queued_and_restarts_in_place(tmp_path, monkeypatch):
@@ -274,7 +277,7 @@ def test_dispatch_reconcile_restores_worktree_on_async_free_failover(tmp_path, m
     monkeypatch.setattr(batch_mod, "BATCH_DIR", tmp_path / "batches")
     monkeypatch.setattr(model_pool, "STATE_PATH", tmp_path / "mp.json")
     repo_dir = tmp_path / "App"
-    _init_git_repo(repo_dir)
+    _init_git_repo(repo_dir, branch="foreman/work")
     (repo_dir / "partial.txt").write_text("leftover\n", encoding="utf-8")
 
     b = batch_mod.new_batch("App", ["App:t1"], "2026-12-03T00:00:00Z", origin="autopilot")
@@ -297,28 +300,32 @@ def test_dispatch_reconcile_restores_worktree_on_async_free_failover(tmp_path, m
 
 
 def test_dispatch_start_entry_persists_tried_free_on_sync_failover(tmp_path, monkeypatch):
+    import runner
     monkeypatch.setattr(batch_mod, "BATCH_DIR", tmp_path / "batches")
     monkeypatch.setattr(model_pool, "STATE_PATH", tmp_path / "mp.json")
     monkeypatch.setattr(sweep_state, "QUEUE_DIR", tmp_path / "queues")
     repo_dir = tmp_path / "App"
-    _init_git_repo(repo_dir)
-    save_queue("App", [Task(
-        id="App:t1", repo="App", rule_id="sweep", finding_id="f1",
-        severity="S3", summary="Small fix", evidence=(),
-        status="pending", attempts=0,
-    )])
-    b = batch_mod.new_batch("App", ["App:t1"], "2026-12-03T00:00:00Z", origin="autopilot")
-    batch_mod.save(b)
+    _init_git_repo(repo_dir, branch="main")
+    try:
+        save_queue("App", [Task(
+            id="App:t1", repo="App", rule_id="sweep", finding_id="f1",
+            severity="S3", summary="Small fix", evidence=(),
+            status="pending", attempts=0,
+        )])
+        b = batch_mod.new_batch("App", ["App:t1"], "2026-12-03T00:00:00Z", origin="autopilot")
+        batch_mod.save(b)
 
-    m1 = registry.parse_model("opencode/ctx-small")
-    m2 = registry.parse_model("opencode/good-free")
-    client = _AsyncFailClient(create_errors={
-        "opencode/ctx-small": opencode_client.ServiceError(400, "context length exceeded"),
-    })
-    out = dispatch.start_entry(
-        b.id, "App:t1", client, repo_dir,
-        model=m1, model_tier="free", free_pool=(m1, m2), paid_fallback=None,
-    )
-    fresh = out.entries[0]
-    assert fresh.status == "running"
-    assert "opencode/ctx-small" in fresh.tried_free
+        m1 = registry.parse_model("opencode/ctx-small")
+        m2 = registry.parse_model("opencode/good-free")
+        client = _AsyncFailClient(create_errors={
+            "opencode/ctx-small": opencode_client.ServiceError(400, "context length exceeded"),
+        })
+        out = dispatch.start_entry(
+            b.id, "App:t1", client, repo_dir,
+            model=m1, model_tier="free", free_pool=(m1, m2), paid_fallback=None,
+        )
+        fresh = out.entries[0]
+        assert fresh.status == "running"
+        assert "opencode/ctx-small" in fresh.tried_free
+    finally:
+        runner.cleanup_worktree("App", repo_dir)

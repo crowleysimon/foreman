@@ -14,7 +14,7 @@ from pathlib import Path
 
 import appstate
 from opencode_client import ServiceError, ServiceUnavailable, idle_state
-from runner import repo_scope
+from runner import ensure_worktree, repo_scope
 import usage
 
 REPAIR_DIR: Path = appstate.data_path("repairs")
@@ -254,15 +254,17 @@ Rules, all binding:
 
 def start(repo: str, app_path: Path, record, client, model,
           permissions) -> Repair:
+    wt = ensure_worktree(repo, Path(app_path),
+                         base_branch=getattr(record, "base", "") or "")
     r = Repair(id=new_id(repo), repo=repo, session_id="", status="running",
                note="", question=None, started=_stamp(), landing=record.id,
                lineage_id=getattr(record, "lineage_id", ""))
-    sid = client.create_session(Path(app_path), f"foreman: repair {repo}",
+    sid = client.create_session(wt, f"foreman: repair {repo}",
                                 model=model, permissions=permissions)
     r = replace(r, session_id=sid)
     save(r)
     try:
-        client.prompt(sid, repair_brief(repo, Path(app_path), record))
+        client.prompt(sid, repair_brief(repo, wt, record))
     except (ServiceError, ServiceUnavailable) as exc:
         return replace_and_save(r, status="failed",
                                 note=f"prompt failed: {exc}"[:300])
