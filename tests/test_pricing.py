@@ -10,11 +10,14 @@ table. The holiday lists are the State Council's published rest days.
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
+import appstate
 import pricing
 
 UTC = timezone.utc
@@ -162,6 +165,142 @@ class PeakStateTest(unittest.TestCase):
         finally:
             pricing.HOLIDAY_RANGES_BY_YEAR.clear()
             pricing.HOLIDAY_RANGES_BY_YEAR.update(orig)
+
+    def test_holidays_path_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "holidays.json"
+            path.write_text(json.dumps({
+                "2027": [["2027-01-01", "2027-01-03"]],
+            }), encoding="utf-8")
+            old_path = pricing.HOLIDAYS_PATH
+            try:
+                pricing.HOLIDAYS_PATH = path
+                self.assertTrue(pricing.holiday_calendar_known(utc(2027, 1, 1, 2, 0)))
+                self.assertFalse(pricing.is_peak(utc(2027, 1, 1, 2, 0)))
+                state, until = pricing.state_at(utc(2027, 1, 1, 2, 0))
+                self.assertEqual(state, "working")
+                self.assertEqual(until, utc(2027, 1, 4, 1, 0))
+                blk = pricing.block(utc(2027, 1, 1, 2, 0))
+                self.assertNotIn("warning", blk)
+                self.assertNotIn("holiday_calendar_known", blk)
+            finally:
+                pricing.HOLIDAYS_PATH = old_path
+
+    def test_foreman_holidays_path_env_override_and_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "env_holidays.json"
+            env_path.write_text(json.dumps({
+                "2028": [["2028-01-03", "2028-01-03"]],
+            }), encoding="utf-8")
+            mod_path = Path(tmp) / "mod_holidays.json"
+            mod_path.write_text(json.dumps({
+                "2028": [["2028-01-04", "2028-01-04"]],
+            }), encoding="utf-8")
+            old_path = pricing.HOLIDAYS_PATH
+            try:
+                pricing.HOLIDAYS_PATH = None
+                with mock.patch.dict(os.environ, {"FOREMAN_HOLIDAYS_PATH": str(env_path)}):
+                    self.assertTrue(pricing.holiday_calendar_known(utc(2028, 1, 3, 2, 0)))
+                    self.assertFalse(pricing.is_peak(utc(2028, 1, 3, 2, 0)))
+                    self.assertNotIn("warning", pricing.block(utc(2028, 1, 3, 2, 0)))
+
+                    pricing.HOLIDAYS_PATH = mod_path
+                    self.assertTrue(pricing.is_peak(utc(2028, 1, 3, 2, 0)))
+                    self.assertFalse(pricing.is_peak(utc(2028, 1, 4, 2, 0)))
+            finally:
+                pricing.HOLIDAYS_PATH = old_path
+
+    def test_malformed_holiday_overrides_do_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad_holidays.json"
+            path.write_text(json.dumps({
+                "not_a_year": [["2027-01-01", "2027-01-01"]],
+                "2027": [
+                    ["not-a-date", "2027-01-03"],
+                    ["2027-02-30", "2027-03-01"],
+                    ["2027-01-05", "2027-01-01"],
+                    [None, "2027-01-02"],
+                    ["2027-01-01"],
+                    "2027-01-02",
+                    ["2027-01-04", "2027-01-04"],
+                ],
+                "2028": [["invalid", "date"], ["2028-05-05", "2028-05-01"]],
+                "2029": "2029-01-01",
+            }), encoding="utf-8")
+            old_path = pricing.HOLIDAYS_PATH
+            try:
+                pricing.HOLIDAYS_PATH = path
+                # Valid pair in 2027 still applies without crashing on invalid siblings
+                self.assertFalse(pricing.is_peak(utc(2027, 1, 4, 2, 0)))
+                self.assertEqual(pricing.block(utc(2027, 1, 4, 2, 0))["state"], "working")
+
+                # Invalid-only 2028 and non-list 2029 do not crash is_peak/block
+                self.assertTrue(pricing.is_peak(utc(2028, 1, 3, 2, 0)))
+                blk_2028 = pricing.block(utc(2028, 1, 3, 2, 0))
+                self.assertEqual(blk_2028["state"], "overtime")
+                self.assertFalse(blk_2028.get("holiday_calendar_known", True))
+
+                self.assertTrue(pricing.is_peak(utc(2029, 1, 1, 2, 0)))
+                self.assertEqual(pricing.block(utc(2029, 1, 1, 2, 0))["state"], "overtime")
+
+                # Corrupt JSON file falls back cleanly
+                path.write_text("{corrupt", encoding="utf-8")
+                self.assertFalse(pricing.is_peak(utc(2026, 10, 6, 1, 30)))
+                self.assertEqual(pricing.block(utc(2026, 10, 6, 1, 30))["state"], "working")
+            finally:
+                pricing.HOLIDAYS_PATH = old_path
+
+    def test_scan_and_state_at_read_holiday_config_at_most_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "holidays.json"
+            path.write_text(json.dumps({
+                "2027": [["2027-01-01", "2027-01-03"]],
+            }), encoding="utf-8")
+            old_path = pricing.HOLIDAYS_PATH
+            try:
+                pricing.HOLIDAYS_PATH = path
+                with pricing._CACHE_LOCK:
+                    pricing._CACHE.clear()
+
+                with (
+                    mock.patch.object(
+                        pricing, "_configured_holiday_ranges",
+                        wraps=pricing._configured_holiday_ranges,
+                    ) as spy_ranges,
+                    mock.patch.object(
+                        appstate, "read_json", wraps=appstate.read_json,
+                    ) as spy_read,
+                    mock.patch.object(
+                        pricing, "_expand", wraps=pricing._expand,
+                    ) as spy_expand,
+                ):
+                    state, until = pricing.state_at(utc(2026, 2, 16, 1, 30))
+                    self.assertEqual(state, "working")
+                    self.assertEqual(until, utc(2026, 2, 24, 1, 0))
+                    self.assertLessEqual(spy_ranges.call_count, 1)
+                    self.assertLessEqual(spy_read.call_count, 1)
+                    self.assertLessEqual(spy_expand.call_count, 1)
+
+                with (
+                    mock.patch.object(
+                        pricing, "_configured_holiday_ranges",
+                        wraps=pricing._configured_holiday_ranges,
+                    ) as spy_ranges,
+                    mock.patch.object(
+                        appstate, "read_json", wraps=appstate.read_json,
+                    ) as spy_read,
+                    mock.patch.object(
+                        pricing, "_expand", wraps=pricing._expand,
+                    ) as spy_expand,
+                ):
+                    state, until = pricing._scan(utc(2026, 2, 16, 1, 30))
+                    self.assertEqual(state, "working")
+                    self.assertEqual(until, utc(2026, 2, 24, 1, 0))
+                    self.assertLessEqual(spy_ranges.call_count, 1)
+                    self.assertLessEqual(spy_read.call_count, 1)
+                    self.assertLessEqual(spy_expand.call_count, 1)
+            finally:
+                pricing.HOLIDAYS_PATH = old_path
 
 
 class ReferencePricesTest(unittest.TestCase):

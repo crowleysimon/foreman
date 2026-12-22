@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -80,6 +81,29 @@ def _holidays_file_path() -> Path | None:
     return Path(env).expanduser() if env else None
 
 
+def _valid_holiday_pairs(year: int, ranges: list) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    for pair in ranges:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            _log.warning("pricing: ignoring malformed holiday pair for %d: %r", year, pair)
+            continue
+        start, end = pair
+        if not (isinstance(start, str) and isinstance(end, str)):
+            _log.warning("pricing: ignoring non-string holiday pair for %d: %r", year, pair)
+            continue
+        try:
+            start_day = date.fromisoformat(start)
+            end_day = date.fromisoformat(end)
+        except ValueError:
+            _log.warning("pricing: ignoring invalid ISO holiday pair for %d: %r", year, pair)
+            continue
+        if start_day > end_day:
+            _log.warning("pricing: ignoring inverted holiday pair for %d: %r", year, pair)
+            continue
+        pairs.append((start, end))
+    return tuple(pairs)
+
+
 def _configured_holiday_ranges() -> dict[int, tuple[tuple[str, str], ...]]:
     table = dict(HOLIDAY_RANGES_BY_YEAR)
     path = _holidays_file_path()
@@ -90,17 +114,16 @@ def _configured_holiday_ranges() -> dict[int, tuple[tuple[str, str], ...]]:
             raw = None
         if isinstance(raw, dict):
             for k, ranges in raw.items():
+                if isinstance(k, bool):
+                    continue
                 try:
                     yr = int(k)
                 except (TypeError, ValueError):
                     continue
                 if isinstance(ranges, list):
-                    pairs = tuple(
-                        (str(pair[0]), str(pair[1]))
-                        for pair in ranges
-                        if isinstance(pair, (list, tuple)) and len(pair) == 2
-                    )
-                    table[yr] = pairs
+                    pairs = _valid_holiday_pairs(yr, ranges)
+                    if pairs or not ranges:
+                        table[yr] = pairs
     return table
 
 
@@ -117,23 +140,48 @@ def holiday_calendar_known(when: datetime | date | None = None) -> bool:
     return _beijing_year(when) in _configured_holiday_ranges()
 
 
+def _warn_unknown_year(year: int) -> None:
+    with _WARN_LOCK:
+        if year not in _WARNED_UNKNOWN_YEARS:
+            _WARNED_UNKNOWN_YEARS.add(year)
+            _log.warning(
+                "pricing: no Chinese public holiday calendar configured for %d; "
+                "weekday holidays will be treated as peak",
+                year,
+            )
+
+
+def _make_holiday_resolver(
+    table: dict[int, tuple[tuple[str, str], ...]],
+) -> Callable[[int], frozenset[date]]:
+    """Build a per-call year -> frozenset[date] resolver expanding each year at most once."""
+    expanded: dict[int, frozenset[date]] = {}
+
+    def resolve(year: int) -> frozenset[date]:
+        cached = expanded.get(year)
+        if cached is not None:
+            return cached
+        ranges = table.get(year)
+        if ranges is None:
+            _warn_unknown_year(year)
+            days: frozenset[date] = frozenset()
+        else:
+            days = _expand(ranges)
+        expanded[year] = days
+        return days
+
+    return resolve
+
+
 def _holidays_for_year(year: int) -> frozenset[date]:
-    table = _configured_holiday_ranges()
-    ranges = table.get(year)
-    if ranges is None:
-        with _WARN_LOCK:
-            if year not in _WARNED_UNKNOWN_YEARS:
-                _WARNED_UNKNOWN_YEARS.add(year)
-                _log.warning(
-                    "pricing: no Chinese public holiday calendar configured for %d; "
-                    "weekday holidays will be treated as peak",
-                    year,
-                )
-        return frozenset()
-    return _expand(ranges)
+    return _make_holiday_resolver(_configured_holiday_ranges())(year)
 
 
-def is_peak(when: datetime) -> bool:
+def is_peak(
+    when: datetime,
+    *,
+    holidays: Callable[[int], frozenset[date]] | None = None,
+) -> bool:
     """True while peak (full-price) rates apply."""
     utc = when.astimezone(UTC)
     minutes = utc.hour * 60 + utc.minute
@@ -143,18 +191,20 @@ def is_peak(when: datetime) -> bool:
     # weekday always equal the UTC ones (both are 09:00-18:00 over there),
     # so the workday test reads the Beijing calendar either way.
     beijing = utc.astimezone(BEIJING)
-    return beijing.weekday() < 5 and beijing.date() not in _holidays_for_year(beijing.year)
+    holiday_fn = holidays or _holidays_for_year
+    return beijing.weekday() < 5 and beijing.date() not in holiday_fn(beijing.year)
 
 
 def state_at(when: datetime) -> tuple[str, datetime]:
     """("working" | "overtime", the UTC minute the state next flips)."""
     minute = when.astimezone(UTC).replace(second=0, microsecond=0)
-    cache_key = (minute, tuple(sorted(_configured_holiday_ranges().items())))
+    table = _configured_holiday_ranges()
+    cache_key = (minute, tuple(sorted(table.items())))
     with _CACHE_LOCK:
         hit = _CACHE.get(cache_key)
     if hit is not None:
         return hit
-    computed = _scan(minute)
+    computed = _scan(minute, holidays=_make_holiday_resolver(table))
     with _CACHE_LOCK:
         hit = _CACHE.get(cache_key)
         if hit is None:
@@ -164,12 +214,17 @@ def state_at(when: datetime) -> tuple[str, datetime]:
         return hit
 
 
-def _scan(minute: datetime) -> tuple[str, datetime]:
-    state = is_peak(minute)
+def _scan(
+    minute: datetime,
+    *,
+    holidays: Callable[[int], frozenset[date]] | None = None,
+) -> tuple[str, datetime]:
+    holiday_fn = holidays or _make_holiday_resolver(_configured_holiday_ranges())
+    state = is_peak(minute, holidays=holiday_fn)
     t = minute
     for _ in range(60 * 24 * 40):   # 40 days: longer than any holiday block
         t += timedelta(minutes=1)   # plus weekend can stretch the gap
-        if is_peak(t) != state:
+        if is_peak(t, holidays=holiday_fn) != state:
             return ("overtime" if state else "working", t)
     raise ValueError("no state flip within 40 days")
 
