@@ -9665,3 +9665,203 @@ class QuotaAndFailoverServerTest(AutopilotServerAndStaticTest):
             self.assertTrue(loaded.error)
         finally:
             summaries.SUMMARIES_DIR = orig_sum_dir
+
+
+class AppContextDecouplingTest(unittest.TestCase):
+    """Isolated ForemanHTTPServer(..., ctx=custom_ctx) wiring tests."""
+
+    def setUp(self):
+        import shutil
+        import fieldnotes
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+        def _swap(mod, attr, val):
+            orig = getattr(mod, attr)
+            setattr(mod, attr, val)
+            self.addCleanup(setattr, mod, attr, orig)
+
+        self.default_runs = self.tmp / "default_runs"
+        self.default_runs.mkdir()
+        _swap(appstate, "RUNS_DIR", self.default_runs)
+        _swap(appstate, "DECISIONS_DIR", self.tmp / "decisions")
+        _swap(batch_mod, "BATCH_DIR", self.tmp / "batches")
+        _swap(sweep_state, "QUEUE_DIR", self.tmp / "queues")
+        _swap(registry, "CONFIG_PATH", self.tmp / "foreman.json")
+        _swap(landing, "LANDINGS_DIR", self.tmp / "landings")
+        _swap(landing, "REVERTS_DIR", self.tmp / "reverts")
+        _swap(summaries, "SUMMARIES_DIR", self.tmp / "summaries")
+        _swap(summaries, "ANNOTATIONS_PATH", self.tmp / "annotations.json")
+        _swap(fieldnotes, "FIELD_NOTES_DIR", self.tmp / "field_notes")
+        registry.CONFIG_PATH.write_text('{"apps": {}}', encoding="utf-8")
+
+    def _start_server(self, ctx, orch=None):
+        import http.client
+
+        httpd = server.ForemanHTTPServer(
+            ("127.0.0.1", 0),
+            server.ForemanRequestHandler,
+            ctx=ctx,
+            orch=orch,
+        )
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        def _stop():
+            httpd.shutdown()
+            httpd.server_close()
+            t.join(timeout=2)
+
+        self.addCleanup(_stop)
+
+        def request(method, path, body=None, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+            finally:
+                conn.close()
+
+        return request
+
+    def test_runs_routes_use_custom_ctx_runs_dir(self):
+        import appcontext
+
+        custom_runs = self.tmp / "custom_runs"
+        harness.build_sample(custom_runs / "run-isolated")
+        custom_ctx = appcontext.AppContext(runs_dir_fn=lambda: custom_runs)
+        req = self._start_server(custom_ctx)
+
+        s, _h, body = req("GET", "/api/runs/run-isolated")
+        self.assertEqual(s, 200, body)
+        detail = json.loads(body)
+        self.assertEqual(detail["meta"]["app"], "podcasts")
+        self.assertEqual(len(detail["items"]), 3)
+
+        s, headers, shot_body = req("GET", "/api/runs/run-isolated/shots/0001-home.png")
+        self.assertEqual(s, 200, shot_body)
+        self.assertEqual(headers["content-type"], "image/png")
+
+        s, _h, dec_body = req(
+            "POST",
+            "/api/runs/run-isolated/decisions",
+            body=json.dumps({"shot_id": "run-isolated:0001", "kind": "clean", "note": ""}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(s, 200, dec_body)
+        self.assertEqual(json.loads(dec_body), {"ok": True, "kind": "clean"})
+
+    def test_post_repo_summary_passes_custom_ctx_and_orch_to_background_thread(self):
+        from unittest.mock import patch
+        import appcontext
+        import orchestrator
+
+        repo = a_repo(self.tmp)
+        custom_reg = registry.Registry(
+            apps={"R": registry.App(name="R", path=repo)},
+            model={"providerID": "deepseek", "id": "deepseek-v4-pro"},
+            free_pool_mode="manual",
+            free_pool=(),
+        )
+        custom_client = object()
+        default_client = object()
+        custom_ctx = appcontext.AppContext(
+            registry_fn=lambda: custom_reg,
+            app_root_fn=lambda _r: repo,
+            ensure_service_fn=lambda: True,
+            safe_client_fn=lambda: custom_client,
+            client_fn=lambda: custom_client,
+            now_fn=lambda: "2026-12-22T00:00:00Z",
+        )
+        custom_orch = orchestrator.Orchestrator(custom_ctx)
+        req = self._start_server(custom_ctx, orch=custom_orch)
+
+        quota_orches = []
+
+        def spy_paid(reg, cli):
+            quota_orches.append((custom_orch, cli))
+            return True
+
+        done = threading.Event()
+        seen = {}
+
+        def fake_call_opencode(sys_p, usr_p, model, cli):
+            seen["cli"] = cli
+            done.set()
+            return '{"what": "w", "check": ["c"]}'
+
+        with patch.object(server, "safe_client", return_value=default_client), \
+                patch.object(custom_orch, "paid_quota_allowed", side_effect=spy_paid), \
+                patch.object(summaries, "call_opencode", side_effect=fake_call_opencode):
+            s, _h, body = req("POST", "/api/repos/R/summary", b"{}",
+                              {"Content-Type": "application/json"})
+            self.assertEqual(s, 202, body)
+            self.assertTrue(done.wait(timeout=5), "summary background thread did not invoke opencode")
+            deadline = time.monotonic() + 5
+            loaded = None
+            while time.monotonic() < deadline:
+                s_get, _h, gbody = req("GET", "/api/repos/R/summary")
+                if s_get == 200:
+                    loaded = json.loads(gbody)
+                    if loaded["status"] != "generating":
+                        break
+                time.sleep(0.01)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["status"], "ready")
+        self.assertIs(seen.get("cli"), custom_client)
+        self.assertEqual(len(quota_orches), 1)
+        self.assertIs(quota_orches[0][1], custom_client)
+
+    def test_post_repo_land_passes_custom_ctx_and_orch_and_releases_custom_landing_claim(self):
+        from unittest.mock import patch
+        import appcontext
+        import orchestrator
+        import runner
+
+        repo = a_repo(self.tmp)
+        self.addCleanup(runner.cleanup_worktree, "R", repo)
+        custom_reg = registry.Registry(apps={"R": registry.App(name="R", path=repo)})
+        prove_calls = []
+
+        def spy_prove(cmd, path):
+            prove_calls.append((cmd, path))
+            return green(cmd, path)
+
+        custom_ctx = appcontext.AppContext(
+            registry_fn=lambda: custom_reg,
+            app_root_fn=lambda _r: repo,
+            prove_run_fn=spy_prove,
+        )
+        custom_orch = orchestrator.Orchestrator(custom_ctx)
+        self.addCleanup(custom_ctx.landing.discard, "R")
+        self.addCleanup(server.DEFAULT_CONTEXT.landing.discard, "R")
+        req = self._start_server(custom_ctx, orch=custom_orch)
+
+        dec_calls = []
+        orig_decs = custom_orch.decisions_for_commits
+
+        def spy_decs(r, commits, lineage):
+            dec_calls.append(r)
+            return orig_decs(r, commits, lineage)
+
+        with patch.object(custom_orch, "decisions_for_commits", side_effect=spy_decs):
+            s, _h, body = req("POST", "/api/repos/R/land", b"{}",
+                              {"Content-Type": "application/json"})
+            self.assertEqual(s, 202, body)
+            lid = json.loads(body)["landing"]
+            got = None
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                got = landing.load(lid)
+                if got.status != "running" and "R" not in custom_ctx.landing:
+                    break
+                time.sleep(0.02)
+        self.assertIsNotNone(got)
+        self.assertEqual(got.status, "passed", got.note)
+        self.assertNotIn("R", custom_ctx.landing)
+        self.assertNotIn("R", server.DEFAULT_CONTEXT.landing)
+        self.assertEqual(len(prove_calls), 2)
+        self.assertEqual(dec_calls, ["R"])

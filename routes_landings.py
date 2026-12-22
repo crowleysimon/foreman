@@ -450,7 +450,7 @@ def _post_repo_summary(req, ctx: AppContext, match):
         summaries.save(generating)
         threading.Thread(
             target=srv._summary_bg,
-            args=(repo, text, shas, subjects, tasks, provenance),
+            args=(repo, text, shas, subjects, tasks, provenance, ctx, req.orch),
             daemon=True,
         ).start()
     return req._json(202, dataclasses.asdict(generating))
@@ -552,7 +552,9 @@ def _post_repo_land(req, ctx: AppContext, match):
         record = landing.new_record(repo, base, from_branch, landing.ref_sha(p, base), commits)
         ctx.landing.add(repo)
     try:
-        threading.Thread(target=srv._land_bg, args=(record,), daemon=True).start()
+        threading.Thread(
+            target=srv._land_bg, args=(record, ctx, req.orch), daemon=True
+        ).start()
     except Exception as exc:  # noqa: BLE001
         with ctx.dispatch_lock:
             ctx.landing.discard(repo)

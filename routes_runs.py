@@ -5,7 +5,6 @@ import re
 import subprocess
 from urllib.parse import parse_qs, unquote, urlparse
 
-import appstate
 import batch as batch_mod
 import dispatch
 from appcontext import AppContext, dispatch_route, safe_child_path
@@ -44,11 +43,11 @@ def _get_runs(req, ctx: AppContext):
     return req._json(200, out)
 
 
-def _get_shot(req, _ctx: AppContext, match):
+def _get_shot(req, ctx: AppContext, match):
     rid, name = match.groups()
     if not _SAFE.match(rid) or not _SAFE.match(name):
         return req._send(400, b"bad path", "text/plain")
-    p = safe_child_path(appstate.RUNS_DIR, rid, "shots", name)
+    p = safe_child_path(ctx.runs_dir(), rid, "shots", name)
     if p is None:
         return req._send(400, b"bad path", "text/plain")
     if not p.is_file():
@@ -59,7 +58,7 @@ def _get_shot(req, _ctx: AppContext, match):
 def _get_run(req, ctx: AppContext, match):
     srv = _srv()
     rid = match.group(1)
-    root = safe_child_path(appstate.RUNS_DIR, rid)
+    root = safe_child_path(ctx.runs_dir(), rid)
     if root is None:
         return req._send(400, b"bad path", "text/plain")
     if not root.is_dir():
@@ -284,7 +283,7 @@ def _post_abort(req, ctx: AppContext, match):
 def _post_decision(req, ctx: AppContext, match):
     srv = _srv()
     rid = match.group(1)
-    root = safe_child_path(appstate.RUNS_DIR, rid)
+    root = safe_child_path(ctx.runs_dir(), rid)
     if root is None:
         return req._send(400, b"bad path", "text/plain")
     if not root.is_dir():
