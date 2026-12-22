@@ -942,6 +942,51 @@ class AutoLandAndUndoTest(unittest.TestCase):
         self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
                          landing.WORK_BRANCH)
 
+    def test_autoland_does_not_reset_when_checkout_to_work_branch_fails(self):
+        for idx, (rc, stderr) in enumerate(((1, "ref locked"), (0, ""))):
+            with self.subTest(rc=rc):
+                repo = a_repo(self.dir / f"branch_co_fail_{idx}")
+                main_pre = git(repo, "rev-parse", "main").strip()
+                work_pre = git(repo, "rev-parse", landing.WORK_BRANCH).strip()
+                self.assertNotEqual(main_pre, work_pre)
+                real_run = subprocess.run
+                destructive_calls = []
+
+                def rogue_switch_and_dirty(**kw):
+                    git(repo, "checkout", "-q", "main")
+                    (repo / "Rogue.kt").write_text("unverified\n")
+                    return self._pass_review(**kw)
+
+                def fake_run(args, **kwargs):
+                    if isinstance(args, list) and "checkout" in args and "-f" in args and landing.WORK_BRANCH in args:
+                        return subprocess.CompletedProcess(args, rc, stdout="", stderr=stderr)
+                    if isinstance(args, list) and (
+                        ("reset" in args and "--hard" in args)
+                        or ("clean" in args and "-fd" in args)
+                    ):
+                        destructive_calls.append(args)
+                    return real_run(args, **kwargs)
+
+                with patch.object(landing.subprocess, "run", side_effect=fake_run):
+                    tampered = landing.autoland(
+                        "R", repo, green, release_pkg="com.crowleysimon.r",
+                        client=None, model=None,
+                        emu_runner=self._pass_emu,
+                        review_runner=rogue_switch_and_dirty,
+                        clean_fn=lambda p, pkg: None,
+                    )
+
+                self.assertEqual(tampered.status, "failed")
+                self.assertEqual(tampered.tier, "review")
+                self.assertIn(landing.WORK_BRANCH, tampered.note)
+                self.assertIn("checkout", tampered.note.lower())
+                self.assertEqual(destructive_calls, [])
+                self.assertEqual(git(repo, "rev-parse", "main").strip(), main_pre,
+                                 "main must not be reset to work_tip when checkout fails")
+                self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+                self.assertTrue((repo / "Rogue.kt").exists(),
+                                "untracked file must not be cleaned when checkout fails")
+
     def test_git_subprocess_calls_pass_timeout(self):
         repo = a_repo(self.dir / "timeout_check")
         real_run = subprocess.run

@@ -879,8 +879,25 @@ def autoland(
             post_walk_tip = ref_sha(path, WORK_BRANCH, short=True)
             if post_walk_branch != WORK_BRANCH or post_walk_dirty or post_walk_tip != work_tip:
                 if post_walk_branch != WORK_BRANCH:
-                    subprocess.run(["git", "-C", str(path), "checkout", "-f", WORK_BRANCH],
-                                   capture_output=True, timeout=GIT_TIMEOUT_S)
+                    co = subprocess.run(
+                        ["git", "-C", str(path), "checkout", "-f", WORK_BRANCH],
+                        capture_output=True, text=True, timeout=GIT_TIMEOUT_S,
+                    )
+                    if co.returncode != 0:
+                        detail = (co.stderr or co.stdout or "").strip()
+                        suffix = f": {detail}" if detail else ""
+                        return fail_or_exhaust(
+                            f"read-only verification mutated work tree; checkout back to {WORK_BRANCH} failed{suffix}",
+                            tier="review", gate=gate, bundle=emu_out.bundle,
+                            review_id=rev_out.review_id,
+                        )
+                restored_branch = current_branch(path)
+                if restored_branch != WORK_BRANCH:
+                    return fail_or_exhaust(
+                        f"read-only verification mutated work tree; checkout back to {WORK_BRANCH} failed (still on {restored_branch or 'unknown'})",
+                        tier="review", gate=gate, bundle=emu_out.bundle,
+                        review_id=rev_out.review_id,
+                    )
                 subprocess.run(["git", "-C", str(path), "reset", "--hard", work_tip],
                                capture_output=True, timeout=GIT_TIMEOUT_S)
                 subprocess.run(["git", "-C", str(path), "clean", "-fd"],
