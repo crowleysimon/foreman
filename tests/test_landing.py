@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import landing
 from landing import Refusal
@@ -74,6 +75,46 @@ class PendingTest(unittest.TestCase):
         git(repo, "checkout", "-q", "main")
         git(repo, "branch", "-D", landing.WORK_BRANCH)
         self.assertEqual(landing.pending_commits(repo), [])
+
+    def test_has_branch_reads_packed_and_loose_refs_without_git(self):
+        repo = a_repo(self.dir)
+        git(repo, "pack-refs", "--all")
+        with patch.object(landing.subprocess, "run",
+                          side_effect=AssertionError("git must not run")):
+            self.assertTrue(landing._has_branch(repo, landing.WORK_BRANCH))
+            self.assertTrue(landing._has_branch(repo, "main"))
+            self.assertFalse(landing._has_branch(repo, "missing"))
+
+    def test_has_branch_falls_back_to_git_for_a_gitfile_worktree(self):
+        repo = a_repo(self.dir)
+        real_git = self.dir / "actual-git-dir"
+        (repo / ".git").rename(real_git)
+        (repo / ".git").write_text(f"gitdir: {real_git}\n")
+        self.assertTrue(landing._has_branch(repo, landing.WORK_BRANCH))
+
+    def test_current_branch_reads_head_without_git(self):
+        repo = a_repo(self.dir)
+        with patch.object(landing.subprocess, "run",
+                          side_effect=AssertionError("git must not run")):
+            self.assertEqual(landing.current_branch(repo), landing.WORK_BRANCH)
+        git(repo, "checkout", "-q", "main")
+        with patch.object(landing.subprocess, "run",
+                          side_effect=AssertionError("git must not run")):
+            self.assertEqual(landing.current_branch(repo), "main")
+        git(repo, "checkout", "-q", "--detach")
+        with patch.object(landing.subprocess, "run",
+                          side_effect=AssertionError("git must not run")):
+            self.assertEqual(landing.current_branch(repo), "HEAD")
+
+    def test_active_pending_commits_reuses_precomputed_commits(self):
+        commits = [{"sha": "abc1234", "subject": "fix", "when": ""}]
+        with patch.object(landing, "REVERTS_DIR", self.dir / "reverts"), \
+                patch.object(landing, "pending_commits",
+                             side_effect=AssertionError("git must not run")):
+            self.assertEqual(
+                landing.active_pending_commits("R", self.dir / "R", commits),
+                commits,
+            )
 
     def test_status_for_never_raises(self):
         repo = a_repo(self.dir)
@@ -164,6 +205,17 @@ class LandTest(unittest.TestCase):
         self.assertIn("clean", str(ctx.exception).lower())
         self.assertEqual((repo / "X.kt").read_text(), "uncommitted\n")
 
+    def test_preconditions_reports_missing_work_branch_without_running_git(self):
+        repo = a_repo(self.dir)
+        git(repo, "checkout", "-q", "main")
+        git(repo, "branch", "-D", landing.WORK_BRANCH)
+        (repo / "leftover.txt").write_text("dirty\n")
+        with patch.object(landing.subprocess, "run",
+                          side_effect=AssertionError("git must not run")):
+            with self.assertRaises(Refusal) as ctx:
+                landing.preconditions("R", repo)
+        self.assertIn(landing.WORK_BRANCH, str(ctx.exception))
+
     def test_nothing_pending_is_refused(self):
         repo = a_repo(self.dir)
         git(repo, "checkout", "-q", "main")
@@ -177,6 +229,21 @@ class LandTest(unittest.TestCase):
         out = landing.land("R", repo, green)
         self.assertEqual(landing.load(out.id), out)
         self.assertEqual(landing.latest_for("R").id, out.id)
+
+    def test_latest_by_repo_is_newest_per_repo_and_skips_corrupt(self):
+        def save(lid, repo, status):
+            landing.save(landing.Landing(
+                id=lid, repo=repo, base="main", from_branch="foreman/work",
+                pre="a", post="", commits=(), status=status, note="",
+                gate=None, started="2026-01-01T00:00:00Z", finished="",
+            ))
+        save("R-20260101T000000000000Z", "R", "passed")
+        save("R-20260102T000000000000Z", "R", "failed")
+        save("S-20260101T000000000000Z", "S", "passed")
+        (landing.LANDINGS_DIR / "R-bad.json").write_text("{not json")
+        got = landing.latest_by_repo()
+        self.assertEqual(got["R"].id, "R-20260102T000000000000Z")
+        self.assertEqual(got["S"].id, "S-20260101T000000000000Z")
 
     def _write_record(self, lid: str, **over) -> Path:
         raw = {

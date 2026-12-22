@@ -74,6 +74,34 @@ def _git(path: Path, *args: str, check: bool = True) -> str:
 
 
 def _has_branch(path: Path, name: str) -> bool:
+    """Whether refs/heads/<name> exists, reading refs directly when safe.
+
+    A normal repository keeps branch refs as files under refs/heads or lines
+    in packed-refs. Reading those avoids a git process per branch lookup,
+    which dominated the idle autoland scan; unusual layouts (gitfile
+    worktrees, reftable, unreadable refs) fall back to git rev-parse.
+    """
+    path = Path(path)
+    git_dir = path / ".git"
+    try:
+        if (git_dir.is_dir() and not (git_dir / "reftable").exists()
+                and not (git_dir / "commondir").exists()):
+            if (git_dir / "refs" / "heads" / name).is_file():
+                return True
+            packed = git_dir / "packed-refs"
+            want = f"refs/heads/{name}"
+            if packed.is_file():
+                with packed.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        stripped = line.strip()
+                        if not stripped or stripped[0] in "#^":
+                            continue
+                        parts = stripped.split()
+                        if len(parts) == 2 and parts[1] == want:
+                            return True
+            return False
+    except OSError:
+        pass
     return subprocess.run(["git", "-C", str(path), "rev-parse", "--verify",
                            "--quiet", f"refs/heads/{name}"],
                           capture_output=True).returncode == 0
@@ -87,6 +115,21 @@ def base_branch(path: Path) -> str:
 
 
 def current_branch(path: Path) -> str:
+    """The checked-out branch ("HEAD" when detached), reading .git/HEAD directly."""
+    path = Path(path)
+    git_dir = path / ".git"
+    try:
+        if (git_dir.is_dir() and not (git_dir / "reftable").exists()
+                and not (git_dir / "commondir").exists()):
+            head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+            if head.startswith("ref: refs/heads/"):
+                branch = head[len("ref: refs/heads/"):]
+                if branch:
+                    return branch
+            elif len(head) == 40 and all(c in "0123456789abcdefABCDEF" for c in head):
+                return "HEAD"
+    except OSError:
+        pass
     return _git(path, "rev-parse", "--abbrev-ref", "HEAD").strip()
 
 
@@ -111,10 +154,23 @@ def pending_commits(path: Path) -> list[dict]:
     return commits
 
 
-def active_pending_commits(repo: str, path: Path) -> list[dict]:
+def _hidden_shas(repo: str) -> set[str]:
+    hidden: set[str] = set()
+    for r in _repo_reverts(repo):
+        if r.status == "reverted" and r.sha:
+            hidden.add(r.sha)
+        if r.revert_sha:
+            hidden.add(r.revert_sha)
+    return hidden
+
+
+def active_pending_commits(repo: str, path: Path,
+                           commits: Sequence[dict] | None = None) -> list[dict]:
     """Commits on `base..foreman/work` excluding discarded shas and their reverts."""
-    hidden = reverted_shas(repo) | reverted_revert_shas(repo)
-    return [c for c in pending_commits(path) if c["sha"] not in hidden]
+    if commits is None:
+        commits = pending_commits(path)
+    hidden = _hidden_shas(repo)
+    return [c for c in commits if c["sha"] not in hidden]
 
 
 def lineage_for(commits: Sequence[dict]) -> str:
@@ -307,6 +363,18 @@ def latest_for(repo: str) -> Landing | None:
     return None
 
 
+def latest_by_repo() -> dict[str, Landing]:
+    """Newest landing per repo, loading each record at most once."""
+    out: dict[str, Landing] = {}
+    for lid in list_landings():
+        try:
+            l = load(lid)
+        except (ValueError, OSError):
+            continue
+        out.setdefault(l.repo, l)
+    return out
+
+
 def finish(l: Landing, status: str, note: str, post: str = "",
            gate=None, **extra) -> Landing:
     gate_dict = (
@@ -456,7 +524,7 @@ def discard_branch(
             raise Refusal(f"{repo}: no {WORK_BRANCH} branch")
         base = base_branch(path)
         all_commits = pending_commits(path)
-        active_shas = tuple(c["sha"] for c in active_pending_commits(repo, path))
+        active_shas = tuple(c["sha"] for c in active_pending_commits(repo, path, all_commits))
         pre = ref_sha(path, base)
         _git(path, "checkout", "-q", base)
         _git(path, "branch", "-D", WORK_BRANCH)
@@ -476,12 +544,14 @@ def preconditions(repo: str, path: Path) -> tuple[str, str, list[dict]]:
     path = Path(path)
     if not (path / ".git").exists():
         raise Refusal(f"{path} is not a git repository")
+    # Check the branch first: most apps have no work branch, and the pure
+    # ref read above answers this without spawning git status for each repo.
+    if not _has_branch(path, WORK_BRANCH):
+        raise Refusal(f"{repo}: no {WORK_BRANCH} branch")
     dirty = _git(path, "status", "--porcelain").strip()
     if dirty:
         raise Refusal(f"{repo}: working tree is not clean "
                       f"({len(dirty.splitlines())} change(s))")
-    if not _has_branch(path, WORK_BRANCH):
-        raise Refusal(f"{repo}: no {WORK_BRANCH} branch")
     base = base_branch(path)
     commits = pending_commits(path)
     if not commits:
@@ -495,7 +565,7 @@ def land(repo: str, path: Path, run, record: Landing | None = None,
         path = Path(path)
         srun = _locked_run(run)
         base, from_branch, commits = preconditions(repo, path)
-        active = active_pending_commits(repo, path)
+        active = active_pending_commits(repo, path, commits)
         lineage = lineage_for(active or commits)
         pre = ref_sha(path, base)
         work_tip = ref_sha(path, WORK_BRANCH, short=True)
@@ -619,7 +689,7 @@ def autoland(
         path = Path(path)
         srun = _locked_run(run)
         base, from_branch, all_commits = preconditions(repo, path)
-        active = active_pending_commits(repo, path)
+        active = active_pending_commits(repo, path, all_commits)
         if not active:
             raise Refusal(f"{repo}: no active pending commits on {WORK_BRANCH}")
         pre = ref_sha(path, base)

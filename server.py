@@ -12,7 +12,7 @@ import queue
 import re
 import time
 import traceback
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _StdThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -44,7 +44,7 @@ import model_pool
 import quota
 import summaries
 import usage
-from bundle import RunBundle, read_bundle, shot_id
+from bundle import RunBundle, read_bundle, read_bundle_meta, shot_id
 from decisions import DecisionStore, make_decision
 from device import DeviceError, Refusal as DeviceRefusal
 from diff import diff_bundles
@@ -929,23 +929,59 @@ def _land_bg(record) -> None:
         _LANDING.discard(record.repo)
 
 
+def _newest_valid_bundle(app: str, candidates, runs_dir: Path):
+    for _, rid in sorted(candidates, reverse=True):
+        try:
+            b = read_bundle(runs_dir / rid)
+        except (ValueError, OSError):
+            continue
+        if b.meta.app == app:
+            return rid, b
+    return None
+
+
 def _latest_bundle(repo: str):
     """The newest bundle for an app, by (started, run id); None when none.
 
     Same ordering rule as _previous_bundle: lexicographic run names would pick
     a successor as predecessor in a family that numbers runs `run-11`.
+    Only meta.json is parsed for selection; matching candidates are fully
+    validated newest-first so a corrupt newer run still falls back to the
+    next valid one, exactly as a full scan did.
     """
-    best = None
+    runs_dir = _runs_dir()
+    candidates = []
     for rid in _run_ids():
         try:
-            b = read_bundle(_runs_dir() / rid)
-        except ValueError:
+            meta = read_bundle_meta(runs_dir / rid)
+        except (ValueError, OSError):
             continue
-        if b.meta.app != repo:
+        if meta.app == repo:
+            candidates.append((meta.started, rid))
+    return _newest_valid_bundle(repo, candidates, runs_dir)
+
+
+def _latest_bundles() -> dict[str, tuple[str, RunBundle]]:
+    """Newest valid bundle per app in one metadata scan."""
+    runs_dir = _runs_dir()
+    by_app: dict[str, list[tuple[str, str]]] = {}
+    for rid in _run_ids():
+        try:
+            meta = read_bundle_meta(runs_dir / rid)
+        except (ValueError, OSError):
             continue
-        if best is None or (b.meta.started, rid) > (best[1].meta.started, best[0]):
-            best = (rid, b)
-    return best
+        by_app.setdefault(meta.app, []).append((meta.started, rid))
+    out: dict[str, tuple[str, RunBundle]] = {}
+    for app, candidates in by_app.items():
+        found = _newest_valid_bundle(app, candidates, runs_dir)
+        if found is not None:
+            out[app] = found
+    return out
+
+
+# Autopilot can reuse one scan for all apps when this is the real function;
+# monkeypatched `_latest_bundle` callables simply do not carry the attribute.
+_latest_bundle.all_bundles = _latest_bundles
 
 
 def _proposal_store_repo(proposal_id: str) -> str:
@@ -1347,6 +1383,22 @@ def _next_question(session_id: str):
     except (opencode_client.ServiceUnavailable, opencode_client.ServiceError,
             OSError, ValueError):
         return None
+
+
+class ForemanHTTPServer(_StdThreadingHTTPServer):
+    """Threaded HTTP server that ignores client-disconnect errors."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError,
+                            ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
+# `serve()` looks this name up at call time (tests replace it with a fake
+# server); default it to the disconnect-tolerant subclass.
+ThreadingHTTPServer = ForemanHTTPServer
 
 
 class ForemanRequestHandler(BaseHTTPRequestHandler):

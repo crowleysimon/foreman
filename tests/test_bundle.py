@@ -348,6 +348,30 @@ class IndistinguishableSourcesTest(unittest.TestCase):
         self.assertNotEqual(a.meta.source, b.meta.source)
 
 
+class MetaOnlyReadTest(unittest.TestCase):
+    """Latest-bundle selection needs only meta.json, not every screenshot."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "run-001"
+
+    def test_read_bundle_meta_matches_full_read_without_other_artifacts(self):
+        harness.build_sample(self.root, app="podcasts")
+        expected = read_bundle(self.root).meta
+        (self.root / "shots").rename(self.root / "moved-shots")
+        (self.root / "route-map.json").unlink()
+        (self.root / "logcat.txt").unlink()
+        self.assertEqual(bundle.read_bundle_meta(self.root), expected)
+
+    def test_read_bundle_meta_rejects_missing_and_invalid_meta(self):
+        with self.assertRaises(BundleError) as ctx:
+            bundle.read_bundle_meta(self.root)
+        self.assertIn("meta.json", str(ctx.exception))
+        harness.build_sample(self.root, schema=2)
+        with self.assertRaises(BundleError) as ctx:
+            bundle.read_bundle_meta(self.root)
+        self.assertIn("schema", str(ctx.exception))
+
+
 class ContractTest(unittest.TestCase):
     def test_the_key_route_semantic_is_recorded_in_the_contract(self):
         """Two producers write keys.ndjson's `route` with different

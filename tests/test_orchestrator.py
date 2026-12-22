@@ -133,5 +133,68 @@ class OrchestratorTest(unittest.TestCase):
         self.assertNotIn("Clock", orchestrator._busy_repos())
 
 
+class LatestBundleSelectionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self._runs = appstate.RUNS_DIR
+        appstate.RUNS_DIR = self.tmp / "runs"
+        appstate.RUNS_DIR.mkdir()
+
+    def tearDown(self):
+        appstate.RUNS_DIR = self._runs
+
+    def _write(self, rid, app, started, **over):
+        return harness.write_bundle_at(
+            appstate.RUNS_DIR / rid, app=app, started=started, **over
+        )
+
+    def test_orders_by_started_then_id_and_skips_corrupt_newer_bundles(self):
+        self._write("run-older", "Clock", "2026-01-01T00:00:00Z")
+        self._write("run-a", "Clock", "2026-02-01T00:00:00Z")
+        self._write("run-b", "Clock", "2026-02-01T00:00:00Z")
+        self._write("run-other", "Notes", "2026-05-01T00:00:00Z")
+        corrupt = self._write("run-zzz", "Clock", "2026-06-01T00:00:00Z")
+        (corrupt / "shots" / "0001-home.png").unlink()
+        rid, bnd = server._latest_bundle("Clock")
+        self.assertEqual(rid, "run-b")
+        self.assertEqual(bnd.meta.app, "Clock")
+
+    def test_fully_reads_only_matching_meta_candidates(self):
+        self._write("run-clock", "Clock", "2026-02-01T00:00:00Z")
+        self._write("run-notes", "Notes", "2026-03-01T00:00:00Z")
+        corrupt = self._write("run-clock-bad", "Clock", "2026-04-01T00:00:00Z")
+        (corrupt / "logcat.txt").unlink()
+        orig = server.read_bundle
+        seen = []
+
+        def spy(path):
+            seen.append(Path(path).name)
+            return orig(path)
+
+        with patch.object(server, "read_bundle", new=spy):
+            rid, _ = server._latest_bundle("Clock")
+        self.assertEqual(rid, "run-clock")
+        self.assertEqual(seen, ["run-clock-bad", "run-clock"])
+
+
+class HttpServerErrorHandlingTest(unittest.TestCase):
+    def test_foreman_http_server_silences_client_disconnect_errors(self):
+        import contextlib
+        import io
+        httpd = server.ForemanHTTPServer(("127.0.0.1", 0),
+                                         server.ForemanRequestHandler)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                for exc in (BrokenPipeError(), ConnectionResetError()):
+                    try:
+                        raise exc
+                    except OSError:
+                        httpd.handle_error(None, ("127.0.0.1", 1))
+            self.assertEqual(buf.getvalue(), "")
+        finally:
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -101,6 +101,18 @@ def latest_for(repo: str) -> Repair | None:
     return None
 
 
+def latest_by_repo() -> dict[str, Repair]:
+    """Newest repair per repo, loading each record at most once."""
+    out: dict[str, Repair] = {}
+    for rid in reversed(list_repairs()):
+        try:
+            r = load(rid)
+        except (ValueError, OSError):
+            continue
+        out.setdefault(r.repo, r)
+    return out
+
+
 def replace_and_save(r: Repair, **fields) -> Repair:
     out = replace(r, **fields)
     save(out)

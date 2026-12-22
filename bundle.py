@@ -127,7 +127,14 @@ def _read_json_strict(path: Path, want: type | None = None):
         raise BundleError(str(exc)) from exc
 
 
-def read_bundle(root: Path) -> RunBundle:
+def read_bundle_meta(root: Path) -> BundleMeta:
+    """Read and validate only `meta.json`.
+
+    Bundle selection (newest run for an app) needs just the app and start
+    time. Parsing the whole bundle for every run on every poll made that scan
+    dominate the server's idle CPU; this keeps the same validation while
+    leaving screenshots, routes, keys and logcat untouched.
+    """
     root = Path(root)
     meta_path = root / "meta.json"
     raw = _read_json_strict(meta_path, want=dict)
@@ -160,7 +167,7 @@ def read_bundle(root: Path) -> RunBundle:
         if not isinstance(m, str):
             raise BundleError(f"{meta_path}: 'modes' entries must be strings")
         modes_val = modes_val + (str(m),)
-    meta = BundleMeta(
+    return BundleMeta(
         app=str(raw["app"]),
         build_sha=str(raw["build_sha"]),
         device=str(raw["device"]),
@@ -170,6 +177,11 @@ def read_bundle(root: Path) -> RunBundle:
         schema=schema_val,
         modes=modes_val,
     )
+
+
+def read_bundle(root: Path) -> RunBundle:
+    root = Path(root)
+    meta = read_bundle_meta(root)
 
     routes_raw = _read_json_strict(root / "route-map.json", want=dict)
     if routes_raw is None or "routes" not in routes_raw:

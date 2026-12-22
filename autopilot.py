@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 import shutil
 import subprocess
 import threading
@@ -176,11 +177,54 @@ def disk_free_gb(path: Path | None = None) -> float:
     return round(shutil.disk_usage(str(target)).free / (1024 ** 3), 2)
 
 
+def _pure_head_sha(path: Path) -> str:
+    """Full HEAD commit sha from normal loose/packed refs, or '' if unsure."""
+    git_dir = Path(path) / ".git"
+    try:
+        if (not git_dir.is_dir()
+                or (git_dir / "reftable").exists()
+                or (git_dir / "commondir").exists()):
+            return ""
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            ref = head[5:].strip()
+            ref_file = git_dir / ref
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8").strip()
+            else:
+                sha = ""
+                packed = git_dir / "packed-refs"
+                if packed.is_file():
+                    with packed.open("r", encoding="utf-8") as fh:
+                        for line in fh:
+                            stripped = line.strip()
+                            if not stripped or stripped[0] in "#^":
+                                continue
+                            parts = stripped.split()
+                            if len(parts) == 2 and parts[1] == ref:
+                                sha = parts[0]
+                                break
+        else:
+            sha = head
+    except OSError:
+        return ""
+    if re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return sha.lower()
+    return ""
+
+
 def _repo_head_sha(path: Path) -> str:
-    """Short HEAD sha for a git repo, or '' if unavailable."""
+    """Short HEAD sha for a git repo, or '' if unavailable.
+
+    Normal repos answer from HEAD/refs without spawning git; unusual layouts
+    (gitfile worktrees, reftable) fall back to `git rev-parse --short HEAD`.
+    """
     p = Path(path)
     if not (p / ".git").exists():
         return ""
+    full = _pure_head_sha(p)
+    if full:
+        return full[:7]
     try:
         out = subprocess.run(
             ["git", "-C", str(p), "rev-parse", "--short", "HEAD"],
@@ -444,13 +488,20 @@ def pick_hunt_candidate(
             failed_by_sha.setdefault((p.app, p.build_sha), []).append(p)
 
     stale: list[tuple[str, str]] = []
+    failed_repos = {app for app, _sha in failed_by_sha}
     for repo in reg.names():
         entry = reg.apps.get(repo)
         if entry is None or not entry.package or repo in busy:
             continue
         if not Path(entry.path).is_dir():
             continue
-        head_sha = _repo_head_sha(entry.path)
+        # HEAD is only consulted when it can change the answer: either a
+        # previous hunt stamped a sha to compare against, or a failed probe
+        # exists for this repo. Skipping the fork otherwise saves one git
+        # process per idle app on every autopilot tick.
+        head_sha = ""
+        if last_hunt_sha.get(repo) or repo in failed_repos:
+            head_sha = _repo_head_sha(entry.path)
         if head_sha and last_hunt_sha.get(repo) == head_sha:
             continue
         sha_fails = failed_by_sha.get((repo, head_sha), []) if head_sha else []
@@ -482,11 +533,13 @@ def pick_critique_candidate(
     busy: set[str],
     state: dict,
     *,
-    latest_bundle_fn: Callable[[str], tuple[str, object] | None],
+    latest_bundle_fn: Callable[[str], tuple[str, object] | None] | None = None,
+    critiques: list | None = None,
+    latest_bundles: dict[str, tuple[str, object]] | None = None,
 ):
     """Pick an idle app whose latest run bundle has not yet completed a critique."""
     last_crit = state.get("last_critiqued_bundle") or {}
-    all_crits = critique.load_all()[0]
+    all_crits = critique.load_all()[0] if critiques is None else critiques
     active_or_done: set[tuple[str, str]] = set()
     failed_counts: dict[tuple[str, str], int] = {}
     for c in all_crits:
@@ -501,7 +554,12 @@ def pick_critique_candidate(
         entry = reg.apps.get(repo)
         if entry is None or not entry.package or repo in busy:
             continue
-        latest = latest_bundle_fn(repo)
+        if latest_bundles is not None:
+            latest = latest_bundles.get(repo)
+        elif latest_bundle_fn is not None:
+            latest = latest_bundle_fn(repo)
+        else:
+            latest = None
         if latest is None:
             continue
         rid, bundle = latest

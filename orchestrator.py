@@ -128,6 +128,14 @@ def _active_critique(repo: str) -> bool:
                for c in _critiques_or_warn())
 
 
+def _active_critique_repos() -> set[str]:
+    fn = _h("_active_critique_repos", None)
+    if fn is not None and fn is not _active_critique_repos:
+        return fn()
+    return {c.repo for c in _critiques_or_warn()
+            if c.status in ("running", "parked")}
+
+
 def _is_waiting_autopilot_batch(b) -> bool:
     if getattr(b, "origin", "") != "autopilot":
         return False
@@ -892,24 +900,28 @@ def _auto_land_tick(c) -> int:
 
     with _DISPATCH_LOCK:
         busy = _busy_repos()
+        active_critiques = _active_critique_repos()
+        probes_active = _probe_count() > 0
+        latest_landings = landing.latest_by_repo()
+        latest_repairs = repair.latest_by_repo()
         for repo in reg.names():
             entry = reg.apps.get(repo)
             if entry is None or not entry.package or not reg.auto_land_for(repo):
                 continue
-            if (repo in busy or _active_critique(repo)
-                    or _probe_count() > 0
+            if (repo in busy or repo in active_critiques
+                    or probes_active
                     or _INSTALL_JOB["id"]):
                 continue
             try:
-                base, from_branch, _ = landing.preconditions(repo, entry.path)
-                active = landing.active_pending_commits(repo, entry.path)
+                base, from_branch, commits = landing.preconditions(repo, entry.path)
+                active = landing.active_pending_commits(repo, entry.path, commits)
                 if not active:
                     continue
                 work_tip = landing.ref_sha(entry.path, landing.WORK_BRANCH, short=True)
             except (Refusal, OSError):
                 continue
 
-            latest = landing.latest_for(repo)
+            latest = latest_landings.get(repo)
             if latest is not None and latest.work_tip == work_tip:
                 if latest.status in ("running", "passed", "held", "exhausted",
                                      "infra_failed", "discarded"):
@@ -924,7 +936,7 @@ def _auto_land_tick(c) -> int:
                         )
                         done += 1
                         continue
-                    last_rep = repair.latest_for(repo)
+                    last_rep = latest_repairs.get(repo)
                     if last_rep is not None and last_rep.landing == latest.id:
                         if last_rep.status in ("running", "parked"):
                             continue
@@ -1166,13 +1178,17 @@ def _autopilot_tick(c) -> int:
     with _DISPATCH_LOCK:
         if _session_count() >= reg.max_concurrent:
             return done
+        critiques = _critiques_or_warn()
         busy = _busy_repos(include_waiting_autopilot=True) | {
-            cr.repo for cr in _critiques_or_warn() if cr.status in ("queued", "running", "parked")
+            cr.repo for cr in critiques if cr.status in ("queued", "running", "parked")
         }
 
     latest_bundle_fn = _h("_latest_bundle", lambda _r: None)
+    scan_all = getattr(latest_bundle_fn, "all_bundles", None)
+    latest_bundles = scan_all() if callable(scan_all) else None
     crit_cand = autopilot.pick_critique_candidate(
-        reg, busy, st, latest_bundle_fn=latest_bundle_fn
+        reg, busy, st, latest_bundle_fn=latest_bundle_fn,
+        critiques=critiques, latest_bundles=latest_bundles,
     )
     if crit_cand is not None:
         import opencode_client

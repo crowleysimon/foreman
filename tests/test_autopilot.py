@@ -187,6 +187,21 @@ class AutopilotTest(unittest.TestCase):
         )
         self.assertEqual(got, ("Clock", "run-new", fake_bundle))
 
+    def test_pick_critique_candidate_reuses_preloaded_critiques_and_bundles(self):
+        from unittest.mock import patch
+        reg = registry.load()
+        fake_bundle = object()
+        with patch.object(critique, "load_all",
+                          side_effect=AssertionError("critiques must be reused")):
+            got = autopilot.pick_critique_candidate(
+                reg, set(), {},
+                latest_bundle_fn=lambda r: (_ for _ in ()).throw(
+                    AssertionError("bundles must be preloaded")),
+                critiques=[],
+                latest_bundles={"Clock": ("run-new", fake_bundle)},
+            )
+        self.assertEqual(got, ("Clock", "run-new", fake_bundle))
+
     def test_hunt_skips_unchanged_head_sha(self):
         from unittest.mock import patch
         cfg = autopilot.AutopilotConfig(enabled=True, off_peak_only=False)
@@ -197,6 +212,47 @@ class AutopilotTest(unittest.TestCase):
             self.assertIsNone(autopilot.pick_hunt_candidate(reg, set(), st, cfg, now=now))
         with patch.object(autopilot, "_repo_head_sha", lambda p: "aaa111" if "Clock" in str(p) else "ccc333"):
             self.assertEqual(autopilot.pick_hunt_candidate(reg, set(), st, cfg, now=now), "Notes")
+
+    def test_pick_hunt_candidate_skips_head_probe_when_no_sha_tracking_applies(self):
+        from unittest.mock import patch
+        cfg = autopilot.AutopilotConfig(enabled=True, hunt_enabled=True,
+                                        hunt_interval_hours=24, off_peak_only=False)
+        reg = registry.load()
+        now = datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc)
+        with patch.object(autopilot, "_repo_head_sha",
+                          side_effect=AssertionError("unneeded git probe")):
+            picked = autopilot.pick_hunt_candidate(reg, set(), {}, cfg, now=now)
+        self.assertIn(picked, ("Clock", "Notes"))
+
+    def test_repo_head_sha_reads_loose_packed_and_detached_head_without_git(self):
+        import subprocess
+        from unittest.mock import patch
+        repo = self.tmp / "HeadRepo"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        (repo / "f.txt").write_text("one\n")
+        git("add", "f.txt")
+        git("commit", "-qm", "init")
+        expected = git("rev-parse", "--short", "HEAD")
+        with patch.object(autopilot.subprocess, "run",
+                          side_effect=AssertionError("git must not run")):
+            self.assertEqual(autopilot._repo_head_sha(repo), expected)
+        git("pack-refs", "--all")
+        with patch.object(autopilot.subprocess, "run",
+                          side_effect=AssertionError("git must not run")):
+            self.assertEqual(autopilot._repo_head_sha(repo), expected)
+        git("checkout", "-q", "--detach")
+        expected_detached = git("rev-parse", "--short", "HEAD")
+        with patch.object(autopilot.subprocess, "run",
+                          side_effect=AssertionError("git must not run")):
+            self.assertEqual(autopilot._repo_head_sha(repo), expected_detached)
 
     def test_pick_hunt_candidate_skips_missing_dir_and_retries_failed_probe_once_per_sha(self):
         from unittest.mock import patch

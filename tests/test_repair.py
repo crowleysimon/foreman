@@ -160,6 +160,7 @@ class RepairTest(unittest.TestCase):
         done = repair.replace_and_save(r, status="done", question=None)
         self.assertIsNone(repair.active_for("Clock"))
         self.assertEqual(repair.latest_for("Clock").id, done.id)
+        self.assertEqual(repair.latest_by_repo()["Clock"].id, done.id)
 
     def test_load_all_skips_a_corrupt_record_and_load_still_raises(self):
         r = self.start()
