@@ -14,6 +14,7 @@ queue, and production usage telemetry are never mutated.
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import hashlib
 import json
 import math
@@ -394,25 +395,46 @@ def prune_orphan_worktrees(repo_paths: Sequence[Path],
                 meta = appstate.read_json(result_file, None, want=dict)
             except (OSError, ValueError):
                 meta = None
-            if isinstance(meta, dict) and meta.get("keep_worktrees") is True:
+            if isinstance(meta, dict) and (
+                meta.get("keep_worktrees") is True
+                or meta.get("status") == "running"
+            ):
                 continue
-        work_root = run_dir / "worktrees"
-        if not work_root.is_dir():
-            continue
-        for wt in sorted(work_root.iterdir()):
-            if not wt.is_dir():
+        lock_file = run_dir / ".lock"
+        lock_fh = None
+        if lock_file.is_file():
+            try:
+                lock_fh = lock_file.open("rb")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if lock_fh is not None:
+                    lock_fh.close()
                 continue
-            src = _worktree_source_repo(wt)
-            if src is not None and (src / ".git").exists():
-                remove_worktree(src, wt)
-                seen_repos.add(src)
-            else:
-                shutil.rmtree(wt, ignore_errors=True)
-            removed += 1
         try:
-            work_root.rmdir()
-        except OSError:
-            pass
+            work_root = run_dir / "worktrees"
+            if not work_root.is_dir():
+                continue
+            for wt in sorted(work_root.iterdir()):
+                if not wt.is_dir():
+                    continue
+                src = _worktree_source_repo(wt)
+                if src is not None and (src / ".git").exists():
+                    remove_worktree(src, wt)
+                    seen_repos.add(src)
+                else:
+                    shutil.rmtree(wt, ignore_errors=True)
+                removed += 1
+            try:
+                work_root.rmdir()
+            except OSError:
+                pass
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                lock_fh.close()
     return removed
 
 
@@ -588,13 +610,6 @@ def _evaluate_plan_gate(task: Task, worktree: Path,
             ["git", "-C", str(worktree), "commit", "-qm",
              format_commit_message(task.repo, task.id, task.summary)],
             check=True, capture_output=True, timeout=GIT_TIMEOUT_S)
-        gate = run_gate(Path(worktree), run)
-    except Exception as exc:                               # noqa: BLE001
-        dispatch.restore_worktree(Path(worktree))
-        return {"status": "failed",
-                "note": f"{type(exc).__name__}: {exc}"[:300],
-                "feedback": "", "gate_ok": False}
-    if gate.passed:
         files_changed = _changed_files(worktree, base_sha)
         lint_ok, lint_note, lint_feedback = _check_tier2a(
             Path(worktree), base_sha, files_changed)
@@ -603,9 +618,16 @@ def _evaluate_plan_gate(task: Task, worktree: Path,
                 "status": "retry",
                 "note": lint_note,
                 "feedback": lint_feedback,
-                "gate_ok": True,
+                "gate_ok": False,
                 "files_changed": files_changed,
             }
+        gate = run_gate(Path(worktree), run)
+    except Exception as exc:                               # noqa: BLE001
+        dispatch.restore_worktree(Path(worktree))
+        return {"status": "failed",
+                "note": f"{type(exc).__name__}: {exc}"[:300],
+                "feedback": "", "gate_ok": False}
+    if gate.passed:
         return {"status": "done",
                 "note": "full-suite gate passed (no covering test)",
                 "feedback": "", "gate_ok": True,
@@ -615,6 +637,7 @@ def _evaluate_plan_gate(task: Task, worktree: Path,
         "note": f"gate: {gate.reason}"[:300],
         "feedback": dispatch.plan_feedback(gate=gate),
         "gate_ok": False,
+        "files_changed": files_changed,
     }
 
 
@@ -706,19 +729,20 @@ def run_trial(client, *, repo: str, task: Task, model_key: str,
                         _changed_files(Path(worktree), base_sha)
                         or tuple(getattr(proof, "files_changed", ()) or ()))
                     if verdict.ok:
-                        gate = run_gate(Path(worktree), run)
-                        gate_ok = gate.passed
-                        if gate.passed:
-                            lint_ok, lint_note, lint_feedback = _check_tier2a(
-                                Path(worktree), base_sha, files_changed,
-                                include_marker_hint=True)
-                            if lint_ok:
-                                status = "done"
-                                note = "proof and gate passed"
-                                break
+                        lint_ok, lint_note, lint_feedback = _check_tier2a(
+                            Path(worktree), base_sha, files_changed,
+                            include_marker_hint=True)
+                        if not lint_ok:
+                            gate_ok = False
                             feedback = lint_feedback
                             note = lint_note
                         else:
+                            gate = run_gate(Path(worktree), run)
+                            gate_ok = gate.passed
+                            if gate.passed:
+                                status = "done"
+                                note = "proof and gate passed"
+                                break
                             feedback = dispatch.build_feedback(proof, verdict, gate)
                             note = f"gate: {gate.reason}"[:300]
                     else:
@@ -1172,12 +1196,11 @@ def run_benchmark(*, model_values: Sequence[str],
     run = run or run_gradle
     ref_prices, _meta = pricing.reference_catalog()
     live_prices = pricing.live_prices(client)
-    prune_orphan_worktrees([rpath for _, rpath in resolved_cases], bench_dir=BENCH_DIR)
     run_id = "bench-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = Path(BENCH_DIR) / run_id
     work_root = run_dir / "worktrees"
     patch_root = run_dir / "patches"
-    work_root.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
     if out_path is None:
         out_path = run_dir / "result.json"
     else:
@@ -1188,102 +1211,121 @@ def run_benchmark(*, model_values: Sequence[str],
     case_no = 0
     total_spend = 0.0
     stop_reason = ""
-    for trial in range(1, int(trials) + 1):
-        if stop_reason:
-            break
-        for case, case_repo_path in resolved_cases:
-            if stop_reason:
-                break
-            for model_key, model_ref in model_refs:
-                if cost_cap > 0 and total_spend >= cost_cap:
-                    stop_reason = (
-                        f"spend ${_fmt_cost(total_spend).lstrip('$')} "
-                        f"reached max-cost cap ${_fmt_cost(cost_cap).lstrip('$')}"
-                    )
-                    if on_progress is not None:
-                        on_progress(f"stopped early: {stop_reason}")
-                    break
-                case_no += 1
-                slug = (
-                    f"{case_no:03d}-{_safe(case.id)[-30:]}-"
-                    f"{_safe(model_key)[-30:]}-t{trial}")
-                dest = work_root / slug
-                patch_file = patch_root / f"{slug}.patch"
-                make_worktree(case_repo_path, dest, case.base_sha)
-                try:
-                    result = run_trial(
-                        client, repo=case.repo, task=case.task,
-                        model_key=model_key, model_ref=model_ref,
-                        worktree=dest, run=run,
-                        ref_prices=ref_prices, live_prices=live_prices,
-                        run_id=run_id, trial=trial, base_sha=case.base_sha,
-                        patch_path=patch_file,
-                        brief_template=case.brief_template,
-                        case_id=case.id,
-                        max_attempts=int(max_attempts),
-                        poll_interval_s=poll_interval_s,
-                        turn_timeout_s=turn_timeout_s)
-                except Exception as exc:                   # noqa: BLE001
-                    price = pricing.rates_for(model_key, ref_prices, live_prices)
-                    rates = price["rates"] if isinstance(price, dict) else None
-                    result = TrialResult(
-                        run_id=run_id, model=model_key,
-                        plan=pricing.plan_for(model_key, rates),
-                        task_id=case.task.id,
-                        task_source=task_source(case.task),
-                        trial=trial, status="error", success=False,
-                        attempts=0,
-                        note=f"{type(exc).__name__}: {exc}"[:300],
-                        session_id="", agent_ms=0, total_ms=0,
-                        input_tokens=0, output_tokens=0, reasoning_tokens=0,
-                        cache_read_tokens=0, cache_write_tokens=0,
-                        recorded_cost_usd=0.0, estimated_cost_usd=None,
-                        rate_known=rates is not None, proof_ok=None,
-                        gate_ok=None, files_changed=(), quota_before={},
-                        quota_after={}, quota_delta={},
-                        repo=case.repo, base_sha=case.base_sha,
-                        case_id=case.id)
-                finally:
-                    if not keep_worktrees:
-                        remove_worktree(case_repo_path, dest)
-                results.append(result)
-                total_spend += _trial_spend_usd(result)
-                if result.status == "error" and model_pool.is_billing_error(result.note):
-                    stop_reason = f"provider billing error: {result.note[:140]}"
-                appstate.write_json(out_path, _build_report(
-                    run_id=run_id, repo=report_repo, repo_path=report_repo_path,
-                    base_ref=report_base_ref, base_sha=report_base_sha,
-                    started=started, finished="", status="running",
-                    trials=trials, cases=cases, model_refs=model_refs,
-                    results=results, weights=weights, rank_by=rank_by,
-                    keep_worktrees=keep_worktrees, out_path=out_path,
-                    max_attempts=int(max_attempts), max_cost_usd=cost_cap,
-                    stop_reason=stop_reason,
-                    suite_name=suite_name, suite_sha256=suite_sha256))
-                if on_progress is not None:
-                    on_progress(_progress_line(case_no, total_cases, result))
-                if stop_reason:
-                    if on_progress is not None:
-                        on_progress(f"stopped early: {stop_reason}")
-                    break
-    if not keep_worktrees:
+    lock_path = run_dir / ".lock"
+    with lock_path.open("a+b") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            work_root.rmdir()
-        except OSError:
-            pass
-    report = _build_report(
-        run_id=run_id, repo=report_repo, repo_path=report_repo_path,
-        base_ref=report_base_ref, base_sha=report_base_sha, started=started,
-        finished=store.utc_stamp(),
-        status="stopped" if stop_reason else "completed",
-        trials=trials, cases=cases,
-        model_refs=model_refs, results=results, weights=weights,
-        rank_by=rank_by, keep_worktrees=keep_worktrees, out_path=out_path,
-        max_attempts=int(max_attempts), max_cost_usd=cost_cap,
-        stop_reason=stop_reason,
-        suite_name=suite_name, suite_sha256=suite_sha256)
-    appstate.write_json(out_path, report)
-    return report
+            appstate.write_json(out_path, _build_report(
+                run_id=run_id, repo=report_repo, repo_path=report_repo_path,
+                base_ref=report_base_ref, base_sha=report_base_sha,
+                started=started, finished="", status="running",
+                trials=trials, cases=cases, model_refs=model_refs,
+                results=results, weights=weights, rank_by=rank_by,
+                keep_worktrees=keep_worktrees, out_path=out_path,
+                max_attempts=int(max_attempts), max_cost_usd=cost_cap,
+                stop_reason=stop_reason,
+                suite_name=suite_name, suite_sha256=suite_sha256))
+            prune_orphan_worktrees(
+                [rpath for _, rpath in resolved_cases], bench_dir=BENCH_DIR)
+            work_root.mkdir(parents=True, exist_ok=True)
+            for trial in range(1, int(trials) + 1):
+                if stop_reason:
+                    break
+                for case, case_repo_path in resolved_cases:
+                    if stop_reason:
+                        break
+                    for model_key, model_ref in model_refs:
+                        if cost_cap > 0 and total_spend >= cost_cap:
+                            stop_reason = (
+                                f"spend ${_fmt_cost(total_spend).lstrip('$')} "
+                                f"reached max-cost cap ${_fmt_cost(cost_cap).lstrip('$')}"
+                            )
+                            if on_progress is not None:
+                                on_progress(f"stopped early: {stop_reason}")
+                            break
+                        case_no += 1
+                        slug = (
+                            f"{case_no:03d}-{_safe(case.id)[-30:]}-"
+                            f"{_safe(model_key)[-30:]}-t{trial}")
+                        dest = work_root / slug
+                        patch_file = patch_root / f"{slug}.patch"
+                        make_worktree(case_repo_path, dest, case.base_sha)
+                        try:
+                            result = run_trial(
+                                client, repo=case.repo, task=case.task,
+                                model_key=model_key, model_ref=model_ref,
+                                worktree=dest, run=run,
+                                ref_prices=ref_prices, live_prices=live_prices,
+                                run_id=run_id, trial=trial, base_sha=case.base_sha,
+                                patch_path=patch_file,
+                                brief_template=case.brief_template,
+                                case_id=case.id,
+                                max_attempts=int(max_attempts),
+                                poll_interval_s=poll_interval_s,
+                                turn_timeout_s=turn_timeout_s)
+                        except Exception as exc:                   # noqa: BLE001
+                            price = pricing.rates_for(model_key, ref_prices, live_prices)
+                            rates = price["rates"] if isinstance(price, dict) else None
+                            result = TrialResult(
+                                run_id=run_id, model=model_key,
+                                plan=pricing.plan_for(model_key, rates),
+                                task_id=case.task.id,
+                                task_source=task_source(case.task),
+                                trial=trial, status="error", success=False,
+                                attempts=0,
+                                note=f"{type(exc).__name__}: {exc}"[:300],
+                                session_id="", agent_ms=0, total_ms=0,
+                                input_tokens=0, output_tokens=0, reasoning_tokens=0,
+                                cache_read_tokens=0, cache_write_tokens=0,
+                                recorded_cost_usd=0.0, estimated_cost_usd=None,
+                                rate_known=rates is not None, proof_ok=None,
+                                gate_ok=None, files_changed=(), quota_before={},
+                                quota_after={}, quota_delta={},
+                                repo=case.repo, base_sha=case.base_sha,
+                                case_id=case.id)
+                        finally:
+                            if not keep_worktrees:
+                                remove_worktree(case_repo_path, dest)
+                        results.append(result)
+                        total_spend += _trial_spend_usd(result)
+                        if result.status == "error" and model_pool.is_billing_error(result.note):
+                            stop_reason = f"provider billing error: {result.note[:140]}"
+                        appstate.write_json(out_path, _build_report(
+                            run_id=run_id, repo=report_repo, repo_path=report_repo_path,
+                            base_ref=report_base_ref, base_sha=report_base_sha,
+                            started=started, finished="", status="running",
+                            trials=trials, cases=cases, model_refs=model_refs,
+                            results=results, weights=weights, rank_by=rank_by,
+                            keep_worktrees=keep_worktrees, out_path=out_path,
+                            max_attempts=int(max_attempts), max_cost_usd=cost_cap,
+                            stop_reason=stop_reason,
+                            suite_name=suite_name, suite_sha256=suite_sha256))
+                        if on_progress is not None:
+                            on_progress(_progress_line(case_no, total_cases, result))
+                        if stop_reason:
+                            if on_progress is not None:
+                                on_progress(f"stopped early: {stop_reason}")
+                            break
+            if not keep_worktrees:
+                try:
+                    work_root.rmdir()
+                except OSError:
+                    pass
+            report = _build_report(
+                run_id=run_id, repo=report_repo, repo_path=report_repo_path,
+                base_ref=report_base_ref, base_sha=report_base_sha, started=started,
+                finished=store.utc_stamp(),
+                status="stopped" if stop_reason else "completed",
+                trials=trials, cases=cases,
+                model_refs=model_refs, results=results, weights=weights,
+                rank_by=rank_by, keep_worktrees=keep_worktrees, out_path=out_path,
+                max_attempts=int(max_attempts), max_cost_usd=cost_cap,
+                stop_reason=stop_reason,
+                suite_name=suite_name, suite_sha256=suite_sha256)
+            appstate.write_json(out_path, report)
+            return report
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _fmt_cost(value: float | None) -> str:

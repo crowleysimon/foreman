@@ -67,8 +67,8 @@ def poll_session(client, session_id: str) -> PollResult:
                 return PollResult(state="running")
             raise
         idle = idle_state(msgs)
-    except ServiceUnavailable:
-        return PollResult(state="paused")
+    except ServiceUnavailable as exc:
+        return PollResult(state="paused", error_text=str(exc))
     except ServiceError as exc:
         return PollResult(
             state="failed",
@@ -152,14 +152,16 @@ def wait_for_turn(
     sleep_s = max(0.001, float(poll_interval_s))
     grace_s = max(0.0, float(unavailable_grace_s or 0.0))
     suspended_since: float | None = None
+    last_unavailable = ""
 
     def _resume() -> None:
-        nonlocal deadline, suspended_since
+        nonlocal deadline, suspended_since, last_unavailable
         if suspended_since is None:
             return
         paused_for = max(0.0, time.monotonic() - suspended_since)
         deadline += paused_for
         suspended_since = None
+        last_unavailable = ""
         if on_resumed is not None:
             on_resumed(paused_for)
 
@@ -175,27 +177,28 @@ def wait_for_turn(
             )
         try:
             res = poll_session(client, sid)
-        except OSError as exc:
+        except (ServiceError, OSError) as exc:
             return TurnResult(
                 state="error",
                 note=f"service error: {exc}"[:300],
                 error_kind=model_pool.classify_error(str(exc)),
                 error_text=str(exc),
             )
-        except Exception as exc:  # noqa: BLE001
-            return TurnResult(
-                state="error",
-                note=f"{type(exc).__name__}: {exc}"[:300],
-                error_kind=model_pool.classify_error(str(exc)),
-                error_text=str(exc),
-            )
 
         if res.state == "paused":
+            if res.error_text:
+                last_unavailable = res.error_text
+            unavail_note = (
+                f"OpenCode service unavailable during turn: {last_unavailable}"
+                if last_unavailable
+                else "OpenCode service unavailable during turn"
+            )[:300]
             if grace_s <= 0.0:
                 return TurnResult(
                     state="service_unavailable",
-                    note="OpenCode service unavailable during turn",
+                    note=unavail_note,
                     error_kind="service_unavailable",
+                    error_text=last_unavailable,
                 )
             err_now = time.monotonic()
             if suspended_since is None:
@@ -206,8 +209,9 @@ def wait_for_turn(
             if elapsed_grace >= grace_s:
                 return TurnResult(
                     state="service_unavailable",
-                    note="OpenCode service unavailable during turn",
+                    note=unavail_note,
                     error_kind="service_unavailable",
+                    error_text=last_unavailable,
                 )
             time.sleep(min(sleep_s, max(0.0, grace_s - elapsed_grace)))
             continue
@@ -465,10 +469,11 @@ def run_blocking_session(
                 _interrupt_quietly(client, sid)
                 _clear_checkpoint(state_path)
                 _notify_finished(on_session_finished, sid, "service_unavailable")
+                detail = turn.error_text or turn.note
                 return BlockingResult(
                     ok=False, session_id=sid or last_sid,
                     error_kind="service_unavailable",
-                    error_note=f"service unavailable: {turn.note}"[:300],
+                    error_note=f"service unavailable: {detail}"[:300],
                     attempts=attempt,
                 )
             if turn.state == "error":

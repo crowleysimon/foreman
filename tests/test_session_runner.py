@@ -52,6 +52,15 @@ class SessionRunnerPollTest(unittest.TestCase):
         dead = Client(ServiceInfo(url="http://127.0.0.1:1", password="x"), timeout=0.5)
         res = session_runner.poll_session(dead, "ses_1")
         self.assertEqual(res.state, "paused")
+        self.assertTrue(res.error_text)
+
+        class DownClient:
+            def forms(self, s, ok404=False):
+                raise ServiceUnavailable("backend restarting")
+
+        res2 = session_runner.poll_session(DownClient(), "ses_1")
+        self.assertEqual(res2.state, "paused")
+        self.assertEqual(res2.error_text, "backend restarting")
 
     def test_poll_session_extracts_and_classifies_session_error(self):
         sid = self.client.create_session(Path("/tmp"), "t")
@@ -223,6 +232,28 @@ class SessionRunnerBlockingTest(unittest.TestCase):
             )
             self.assertFalse(res.ok)
             self.assertEqual(res.error_kind, "service_unavailable")
+            self.assertEqual(res.error_note, "service unavailable: persistent outage")
+        finally:
+            fake.stop()
+
+    def test_blocking_propagates_programming_errors(self):
+        from unittest.mock import patch
+        fake = FakeOpenCode()
+        url = fake.start()
+        try:
+            client = Client(ServiceInfo(url=url, password="test-pw"))
+            with patch.object(session_runner, "poll_session", side_effect=TypeError("bad arg")):
+                with self.assertRaises(TypeError):
+                    session_runner.run_blocking_session(
+                        client,
+                        directory=self.tmp,
+                        title="t",
+                        brief="hi",
+                        permissions=[],
+                        model=None,
+                        timeout_s=1.0,
+                        poll_interval_s=0.01,
+                    )
         finally:
             fake.stop()
 
@@ -301,6 +332,30 @@ class SessionRunnerWaitForTurnTest(unittest.TestCase):
             unavailable_grace_s=0.06,
         )
         self.assertEqual(res2.state, "service_unavailable")
+        self.assertEqual(res2.error_text, "down")
+        self.assertIn("down", res2.note)
+
+    def test_wait_for_turn_propagates_programming_errors(self):
+        from unittest.mock import patch
+        sid = self.client.create_session(self.tmp, "bug")
+        for exc in (TypeError("bad type"), RuntimeError("unexpected bug")):
+            with patch.object(session_runner, "poll_session", side_effect=exc):
+                with self.assertRaises(type(exc)):
+                    session_runner.wait_for_turn(
+                        self.client, sid, timeout_s=1.0, poll_interval_s=0.005,
+                    )
+
+    def test_wait_for_turn_returns_error_on_service_and_os_errors(self):
+        from unittest.mock import patch
+        sid = self.client.create_session(self.tmp, "ioerr")
+        for exc in (ServiceError(500, "boom"), OSError("socket reset")):
+            with patch.object(session_runner, "poll_session", side_effect=exc):
+                res = session_runner.wait_for_turn(
+                    self.client, sid, timeout_s=1.0, poll_interval_s=0.005,
+                )
+            self.assertEqual(res.state, "error")
+            self.assertIn("service error:", res.note)
+            self.assertEqual(res.error_text, str(exc))
 
     def test_wait_for_turn_interrupts_on_timeout(self):
         sid = self.client.create_session(self.tmp, "timeout")

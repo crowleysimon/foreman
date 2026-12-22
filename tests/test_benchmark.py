@@ -857,18 +857,20 @@ class BenchmarkIntegrationTest(BenchmarkTestBase):
             client.fake.turn(sid)
 
         client1 = ScriptedClient(self.real_client, self.fake, always_slop)
-        rep1 = benchmark.run_benchmark(
-            repo="R", repo_path=self.repo,
-            model_values=["deepseek/deepseek-v4.1-flash"],
-            task_ids=["t1"], trials=1, base_ref="HEAD",
-            client=client1, run=slop_run, max_attempts=1,
-            poll_interval_s=0.001, turn_timeout_s=5.0,
-        )
+        with patch.object(benchmark, "run_gate", wraps=benchmark.run_gate) as spy_gate1:
+            rep1 = benchmark.run_benchmark(
+                repo="R", repo_path=self.repo,
+                model_values=["deepseek/deepseek-v4.1-flash"],
+                task_ids=["t1"], trials=1, base_ref="HEAD",
+                client=client1, run=slop_run, max_attempts=1,
+                poll_interval_s=0.001, turn_timeout_s=5.0,
+            )
+        self.assertEqual(spy_gate1.call_count, 0)
         row1 = rep1["results"][0]
         self.assertEqual(row1["status"], "failed")
         self.assertFalse(row1["success"])
         self.assertTrue(row1["proof_ok"])
-        self.assertTrue(row1["gate_ok"])
+        self.assertFalse(row1["gate_ok"])
         self.assertIn("slop", row1["note"].lower())
         self.assertIn("swallowed-exception", row1["note"])
 
@@ -883,13 +885,15 @@ class BenchmarkIntegrationTest(BenchmarkTestBase):
             client.fake.turn(sid)
 
         client2 = ScriptedClient(self.real_client, self.fake, fix_on_retry)
-        rep2 = benchmark.run_benchmark(
-            repo="R", repo_path=self.repo,
-            model_values=["deepseek/deepseek-v4.1-flash"],
-            task_ids=["t1"], trials=1, base_ref="HEAD",
-            client=client2, run=slop_run, max_attempts=2,
-            poll_interval_s=0.001, turn_timeout_s=5.0,
-        )
+        with patch.object(benchmark, "run_gate", wraps=benchmark.run_gate) as spy_gate2:
+            rep2 = benchmark.run_benchmark(
+                repo="R", repo_path=self.repo,
+                model_values=["deepseek/deepseek-v4.1-flash"],
+                task_ids=["t1"], trials=1, base_ref="HEAD",
+                client=client2, run=slop_run, max_attempts=2,
+                poll_interval_s=0.001, turn_timeout_s=5.0,
+            )
+        self.assertEqual(spy_gate2.call_count, 1)
         row2 = rep2["results"][0]
         self.assertEqual(row2["status"], "done", row2["note"])
         self.assertTrue(row2["success"])
@@ -906,11 +910,13 @@ class BenchmarkIntegrationTest(BenchmarkTestBase):
             )
             client.fake.turn(sid)
 
-        report = self.run_bench(script, task_ids=("plan:p1",))
+        with patch.object(benchmark, "run_gate", wraps=benchmark.run_gate) as spy_gate:
+            report = self.run_bench(script, task_ids=("plan:p1",))
+        self.assertEqual(spy_gate.call_count, 0)
         row = report["results"][0]
         self.assertEqual(row["status"], "failed")
         self.assertFalse(row["success"])
-        self.assertTrue(row["gate_ok"])
+        self.assertFalse(row["gate_ok"])
         self.assertIn("slop", row["note"].lower())
         self.assertIn("swallowed-exception", row["note"])
 
@@ -1022,6 +1028,75 @@ class BenchmarkIntegrationTest(BenchmarkTestBase):
         self.assertNotIn("bench-corrupt", wt_list)
         self.assertNotIn("bench-old-deleted", wt_list)
         self.assertIn("bench-kept", wt_list)
+
+    def test_prune_orphan_worktrees_preserves_running_and_locked_concurrent_runs(self):
+        import fcntl
+        save_queue("R", [task("t1")])
+        sha = benchmark.resolve_base(self.repo, "HEAD")
+
+        running_run = benchmark.BENCH_DIR / "bench-live-status"
+        running_wt = running_run / "worktrees" / "001-live"
+        benchmark.make_worktree(self.repo, running_wt, sha)
+        (running_run / "result.json").write_text(
+            json.dumps({"id": "bench-live-status", "status": "running", "keep_worktrees": False}),
+            encoding="utf-8",
+        )
+
+        locked_run = benchmark.BENCH_DIR / "bench-live-lock"
+        locked_wt = locked_run / "worktrees" / "001-locked"
+        benchmark.make_worktree(self.repo, locked_wt, sha)
+        lock_file = locked_run / ".lock"
+        with lock_file.open("a+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                removed = benchmark.prune_orphan_worktrees([self.repo], bench_dir=benchmark.BENCH_DIR)
+                self.assertEqual(removed, 0)
+                self.assertTrue(running_wt.exists())
+                self.assertTrue(locked_wt.exists())
+
+                seen_at_prune: list[dict] = []
+                orig_prune = benchmark.prune_orphan_worktrees
+
+                def spy_prune(repo_paths, bench_dir=None):
+                    for run_dir in Path(bench_dir).iterdir():
+                        if run_dir.name in ("bench-live-status", "bench-live-lock"):
+                            continue
+                        rf = run_dir / "result.json"
+                        if rf.is_file():
+                            seen_at_prune.append(json.loads(rf.read_text(encoding="utf-8")))
+                    return orig_prune(repo_paths, bench_dir=bench_dir)
+
+                concurrent_state: dict[str, object] = {}
+
+                def script_checks_concurrent_prune(client, sid, n, text):
+                    d = client.dirs[sid]
+                    concurrent_removed = orig_prune(
+                        [self.repo], bench_dir=benchmark.BENCH_DIR)
+                    concurrent_state["removed"] = concurrent_removed
+                    concurrent_state["wt_exists"] = d.exists()
+                    (d / "X.kt").write_text("two\n", encoding="utf-8")
+                    (d / ".foreman-test").write_text("com.example.Test\n", encoding="utf-8")
+                    client.fake.turn(sid)
+
+                with patch.object(benchmark, "prune_orphan_worktrees", side_effect=spy_prune):
+                    report = self.run_bench(script_checks_concurrent_prune, keep_worktrees=True)
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(report["results"][0]["status"], "done")
+        self.assertEqual(len(seen_at_prune), 1)
+        self.assertEqual(seen_at_prune[0]["status"], "running")
+        self.assertTrue(seen_at_prune[0]["keep_worktrees"])
+        self.assertEqual(concurrent_state["removed"], 0)
+        self.assertTrue(concurrent_state["wt_exists"])
+        self.assertTrue(running_wt.exists())
+        self.assertTrue(locked_wt.exists())
+        # Once unlocked, bench-live-lock (with no running status) can be pruned.
+        removed_after_unlock = benchmark.prune_orphan_worktrees(
+            [self.repo], bench_dir=benchmark.BENCH_DIR)
+        self.assertEqual(removed_after_unlock, 1)
+        self.assertFalse(locked_wt.exists())
+        self.assertTrue(running_wt.exists())
 
     def test_cli_splits_models_and_tasks_and_prints_the_report(self):
         import foreman
