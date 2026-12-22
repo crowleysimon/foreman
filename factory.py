@@ -32,7 +32,7 @@ import session_runner
 import usage
 from sweepbridge import Evidence, Finding
 
-FACTORY_DIR: Path = appstate.FOREMAN_ROOT / "factory_runs"
+FACTORY_DIR: Path = appstate.data_path("factory_runs")
 GUIDELINES_PATH: Path = appstate.guidelines_path()
 _INITIAL_GUIDELINES_PATH = GUIDELINES_PATH
 PLAN_TIMEOUT_S = 240.0
@@ -233,14 +233,15 @@ def bootstrap_app(
                         "chore: initial app scaffold wired to family-ui"],
                        check=True, timeout=GIT_TIMEOUT_S)
 
-    raw = appstate.read_json(cfg_path, {}, want=dict)
-    apps_obj = dict(raw.get("apps") or {})
-    entry: dict = {"path": str(app_dir), "package": pkg}
-    if serial:
-        entry["serial"] = serial
-    apps_obj[name] = entry
-    raw["apps"] = apps_obj
-    appstate.write_json(cfg_path, raw)
+    with appstate.file_lock("foreman_config"):
+        raw = appstate.read_json(cfg_path, {}, want=dict)
+        apps_obj = dict(raw.get("apps") or {})
+        entry: dict = {"path": str(app_dir), "package": pkg}
+        if serial:
+            entry["serial"] = serial
+        apps_obj[name] = entry
+        raw["apps"] = apps_obj
+        appstate.write_json(cfg_path, raw)
     return {"name": name, "path": str(app_dir), "package": pkg, "serial": serial}
 
 

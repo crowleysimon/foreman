@@ -8,7 +8,9 @@ import os
 import tempfile
 from pathlib import Path
 
-_STATE_ROOT = Path(__file__).resolve().parent.parent / ".sweep_state"
+import appstate
+
+_STATE_ROOT = appstate.data_dir() / ".sweep_state"
 
 QUEUE_DIR = _STATE_ROOT / "queues"
 FINDINGS_PATH = _STATE_ROOT / "findings.json"

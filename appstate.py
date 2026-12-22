@@ -13,13 +13,70 @@ no repo-relative state here and no forbidden-name handling to inherit.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import re
 import shutil
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 FOREMAN_ROOT = Path(__file__).resolve().parent
+_DATA_DIR_OVERRIDE: Path | None = None
+_LOCK_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def data_dir() -> Path:
+    """Resolve the mutable runtime data root.
+
+    Order:
+    1. Explicit override via `set_data_dir(path)`.
+    2. `FOREMAN_DATA_DIR` environment variable.
+    3. Legacy `FOREMAN_ROOT` when `foreman.json` or `runs/` already lives there.
+    4. `$XDG_DATA_HOME/foreman` (default `~/.local/share/foreman`).
+    """
+    if _DATA_DIR_OVERRIDE is not None:
+        return _DATA_DIR_OVERRIDE
+    env_dir = os.environ.get("FOREMAN_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if (FOREMAN_ROOT / "foreman.json").exists() or (FOREMAN_ROOT / "runs").is_dir():
+        return FOREMAN_ROOT
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    return base / "foreman"
+
+
+def data_path(*parts: str) -> Path:
+    """Return a path inside the active runtime data directory."""
+    return data_dir().joinpath(*parts)
+
+
+def set_data_dir(path: Path | None) -> Path:
+    """Override the runtime data root and update module-level path globals."""
+    global _DATA_DIR_OVERRIDE, DATA_DIR, RUNS_DIR, DECISIONS_DIR
+    _DATA_DIR_OVERRIDE = Path(path).expanduser() if path is not None else None
+    resolved = data_dir()
+    DATA_DIR = resolved
+    RUNS_DIR = resolved / "runs"
+    DECISIONS_DIR = resolved / "decisions"
+    return resolved
+
+
+@contextmanager
+def file_lock(name: str):
+    """Acquire an exclusive advisory flock under `data_dir() / '.locks'`."""
+    safe = _LOCK_NAME_RE.sub("_", name).strip(".") or "default"
+    lock_dir = data_dir() / ".locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"{safe}.lock"
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield lock_path
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _default_adb() -> str:
@@ -63,8 +120,9 @@ def development_permission() -> dict:
     return {"action": "external_directory",
             "resource": str(DEVELOPMENT_ROOT / "*"), "effect": "allow"}
 
-RUNS_DIR = FOREMAN_ROOT / "runs"
-DECISIONS_DIR = FOREMAN_ROOT / "decisions"
+DATA_DIR = data_dir()
+RUNS_DIR = data_path("runs")
+DECISIONS_DIR = data_path("decisions")
 
 
 def write_json(path: Path, obj: object) -> None:
@@ -75,6 +133,8 @@ def write_json(path: Path, obj: object) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:

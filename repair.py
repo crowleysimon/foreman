@@ -17,7 +17,7 @@ from opencode_client import ServiceError, ServiceUnavailable, idle_state
 from runner import repo_scope
 import usage
 
-REPAIR_DIR: Path = appstate.FOREMAN_ROOT / "repairs"
+REPAIR_DIR: Path = appstate.data_path("repairs")
 STATUSES = ("running", "parked", "done", "failed")
 WORK = "foreman/work"
 

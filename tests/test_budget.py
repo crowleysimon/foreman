@@ -13,12 +13,19 @@ class BudgetConfigTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self._root = appstate.FOREMAN_ROOT
+        self._cfg = reg_mod.CONFIG_PATH
+        self._runs = budget.RUNS_DIR
+        self._digests = budget.BUDGET_DIR
         appstate.FOREMAN_ROOT = self.dir
+        reg_mod.CONFIG_PATH = self.dir / "foreman.json"
         budget.RUNS_DIR = self.dir / "budget_runs"
         budget.BUDGET_DIR = self.dir / "digests"
 
     def tearDown(self):
         appstate.FOREMAN_ROOT = self._root
+        reg_mod.CONFIG_PATH = self._cfg
+        budget.RUNS_DIR = self._runs
+        budget.BUDGET_DIR = self._digests
 
     def test_config_roundtrip(self):
         cfg = budget.BudgetConfig(proposal_cap=3, cost_cap_usd=1.5)
@@ -56,7 +63,11 @@ class BudgetRunTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self._root = appstate.FOREMAN_ROOT
+        self._cfg = reg_mod.CONFIG_PATH
+        self._runs = budget.RUNS_DIR
+        self._digests = budget.BUDGET_DIR
         appstate.FOREMAN_ROOT = self.dir
+        reg_mod.CONFIG_PATH = self.dir / "foreman.json"
         budget.RUNS_DIR = self.dir / "budget_runs"
         budget.BUDGET_DIR = self.dir / "digests"
         # create foreman.json
@@ -64,6 +75,9 @@ class BudgetRunTest(unittest.TestCase):
 
     def tearDown(self):
         appstate.FOREMAN_ROOT = self._root
+        reg_mod.CONFIG_PATH = self._cfg
+        budget.RUNS_DIR = self._runs
+        budget.BUDGET_DIR = self._digests
 
     def test_run_once_writes_digest(self):
         reg = reg_mod.load()

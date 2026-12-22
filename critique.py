@@ -23,7 +23,7 @@ from bundle import read_bundle
 from opencode_client import ServiceError, ServiceUnavailable, idle_state
 import usage
 
-CRITIQUE_DIR: Path = appstate.FOREMAN_ROOT / "critiques"
+CRITIQUE_DIR: Path = appstate.data_path("critiques")
 STATUSES = ("queued", "running", "parked", "done", "failed")
 
 

@@ -15,8 +15,8 @@ import appstate
 from opencode_client import ServiceError, ServiceUnavailable, idle_state, session_alive
 import usage
 
-SUMMARIES_DIR = appstate.FOREMAN_ROOT / "summaries"
-ANNOTATIONS_PATH = appstate.FOREMAN_ROOT / "annotations.json"
+SUMMARIES_DIR = appstate.data_path("summaries")
+ANNOTATIONS_PATH = appstate.data_path("annotations.json")
 MAX_DIFF_CHARS = 12000
 STALE_AFTER_S = 120
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
@@ -85,16 +85,20 @@ def notes() -> dict:
 
 
 def api_key() -> str:
-    """The DeepSeek key: env wins, else secrets.json next to this checkout.
+    """The DeepSeek key: env wins, else secrets.json in data_dir (or FOREMAN_ROOT fallback).
 
-    The secrets path is resolved at call time so tests can relocate
-    appstate.FOREMAN_ROOT.
+    Paths are resolved at call time so tests can relocate
+    appstate.data_dir() or appstate.FOREMAN_ROOT.
     """
     env = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if env:
         return env
-    data = appstate.read_json(appstate.FOREMAN_ROOT / "secrets.json", {},
-                              want=dict)
+    primary = appstate.data_dir() / "secrets.json"
+    if primary.exists():
+        data = appstate.read_json(primary, {}, want=dict)
+    else:
+        data = appstate.read_json(appstate.FOREMAN_ROOT / "secrets.json", {},
+                                  want=dict)
     value = data.get("deepseek_api_key", "")
     return value.strip() if isinstance(value, str) else ""
 

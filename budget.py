@@ -19,8 +19,8 @@ import appstate
 import proposals
 import registry as registry_mod
 
-BUDGET_DIR: Path = appstate.FOREMAN_ROOT / "digests"
-RUNS_DIR: Path = appstate.FOREMAN_ROOT / "budget_runs"
+BUDGET_DIR: Path = appstate.data_path("digests")
+RUNS_DIR: Path = appstate.data_path("budget_runs")
 
 
 @dataclass(frozen=True)
@@ -35,7 +35,7 @@ class BudgetConfig:
 
 
 def _config_path() -> Path:
-    return appstate.FOREMAN_ROOT / "foreman.json"
+    return registry_mod.CONFIG_PATH
 
 
 def load_config() -> BudgetConfig:
@@ -54,10 +54,11 @@ def load_config() -> BudgetConfig:
 
 
 def save_config(cfg: BudgetConfig) -> None:
-    path = _config_path()
-    raw = appstate.read_json(path, {}, want=dict)
-    raw["budget"] = dataclasses.asdict(cfg)
-    appstate.write_json(path, raw)
+    with appstate.file_lock("foreman_config"):
+        path = _config_path()
+        raw = appstate.read_json(path, {}, want=dict)
+        raw["budget"] = dataclasses.asdict(cfg)
+        appstate.write_json(path, raw)
 
 
 # Run state (RLock so a guard calling `is_running()` on the same thread never deadlocks)

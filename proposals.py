@@ -19,7 +19,7 @@ import bundle
 from bundle import read_bundle
 from sweepbridge import SEVERITIES
 
-PROPOSALS_DIR: Path = appstate.FOREMAN_ROOT / "proposals"
+PROPOSALS_DIR: Path = appstate.data_path("proposals")
 
 SOURCES = ("review", "critique", "propagation", "contract-check", "manual",
            "handover")

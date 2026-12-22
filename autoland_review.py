@@ -18,7 +18,7 @@ from critique import CRITIQUE_PERMISSIONS
 from opencode_client import ServiceError, ServiceUnavailable, idle_state
 import usage
 
-REVIEWS_DIR: Path = appstate.FOREMAN_ROOT / "reviews"
+REVIEWS_DIR: Path = appstate.data_path("reviews")
 GUIDELINES_PATH: Path = appstate.guidelines_path()
 _INITIAL_GUIDELINES_PATH = GUIDELINES_PATH
 MAX_INLINE_DIFF_CHARS = 24_000

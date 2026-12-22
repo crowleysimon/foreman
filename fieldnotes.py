@@ -15,7 +15,7 @@ from typing import Sequence
 import appstate
 import install
 
-FIELD_NOTES_DIR: Path = appstate.FOREMAN_ROOT / "field_notes"
+FIELD_NOTES_DIR: Path = appstate.data_path("field_notes")
 
 
 def _stamp() -> str:

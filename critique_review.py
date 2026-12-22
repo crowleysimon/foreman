@@ -21,7 +21,7 @@ import proposals
 from opencode_client import ServiceError, ServiceUnavailable, idle_state, session_alive
 import usage
 
-CRITIQUE_REVIEWS_DIR: Path = appstate.FOREMAN_ROOT / "critique_reviews"
+CRITIQUE_REVIEWS_DIR: Path = appstate.data_path("critique_reviews")
 REVIEW_TIMEOUT_S = 480.0
 UNAVAILABLE_GRACE_S = 60.0
 MAX_REVIEW_ATTEMPTS = 2

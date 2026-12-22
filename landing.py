@@ -29,8 +29,8 @@ from device import DeviceError, Refusal as DeviceRefusal, connect
 from gate import run_gate
 from runner import GIT_TIMEOUT_S, Refusal
 
-LANDINGS_DIR: Path = appstate.FOREMAN_ROOT / "landings"
-REVERTS_DIR: Path = appstate.FOREMAN_ROOT / "reverts"
+LANDINGS_DIR: Path = appstate.data_path("landings")
+REVERTS_DIR: Path = appstate.data_path("reverts")
 WORK_BRANCH = "foreman/work"
 MAX_AUTOLAND_REPAIRS = 2
 GRADLE_LOCK = threading.RLock()

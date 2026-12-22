@@ -19,7 +19,7 @@ from pathlib import Path
 
 import appstate
 
-FEATURE_MAPS_DIR: Path = appstate.FOREMAN_ROOT / "feature_maps"
+FEATURE_MAPS_DIR: Path = appstate.data_path("feature_maps")
 
 _SCREEN_FUN_RE = re.compile(
     r"@Composable\s+(?:(?:private|internal|public)\s+)*fun\s+([A-Z]\w*(?:Screen|Dialog|Sheet|Overlay|Panel|Tab|View))\s*\(",

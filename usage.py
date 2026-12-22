@@ -32,7 +32,7 @@ import registry
 
 UTC = timezone.utc
 
-# None means `appstate.FOREMAN_ROOT / "usage"`. The test package points this
+# None means `appstate.data_path("usage")`. The test package points this
 # at a temporary directory so running the suite never writes into the
 # checkout.
 USAGE_DIR: Path | None = None
@@ -73,7 +73,7 @@ class Usage:
 
 
 def usage_dir() -> Path:
-    return Path(USAGE_DIR) if USAGE_DIR is not None else appstate.FOREMAN_ROOT / "usage"
+    return Path(USAGE_DIR) if USAGE_DIR is not None else appstate.data_path("usage")
 
 
 def _path(session_id: str) -> Path:

@@ -1,8 +1,12 @@
 """The absent/unparseable distinction. Ported from sweep/state.py."""
 import json
+import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import appstate
 
@@ -60,3 +64,141 @@ class WriteJsonTest(unittest.TestCase):
     def test_write_is_visible_after_a_read(self):
         appstate.write_json(self.path, {"a": 1})
         self.assertEqual(appstate.read_json(self.path, {}), {"a": 1})
+
+    def test_write_json_calls_fsync_before_replace(self):
+        order = []
+        orig_fsync = os.fsync
+        orig_replace = os.replace
+
+        def spy_fsync(fd):
+            order.append("fsync")
+            return orig_fsync(fd)
+
+        def spy_replace(src, dst):
+            order.append("replace")
+            return orig_replace(src, dst)
+
+        with mock.patch("os.fsync", side_effect=spy_fsync), \
+                mock.patch("os.replace", side_effect=spy_replace):
+            appstate.write_json(self.path, {"durable": True})
+
+        self.assertEqual(order, ["fsync", "replace"])
+
+
+class DataDirTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.clean_root = self.tmp / "clean_root"
+        self.clean_root.mkdir()
+        self.orig_root = appstate.FOREMAN_ROOT
+        self.orig_env = os.environ.get("FOREMAN_DATA_DIR")
+        self.orig_xdg = os.environ.get("XDG_DATA_HOME")
+        self.orig_override = getattr(appstate, "_DATA_DIR_OVERRIDE", None)
+        self.orig_runs = appstate.RUNS_DIR
+        self.orig_decisions = appstate.DECISIONS_DIR
+        appstate.FOREMAN_ROOT = self.clean_root
+        os.environ.pop("FOREMAN_DATA_DIR", None)
+        os.environ.pop("XDG_DATA_HOME", None)
+        if hasattr(appstate, "set_data_dir"):
+            appstate.set_data_dir(None)
+
+    def tearDown(self):
+        appstate.FOREMAN_ROOT = self.orig_root
+        if self.orig_env is None:
+            os.environ.pop("FOREMAN_DATA_DIR", None)
+        else:
+            os.environ["FOREMAN_DATA_DIR"] = self.orig_env
+        if self.orig_xdg is None:
+            os.environ.pop("XDG_DATA_HOME", None)
+        else:
+            os.environ["XDG_DATA_HOME"] = self.orig_xdg
+        if hasattr(appstate, "set_data_dir"):
+            appstate.set_data_dir(self.orig_override)
+        appstate.RUNS_DIR = self.orig_runs
+        appstate.DECISIONS_DIR = self.orig_decisions
+
+    def test_foreman_data_dir_env_overrides_legacy_and_xdg(self):
+        (self.clean_root / "foreman.json").write_text("{}", encoding="utf-8")
+        override = self.tmp / "env_data"
+        xdg = self.tmp / "xdg"
+        os.environ["FOREMAN_DATA_DIR"] = str(override)
+        os.environ["XDG_DATA_HOME"] = str(xdg)
+        self.assertEqual(appstate.data_dir(), override)
+        self.assertEqual(appstate.data_path("runs", "r1"), override / "runs" / "r1")
+
+    def test_xdg_default_on_clean_root(self):
+        xdg = self.tmp / "xdg_home"
+        os.environ["XDG_DATA_HOME"] = str(xdg)
+        self.assertEqual(appstate.data_dir(), xdg / "foreman")
+
+        os.environ.pop("XDG_DATA_HOME", None)
+        self.assertEqual(appstate.data_dir(), Path.home() / ".local" / "share" / "foreman")
+
+    def test_auto_fallback_when_legacy_foreman_json_exists(self):
+        (self.clean_root / "foreman.json").write_text("{}", encoding="utf-8")
+        os.environ["XDG_DATA_HOME"] = str(self.tmp / "xdg")
+        self.assertEqual(appstate.data_dir(), self.clean_root)
+
+    def test_auto_fallback_when_legacy_runs_dir_exists(self):
+        (self.clean_root / "runs").mkdir()
+        os.environ["XDG_DATA_HOME"] = str(self.tmp / "xdg")
+        self.assertEqual(appstate.data_dir(), self.clean_root)
+
+    def test_set_data_dir_updates_globals_and_none_clears(self):
+        target = self.tmp / "explicit"
+        os.environ["FOREMAN_DATA_DIR"] = str(self.tmp / "env_data")
+        got = appstate.set_data_dir(target)
+        self.assertEqual(got, target)
+        self.assertEqual(appstate.DATA_DIR, target)
+        self.assertEqual(appstate.RUNS_DIR, target / "runs")
+        self.assertEqual(appstate.DECISIONS_DIR, target / "decisions")
+        self.assertEqual(appstate.data_dir(), target)
+
+        cleared = appstate.set_data_dir(None)
+        self.assertEqual(cleared, self.tmp / "env_data")
+        self.assertEqual(appstate.DATA_DIR, self.tmp / "env_data")
+
+
+class FileLockTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.orig_override = getattr(appstate, "_DATA_DIR_OVERRIDE", None)
+        self.orig_runs = appstate.RUNS_DIR
+        self.orig_decisions = appstate.DECISIONS_DIR
+        appstate.set_data_dir(self.tmp)
+
+    def tearDown(self):
+        if hasattr(appstate, "set_data_dir"):
+            appstate.set_data_dir(self.orig_override)
+        appstate.RUNS_DIR = self.orig_runs
+        appstate.DECISIONS_DIR = self.orig_decisions
+
+    def test_file_lock_creates_lock_under_data_dir_and_serializes_threads(self):
+        inside = 0
+        max_inside = 0
+        lock = threading.Lock()
+        errors = []
+
+        def worker():
+            nonlocal inside, max_inside
+            try:
+                for _ in range(5):
+                    with appstate.file_lock("shared-test"):
+                        with lock:
+                            inside += 1
+                            max_inside = max(max_inside, inside)
+                        time.sleep(0.005)
+                        with lock:
+                            inside -= 1
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(max_inside, 1)
+        self.assertTrue((self.tmp / ".locks" / "shared-test.lock").is_file())

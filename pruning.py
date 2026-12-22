@@ -172,7 +172,7 @@ def prune_artifacts(
     now: datetime | None = None,
 ) -> PruneReport:
     """Prune stale Foreman artifact files and run bundles under `root`."""
-    base = Path(root or appstate.FOREMAN_ROOT)
+    base = Path(root) if root is not None else appstate.data_dir()
     when = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff_ts = (when - timedelta(days=max(1, int(max_age_days)))).timestamp()
 

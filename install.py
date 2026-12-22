@@ -31,7 +31,7 @@ from device import DeviceError, Refusal
 from proof import Step
 from runner import GIT_TIMEOUT_S
 
-INSTALLS_DIR: Path = appstate.FOREMAN_ROOT / "installs"
+INSTALLS_DIR: Path = appstate.data_path("installs")
 
 # The phases of a Done-working job, in order.
 PHASES = ("remove", "install")

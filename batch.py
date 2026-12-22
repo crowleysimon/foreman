@@ -20,7 +20,7 @@ from typing import Sequence
 import appstate
 from proof import MutationCheck, Proof, Signal, Step, signals
 
-BATCH_DIR: Path = appstate.FOREMAN_ROOT / "batches"
+BATCH_DIR: Path = appstate.data_path("batches")
 
 STATES = ("queued", "starting", "running", "parked", "proving",
           "done", "failed", "rejected", "aborted")

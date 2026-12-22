@@ -32,7 +32,7 @@ import proposals
 import registry as registry_mod
 from sweepbridge import advance, load_queue
 
-AUTOPILOT_STATE_PATH: Path = appstate.FOREMAN_ROOT / "autopilot_state.json"
+AUTOPILOT_STATE_PATH: Path = appstate.data_path("autopilot_state.json")
 STATE_LOCK = threading.Lock()
 
 _SEVERITY_RANK = {"S1": 0, "S2": 1, "S3": 2}
@@ -124,7 +124,7 @@ def load_config(path: Path | None = None) -> AutopilotConfig:
     return _validate_config(ap)
 
 
-def save_config(cfg: AutopilotConfig, path: Path | None = None) -> AutopilotConfig:
+def _write_config(cfg: AutopilotConfig, path: Path | None = None) -> AutopilotConfig:
     cfg_path = path or registry_mod.CONFIG_PATH
     raw = appstate.read_json(cfg_path, {}, want=dict)
     raw["autopilot"] = dataclasses.asdict(cfg)
@@ -132,17 +132,23 @@ def save_config(cfg: AutopilotConfig, path: Path | None = None) -> AutopilotConf
     return cfg
 
 
+def save_config(cfg: AutopilotConfig, path: Path | None = None) -> AutopilotConfig:
+    with appstate.file_lock("foreman_config"):
+        return _write_config(cfg, path)
+
+
 def update_config(patch: dict, path: Path | None = None) -> AutopilotConfig:
     if not isinstance(patch, dict):
         raise ValueError("autopilot update must be an object")
-    cur = dataclasses.asdict(load_config(path))
-    allowed = set(cur.keys())
-    merged = dict(cur)
-    for k, v in patch.items():
-        if k in allowed:
-            merged[k] = v
-    validated = _validate_config(merged)
-    return save_config(validated, path)
+    with appstate.file_lock("foreman_config"):
+        cur = dataclasses.asdict(load_config(path))
+        allowed = set(cur.keys())
+        merged = dict(cur)
+        for k, v in patch.items():
+            if k in allowed:
+                merged[k] = v
+        validated = _validate_config(merged)
+        return _write_config(validated, path)
 
 
 def load_state() -> dict:

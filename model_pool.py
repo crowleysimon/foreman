@@ -23,7 +23,7 @@ from typing import Iterable, Sequence
 import appstate
 import registry
 
-STATE_PATH: Path = appstate.FOREMAN_ROOT / "model_pool_state.json"
+STATE_PATH: Path = appstate.data_path("model_pool_state.json")
 DEFAULT_COOLDOWN_S: float = 1200.0          # 20 minutes for standard rate limits
 UNAVAILABLE_COOLDOWN_S: float = 6 * 3600.0  # 6 hours for removed/blocked models
 FREE_LIMIT_COOLDOWN_S: float = 3600.0       # 1 hour for free-tier limit errors

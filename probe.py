@@ -29,7 +29,7 @@ from opencode_client import ServiceError, ServiceUnavailable, idle_state
 from sweepbridge import route_to_composable
 import usage
 
-PROBES_DIR: Path = appstate.FOREMAN_ROOT / "probes"
+PROBES_DIR: Path = appstate.data_path("probes")
 STATUSES = ("running", "parked", "done", "failed")
 
 # The registry names the reference handset per app; an app with no serial gets

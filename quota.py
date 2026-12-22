@@ -18,7 +18,7 @@ from pathlib import Path
 import appstate
 from opencode_client import ServiceError, ServiceUnavailable
 
-STATE_PATH: Path = appstate.FOREMAN_ROOT / "quota_state.json"
+STATE_PATH: Path = appstate.data_path("quota_state.json")
 CACHE_TTL_S: float = 30.0
 MONTH_DAYS: float = 30.0
 WEEK_DAYS: float = 7.0

@@ -39,7 +39,7 @@ from runner import (AlreadyFixed, GIT_TIMEOUT_S, format_commit_message,
 from session_runner import poll_session
 from sweepbridge import Task, load_queue
 
-BENCH_DIR: Path = appstate.FOREMAN_ROOT / "benchmarks"
+BENCH_DIR: Path = appstate.data_path("benchmarks")
 SUITE_DIR: Path = Path(__file__).resolve().parent / "config" / "benchmark_suites"
 REPO_ROOT_TOKEN = "{{REPO_ROOT}}"
 POLL_INTERVAL_S = 1.0

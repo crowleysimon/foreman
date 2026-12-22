@@ -112,10 +112,11 @@ class DecisionStore:
         return None
 
     def put(self, d: Decision) -> None:
-        existing = [x for x in self.all() if x.shot_id != d.shot_id]
-        existing.append(d)
-        existing.sort(key=lambda x: x.shot_id)
-        appstate.write_json(self.path, [_to_dict(x) for x in existing])
+        with appstate.file_lock(f"decision-{self.run_id}"):
+            existing = [x for x in self.all() if x.shot_id != d.shot_id]
+            existing.append(d)
+            existing.sort(key=lambda x: x.shot_id)
+            appstate.write_json(self.path, [_to_dict(x) for x in existing])
 
     def bugs(self) -> list[Decision]:
         return [d for d in self.all() if d.kind == "confirm"]

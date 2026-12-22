@@ -19,7 +19,7 @@ from typing import Sequence
 import appstate
 import proposals
 
-PATTERNS_DIR: Path = appstate.FOREMAN_ROOT / "patterns"
+PATTERNS_DIR: Path = appstate.data_path("patterns")
 _LOCK = threading.Lock()
 _SAFE_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
 

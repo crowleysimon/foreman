@@ -1,8 +1,12 @@
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
+import autopilot
+import appstate
+import budget
 import registry
 
 
@@ -191,3 +195,59 @@ class RegistryTest(unittest.TestCase):
         reg3 = registry.load(self.path)
         self.assertIsNone(reg3.reviewer_model)
         self.assertEqual(reg3.effective_reviewer_model(), reg3.model)
+
+    def test_concurrent_save_model_and_autopilot_save_config_preserve_keys(self):
+        self.path.write_text(json.dumps({
+            "apps": {"Clock": {"package": "com.crowleysimon.clock"}},
+        }), encoding="utf-8")
+        orig_cfg = registry.CONFIG_PATH
+        registry.CONFIG_PATH = self.path
+        errors = []
+        iterations = 40
+        try:
+            def write_model():
+                try:
+                    for i in range(iterations):
+                        registry.save_model(f"opencode/gpt-6.1-sol#{i}", self.path)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def write_autopilot():
+                try:
+                    for i in range(iterations):
+                        autopilot.save_config(
+                            autopilot.AutopilotConfig(enabled=bool(i % 2)),
+                            self.path,
+                        )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def write_budget():
+                try:
+                    for i in range(iterations):
+                        budget.save_config(budget.BudgetConfig(proposal_cap=10 + i))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=write_model),
+                threading.Thread(target=write_autopilot),
+                threading.Thread(target=write_budget),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            registry.CONFIG_PATH = orig_cfg
+
+        self.assertEqual(errors, [])
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertIn("apps", raw)
+        self.assertIn("model", raw)
+        self.assertIn("autopilot", raw)
+        self.assertIn("budget", raw)
+        self.assertEqual(raw["model"], f"opencode/gpt-6.1-sol#{iterations - 1}")
+        self.assertEqual(raw["autopilot"]["enabled"], bool((iterations - 1) % 2))
+        self.assertEqual(raw["budget"]["proposal_cap"], 10 + iterations - 1)
+        self.assertEqual(budget._config_path(), orig_cfg)

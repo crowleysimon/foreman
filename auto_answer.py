@@ -29,7 +29,7 @@ from critique import CRITIQUE_PERMISSIONS
 from opencode_client import ServiceError, ServiceUnavailable, idle_state, session_alive
 import usage
 
-AUTO_ANSWERS_DIR: Path = appstate.FOREMAN_ROOT / "auto_answers"
+AUTO_ANSWERS_DIR: Path = appstate.data_path("auto_answers")
 GUIDELINES_PATH: Path = appstate.guidelines_path()
 _INITIAL_GUIDELINES_PATH = GUIDELINES_PATH
 MAX_AUTO_ANSWERS_PER_SESSION = 2

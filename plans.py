@@ -56,7 +56,7 @@ PRUNE_DIRS = {
     "build", "coverage", "dist", "node_modules", "target", ".superpowers",
 }
 
-STATE_DIR: Path = appstate.FOREMAN_ROOT / "plans_state"
+STATE_DIR: Path = appstate.data_path("plans_state")
 CACHE_TTL_SECONDS = 30.0
 
 _STATE_LOCK = threading.Lock()

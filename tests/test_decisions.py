@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -72,11 +73,11 @@ class ReasonRuleTest(unittest.TestCase):
 class StoreTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
+        self._orig_decisions_dir = appstate.DECISIONS_DIR
         appstate.DECISIONS_DIR = self.dir  # retarget, as sweep's tests do
 
     def tearDown(self):
-        from importlib import reload
-        reload(appstate)
+        appstate.DECISIONS_DIR = self._orig_decisions_dir
 
     def test_put_then_all_round_trips(self):
         s = DecisionStore("run-1")
@@ -119,3 +120,32 @@ class StoreTest(unittest.TestCase):
         path.write_text(path.read_text()[:-3], encoding="utf-8")
         with self.assertRaises(ValueError):
             DecisionStore("run-1").all()
+
+    def test_concurrent_put_preserves_all_decisions(self):
+        store = DecisionStore("run-concurrent")
+        threads = []
+        errors = []
+        n_threads = 4
+        per_thread = 15
+
+        def worker(tid):
+            try:
+                for i in range(per_thread):
+                    store.put(mk(
+                        shot_id=f"run-concurrent:{tid:02d}-{i:03d}",
+                        run_id="run-concurrent",
+                        note=f"Confirmed defect for worker {tid} item {i}",
+                    ))
+            except BaseException as exc:
+                errors.append(exc)
+
+        for tid in range(n_threads):
+            t = threading.Thread(target=worker, args=(tid,))
+            threads.append(t)
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        got = store.all()
+        self.assertEqual(len(got), n_threads * per_thread)

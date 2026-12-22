@@ -12,7 +12,7 @@ from pathlib import Path
 
 import appstate
 
-CONFIG_PATH: Path = appstate.FOREMAN_ROOT / "foreman.json"
+CONFIG_PATH: Path = appstate.data_path("foreman.json")
 DEV_DIR = Path.home() / "Development"
 DEBUG_SUFFIX = ".debug"
 DEFAULT_MODEL = "deepseek/deepseek-v4-pro"   # tool-capable; measured in the spike
@@ -66,64 +66,68 @@ def save_model(value: str, path: Path | None = None) -> dict:
     """Persist one validated model ref, preserving every other config key."""
     ref = parse_model(value)
     path = path or CONFIG_PATH
-    raw = appstate.read_json(path, {}, want=dict)
-    raw["model"] = value
-    appstate.write_json(path, raw)
+    with appstate.file_lock("foreman_config"):
+        raw = appstate.read_json(path, {}, want=dict)
+        raw["model"] = value
+        appstate.write_json(path, raw)
     return ref
 
 
 def save_reviewer_model(value: str | None, path: Path | None = None) -> dict | None:
     """Persist an optional reviewer model ref (empty/None clears to executor default)."""
     path = path or CONFIG_PATH
-    raw = appstate.read_json(path, {}, want=dict)
-    if value is None or (isinstance(value, str) and not value.strip()):
-        raw.pop("reviewer_model", None)
+    with appstate.file_lock("foreman_config"):
+        raw = appstate.read_json(path, {}, want=dict)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            raw.pop("reviewer_model", None)
+            appstate.write_json(path, raw)
+            return None
+        ref = parse_model(value)
+        raw["reviewer_model"] = value
         appstate.write_json(path, raw)
-        return None
-    ref = parse_model(value)
-    raw["reviewer_model"] = value
-    appstate.write_json(path, raw)
-    return ref
+        return ref
 
 
 def save_classifier_model(value: str | None, path: Path | None = None) -> dict | None:
     """Persist an optional fast classifier/triage model ref (empty/None clears)."""
     path = path or CONFIG_PATH
-    raw = appstate.read_json(path, {}, want=dict)
-    if value is None or (isinstance(value, str) and not value.strip()):
-        raw.pop("classifier_model", None)
+    with appstate.file_lock("foreman_config"):
+        raw = appstate.read_json(path, {}, want=dict)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            raw.pop("classifier_model", None)
+            appstate.write_json(path, raw)
+            return None
+        ref = parse_model(value)
+        raw["classifier_model"] = value
         appstate.write_json(path, raw)
-        return None
-    ref = parse_model(value)
-    raw["classifier_model"] = value
-    appstate.write_json(path, raw)
-    return ref
+        return ref
 
 
 def save_free_pool(values: list[str] | tuple[str, ...] | None,
                    path: Path | None = None) -> tuple[dict, ...]:
     """Persist an ordered list of free model refs (empty/None clears the pool)."""
     path = path or CONFIG_PATH
-    raw = appstate.read_json(path, {}, want=dict)
-    if values is None or len(values) == 0:
-        raw.pop("free_pool", None)
+    with appstate.file_lock("foreman_config"):
+        raw = appstate.read_json(path, {}, want=dict)
+        if values is None or len(values) == 0:
+            raw.pop("free_pool", None)
+            appstate.write_json(path, raw)
+            return ()
+        if not isinstance(values, (list, tuple)):
+            raise ValueError(f"free_pool must be a list of strings, found {type(values).__name__}")
+        refs: list[dict] = []
+        formatted: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            ref = parse_model(item)
+            key = format_model(ref)
+            if key not in seen:
+                seen.add(key)
+                refs.append(ref)
+                formatted.append(key)
+        raw["free_pool"] = formatted
         appstate.write_json(path, raw)
-        return ()
-    if not isinstance(values, (list, tuple)):
-        raise ValueError(f"free_pool must be a list of strings, found {type(values).__name__}")
-    refs: list[dict] = []
-    formatted: list[str] = []
-    seen: set[str] = set()
-    for item in values:
-        ref = parse_model(item)
-        key = format_model(ref)
-        if key not in seen:
-            seen.add(key)
-            refs.append(ref)
-            formatted.append(key)
-    raw["free_pool"] = formatted
-    appstate.write_json(path, raw)
-    return tuple(refs)
+        return tuple(refs)
 
 
 def save_free_pool_settings(
@@ -135,42 +139,43 @@ def save_free_pool_settings(
 ) -> dict:
     """Persist free-pool discovery settings (`free_pool_mode`, `free_pool_providers`, `free_pool_exclude`)."""
     path = path or CONFIG_PATH
-    raw = appstate.read_json(path, {}, want=dict)
-    if mode is not None:
-        m = str(mode).strip().lower()
-        if m not in FREE_POOL_MODES:
-            raise ValueError(f"free_pool_mode must be one of {FREE_POOL_MODES}, found {mode!r}")
-        raw["free_pool_mode"] = m
-    if providers is not None:
-        if not isinstance(providers, (list, tuple)):
-            raise ValueError("free_pool_providers must be a list of provider IDs")
-        cleaned_p: list[str] = []
-        seen_p: set[str] = set()
-        for item in providers:
-            if not isinstance(item, str) or not item.strip():
-                raise ValueError(f"invalid provider id: {item!r}")
-            pid = item.strip()
-            if pid not in seen_p:
-                seen_p.add(pid)
-                cleaned_p.append(pid)
-        raw["free_pool_providers"] = cleaned_p
-    if exclude is not None:
-        if not isinstance(exclude, (list, tuple)):
-            raise ValueError("free_pool_exclude must be a list of model strings")
-        cleaned_e: list[str] = []
-        seen_e: set[str] = set()
-        for item in exclude:
-            key = format_model(parse_model(item))
-            if key not in seen_e:
-                seen_e.add(key)
-                cleaned_e.append(key)
-        raw["free_pool_exclude"] = cleaned_e
-    appstate.write_json(path, raw)
-    return {
-        "free_pool_mode": raw.get("free_pool_mode", "auto"),
-        "free_pool_providers": raw.get("free_pool_providers", list(DEFAULT_FREE_POOL_PROVIDERS)),
-        "free_pool_exclude": raw.get("free_pool_exclude", []),
-    }
+    with appstate.file_lock("foreman_config"):
+        raw = appstate.read_json(path, {}, want=dict)
+        if mode is not None:
+            m = str(mode).strip().lower()
+            if m not in FREE_POOL_MODES:
+                raise ValueError(f"free_pool_mode must be one of {FREE_POOL_MODES}, found {mode!r}")
+            raw["free_pool_mode"] = m
+        if providers is not None:
+            if not isinstance(providers, (list, tuple)):
+                raise ValueError("free_pool_providers must be a list of provider IDs")
+            cleaned_p: list[str] = []
+            seen_p: set[str] = set()
+            for item in providers:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"invalid provider id: {item!r}")
+                pid = item.strip()
+                if pid not in seen_p:
+                    seen_p.add(pid)
+                    cleaned_p.append(pid)
+            raw["free_pool_providers"] = cleaned_p
+        if exclude is not None:
+            if not isinstance(exclude, (list, tuple)):
+                raise ValueError("free_pool_exclude must be a list of model strings")
+            cleaned_e: list[str] = []
+            seen_e: set[str] = set()
+            for item in exclude:
+                key = format_model(parse_model(item))
+                if key not in seen_e:
+                    seen_e.add(key)
+                    cleaned_e.append(key)
+            raw["free_pool_exclude"] = cleaned_e
+        appstate.write_json(path, raw)
+        return {
+            "free_pool_mode": raw.get("free_pool_mode", "auto"),
+            "free_pool_providers": raw.get("free_pool_providers", list(DEFAULT_FREE_POOL_PROVIDERS)),
+            "free_pool_exclude": raw.get("free_pool_exclude", []),
+        }
 
 
 @dataclass(frozen=True)
