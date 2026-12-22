@@ -1,6 +1,6 @@
-"""The DeepSeek token clock: peak/off-peak state at a moment in time.
+"""The DeepSeek token clock and the model catalog's list prices.
 
-From the official pricing page: "Off-peak rates are half of the peak rates.
+The token clock: "Off-peak rates are half of the peak rates.
 Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday,
 excluding Chinese public holidays. All other hours are off-peak, including
 weekends and Chinese public holidays in full."
@@ -8,10 +8,19 @@ weekends and Chinese public holidays in full."
 The windows fall at 09:00-12:00 and 14:00-18:00 in Beijing -- China's
 business hours -- and the rail reads the other side of the table: a peak
 moment shows "overtime" (full price), everything else "working hours".
+
+The curated reference prices live in `model_prices_reference.json` beside
+this module: latest major-lab models plus newer/smaller models, each priced
+per million tokens from official provider pricing pages and the models.dev
+catalog, with the checked date recorded in the file.
 """
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import appstate
 
 UTC = timezone.utc
 BEIJING = timezone(timedelta(hours=8))
@@ -93,3 +102,81 @@ def block(when: datetime | None = None) -> dict:
     """The overview's pricing field: the state and the minute it flips."""
     state, until = state_at(when or datetime.now(UTC))
     return {"state": state, "until": until.isoformat().replace("+00:00", "Z")}
+
+
+# None means the bundled reference file next to this module; tests point
+# this at a temporary JSON file.
+REFERENCE_PATH: Path | None = None
+REFERENCE_STALE_DAYS = 90
+
+
+def reference_path() -> Path:
+    return (Path(REFERENCE_PATH) if REFERENCE_PATH is not None
+            else Path(__file__).resolve().parent / "model_prices_reference.json")
+
+
+def _rate(value) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        n = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return n if math.isfinite(n) and n >= 0 else 0.0
+
+
+def reference_catalog(*, now: datetime | None = None) -> tuple[dict, dict]:
+    """Load the curated list-price reference table and its metadata.
+
+    Missing, malformed or aging files are reported as empty/stale rather
+    than failing the usage report.
+    """
+    path = reference_path()
+    try:
+        raw = appstate.read_json(path, None, want=dict)
+    except (OSError, ValueError):
+        raw = None
+    if not isinstance(raw, dict):
+        return {}, {"as_of": "", "source": "", "models": 0, "stale": True}
+    entries = raw.get("models") if isinstance(raw.get("models"), dict) else {}
+    prices: dict[str, dict] = {}
+    for key, entry in entries.items():
+        if not key or not isinstance(entry, dict):
+            continue
+        rates = entry.get("rates") if isinstance(entry.get("rates"), dict) else {}
+        clean = {
+            "input": _rate(rates.get("input")),
+            "output": _rate(rates.get("output")),
+            "cache_read": _rate(rates.get("cache_read")),
+            "cache_write": _rate(rates.get("cache_write")),
+        }
+        provider = str(entry.get("provider") or key.split("/", 1)[0])
+        model_id = str(entry.get("model_id") or key.split("/", 1)[-1])
+        aliases = entry.get("aliases") if isinstance(entry.get("aliases"), list) else []
+        prices[str(key)] = {
+            "key": str(key),
+            "provider": provider,
+            "model_id": model_id,
+            "name": str(entry.get("name") or model_id),
+            "rates": clean,
+            "tiered": bool(entry.get("tiered")),
+            "free": entry.get("free") is True
+                    or (clean["input"] == 0 and clean["output"] == 0),
+            "aliases": [str(a) for a in aliases if a],
+            "released": str(entry.get("released") or ""),
+        }
+    as_of = str(raw.get("as_of") or "")
+    stale = True
+    if as_of:
+        try:
+            ref_day = date.fromisoformat(as_of)
+            today = (now or datetime.now(UTC)).astimezone(UTC).date()
+            stale = (today - ref_day).days > REFERENCE_STALE_DAYS
+        except ValueError:
+            stale = True
+    return prices, {
+        "as_of": as_of,
+        "source": str(raw.get("source") or ""),
+        "models": len(prices),
+        "stale": stale,
+    }

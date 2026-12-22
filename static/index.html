@@ -517,6 +517,24 @@
 
           <div class="meters-grid" id="usage-page-stats"></div>
 
+          <section class="card usage-estimate-card">
+            <header class="pane-h">
+              <b>What this usage would cost on other models</b>
+              <span class="muted" id="usage-estimate-caption"></span>
+              <span class="spacer"></span>
+              <label class="usage-window" for="usage-estimate-view">Models</label>
+              <select class="select" id="usage-estimate-view">
+                <option value="all" selected>All reference models</option>
+                <option value="used">Used in window</option>
+              </select>
+            </header>
+            <div class="pane-b">
+              <p class="usage-estimate-note" id="usage-estimate-note"></p>
+              <div class="cost-chart" id="usage-estimate-chart" role="img"
+                   aria-label="Estimated cost by model for this window"></div>
+            </div>
+          </section>
+
           <section class="card usage-table-card">
             <header class="pane-h">
               <b>Breakdown</b>

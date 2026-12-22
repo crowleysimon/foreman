@@ -36,3 +36,4 @@ secrets.json
 .sweep_state/
 *.log
 .DS_Store
+benchmarks/

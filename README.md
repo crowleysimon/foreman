@@ -86,7 +86,8 @@ The web UI (`static/index.html`, `static/js/workbench.js`) is organized into fou
 - **Attention:** Cross-app summary of parked **Needs You** forms/permissions, unlanded `foreman/work` branches, open proposals, unsynced handset Field Notes, active runs, and the Feature Factory bar.
 - **Apps:** Per-app workspace tabs (**Overview**, **Work**, **Screenshots**, **Landings & Notes**) for dispatching fixes, inspecting diffs/proofs/live logs, triaging captures, and landing or discarding branches.
 - **Autopilot & Models:** Quota meters, user-reserve controls, off-peak scheduling, executor/reviewer model selection, free-pool discovery, cross-app pattern propagation (`patterns.py`), and budget digests (`budget.py`).
-- **Usage:** Token and cost breakdown by stage, model, repository, tier, and source.
+- **Usage:** Token and cost breakdown by stage, model, repository, tier, and source, plus a reference list-price comparison chart across current major and newer/smaller models.
+- **Model benchmark (`benchmark.py`):** supports frozen, reproducible multi-repo suites under `config/benchmark_suites/` (`--suite default` with 3 representative easy/medium/hard tasks, or `--suite full` with 6) where each case pins its own repo, `base_sha`, task snapshot, and brief template (plus ad-hoc `--repo` runs). Defaults to `--max-attempts 1` and a `--max-cost 4.0` USD guard (`0` disables), and aborts immediately on HTTP 402 billing errors. Runs the real proof and gate flow on isolated detached worktrees per model, reporting cost per successful task, failures/rejections, speed, and OpenCode Go plan quota consumption (for `opencode-go` models), plus a per-task matrix and saved diffs. Paid and free models are scored and ranked separately (free models on correctness and speed only), with `--weights` and `--rank-by` controls, incremental JSON checkpoints, and live progress output.
 
 Useful CLI subcommands in `foreman.py`:
 
@@ -97,6 +98,7 @@ python3 foreman.py install-desktop
 python3 foreman.py roam --app Clock --app-root ~/Development/Clock --pkg com.crowleysimon.clock --activity .MainActivity --out runs/walk-1
 python3 foreman.py brief --repo Clock --task Clock:review:abcd
 python3 foreman.py prove --repo Clock --app-root ~/Development/Clock --task Clock:review:abcd
+python3 foreman.py benchmark --suite default --models opencode-go/deepseek-v4.1-flash,opencode-go/kimi-k3.1-pro
 python3 foreman.py emu-prepare [--no-boot]
 python3 foreman.py emu-sanity [--smoke]
 python3 foreman.py usage [--days 30] [--by role]

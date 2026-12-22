@@ -12,6 +12,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pricing
 import registry
 import usage
 from harness import LiveServerTestCase
@@ -221,6 +222,127 @@ class UsageReportTest(unittest.TestCase):
         self.assertIn("unreadable record(s): ses_bad", text)
 
 
+class CostEstimateTest(unittest.TestCase):
+    def setUp(self):
+        self._old = usage.USAGE_DIR
+        self._tmp = tempfile.TemporaryDirectory()
+        usage.USAGE_DIR = Path(self._tmp.name)
+
+    def tearDown(self):
+        usage.USAGE_DIR = self._old
+        self._tmp.cleanup()
+
+    def _record(self, sid, *, tokens, model, days_ago=0, role="dispatch"):
+        when = int((datetime.now(UTC) - timedelta(days=days_ago))
+                   .timestamp() * 1000)
+        s = session(sid, cost=0.0, created=when, idle=when, model=model)
+        s["tokens"] = tokens
+        usage.record(s, role=role)
+
+    def test_estimate_cost_prices_every_bucket_and_reasoning_as_output(self):
+        price = {"input": 0.15, "output": 0.6,
+                 "cache_read": 0.003, "cache_write": 0.125}
+        tokens = {"input": 1_000_000, "output": 1_000_000,
+                  "reasoning": 1_000_000, "cache_read": 1_000_000,
+                  "cache_write": 1_000_000}
+        # 0.15 input + 0.6 * 2 (output + reasoning) + 0.003 cache read
+        # + 0.125 cache write
+        self.assertAlmostEqual(usage.estimate_cost(tokens, price), 1.478,
+                               places=6)
+
+    def test_missing_cache_read_rate_falls_back_to_input_rate(self):
+        price = {"input": 0.5, "output": 1.0,
+                 "cache_read": 0, "cache_write": 0}
+        tokens = {"input": 0, "cache_read": 1_000_000}
+        self.assertAlmostEqual(usage.estimate_cost(tokens, price), 0.5)
+
+    def test_estimate_models_requires_boolean_true_for_free_flag(self):
+        self._record(
+            "ses_a",
+            tokens={
+                "input": 1_000_000, "output": 0, "reasoning": 0,
+                "cache": {"read": 0, "write": 0},
+            },
+            model={"providerID": "open", "id": "used"},
+        )
+        prices = {
+            "open/used": {
+                "provider": "open", "model_id": "used", "name": "Used",
+                "rates": {"input": 1.0, "output": 0.0,
+                          "cache_read": 0.0, "cache_write": 0.0},
+                "tiered": False, "free": "false",
+            }
+        }
+        rep = usage.report(days=30, prices=prices)
+        self.assertFalse(rep["model_costs"][0]["free"])
+
+    def test_report_estimates_each_model_from_window_tokens(self):
+        tokens = {"input": 1_000_000, "output": 1_000_000,
+                  "reasoning": 0, "cache": {"read": 0, "write": 0}}
+        self._record("ses_a", tokens=tokens,
+                     model={"providerID": "open", "id": "used"})
+        self._record("ses_old", tokens=tokens, days_ago=40,
+                     model={"providerID": "open", "id": "used"})
+        prices = {
+            "open/cheap": {
+                "provider": "open", "model_id": "cheap", "name": "Cheap",
+                "rates": {"input": 0.1, "output": 1.0,
+                          "cache_read": 0.01, "cache_write": 0.0},
+                "tiered": False, "free": False,
+            },
+            "open/pricey": {
+                "provider": "open", "model_id": "pricey", "name": "Pricey",
+                "rates": {"input": 2.0, "output": 10.0,
+                          "cache_read": 0.2, "cache_write": 1.0},
+                "tiered": True, "free": False,
+            },
+            "open/used": {
+                "provider": "open", "model_id": "used", "name": "Used",
+                "rates": {"input": 0.5, "output": 2.0,
+                          "cache_read": 0.05, "cache_write": 0.0},
+                "tiered": False, "free": False,
+            },
+            "open/free": {
+                "provider": "open", "model_id": "free", "name": "Free",
+                "rates": {"input": 0.0, "output": 0.0,
+                          "cache_read": 0.0, "cache_write": 0.0},
+                "tiered": False, "free": True,
+            },
+        }
+        rep = usage.report(days=30, prices=prices)
+        by_key = {m["key"]: m for m in rep["model_costs"]}
+        # Window excludes ses_old: 1M input + 1M output only.
+        self.assertAlmostEqual(by_key["open/cheap"]["cost_usd"], 1.1)
+        self.assertAlmostEqual(by_key["open/pricey"]["cost_usd"], 12.0)
+        self.assertAlmostEqual(by_key["open/used"]["cost_usd"], 2.5)
+        self.assertAlmostEqual(by_key["open/free"]["cost_usd"], 0.0)
+        self.assertTrue(by_key["open/used"]["used"])
+        self.assertFalse(by_key["open/cheap"]["used"])
+        self.assertTrue(by_key["open/pricey"]["tiered"])
+        self.assertTrue(by_key["open/free"]["free"])
+        # Most expensive model first.
+        self.assertEqual(rep["model_costs"][0]["key"], "open/pricey")
+
+    def test_estimate_matches_used_model_through_an_alias(self):
+        tokens = {"input": 1_000_000, "output": 0, "reasoning": 0,
+                  "cache": {"read": 0, "write": 0}}
+        self._record("ses_alias", tokens=tokens,
+                     model={"providerID": "opencode-go",
+                            "id": "deepseek-v4.1-flash"})
+        prices = {
+            "deepseek/deepseek-v4.1-flash": {
+                "provider": "DeepSeek", "model_id": "deepseek-flash",
+                "name": "DeepSeek V4.1 Flash",
+                "rates": {"input": 0.15, "output": 0.6,
+                          "cache_read": 0.003, "cache_write": 0.0},
+                "tiered": False, "free": False,
+                "aliases": ["deepseek-v4.1-flash"],
+            },
+        }
+        rep = usage.report(days=30, prices=prices)
+        self.assertTrue(rep["model_costs"][0]["used"])
+
+
 class DispatchWiringTest(unittest.TestCase):
     """A finished dispatch turn is recorded without changing the poll result."""
 
@@ -267,13 +389,31 @@ class DispatchWiringTest(unittest.TestCase):
 class UsageRouteTest(LiveServerTestCase):
     def setUp(self):
         self._old = usage.USAGE_DIR
+        self._old_prices = pricing.REFERENCE_PATH
         self._tmp = tempfile.TemporaryDirectory()
         usage.USAGE_DIR = Path(self._tmp.name)
+        pricing.REFERENCE_PATH = Path(self._tmp.name) / "model_prices_reference.json"
         usage.record(session("ses_a", cost=0.10), role="dispatch",
                      repo="podcasts")
+        pricing.REFERENCE_PATH.write_text(json.dumps({
+            "as_of": "2026-12-18",
+            "source": "test",
+            "models": {
+                "deepseek/deepseek-v4.1-flash": {
+                    "key": "deepseek/deepseek-v4.1-flash",
+                    "provider": "DeepSeek",
+                    "model_id": "deepseek-v4.1-flash",
+                    "name": "DeepSeek V4.1 Flash 1214",
+                    "rates": {"input": 0.15, "output": 0.6,
+                              "cache_read": 0.003, "cache_write": 0.0},
+                    "tiered": False, "free": False,
+                },
+            },
+        }), encoding="utf-8")
 
     def tearDown(self):
         usage.USAGE_DIR = self._old
+        pricing.REFERENCE_PATH = self._old_prices
         self._tmp.cleanup()
 
     def test_the_usage_route_returns_totals_and_breakdowns(self):
@@ -285,6 +425,20 @@ class UsageRouteTest(LiveServerTestCase):
         self.assertEqual(d["by_role"][0]["key"], "dispatch")
         self.assertEqual(d["by_source"][0]["key"], "opencode")
 
+    def test_the_usage_route_adds_catalog_cost_estimates(self):
+        status, _h, body = self.request("GET", "/api/usage?days=30")
+        self.assertEqual(status, 200)
+        d = json.loads(body)
+        self.assertEqual(d["price_catalog"]["models"], 1)
+        self.assertFalse(d["price_catalog"]["stale"])
+        self.assertEqual(d["price_catalog"]["as_of"], "2026-12-18")
+        estimates = d["model_costs"]
+        self.assertEqual(estimates[0]["key"],
+                         "deepseek/deepseek-v4.1-flash")
+        # session(): 1000 input, 100 output + 20 reasoning, 400 cache read.
+        expected = (1000 * 0.15 + 120 * 0.6 + 400 * 0.003) / 1_000_000
+        self.assertAlmostEqual(estimates[0]["cost_usd"], expected, places=6)
+
     def test_a_malformed_window_falls_back_to_thirty_days(self):
         status, _h, body = self.request("GET", "/api/usage?days=wat")
         self.assertEqual(status, 200)
@@ -295,10 +449,13 @@ class UsageRouteTest(LiveServerTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'id="page-usage"', body)
         self.assertIn(b"/static/js/usage.js", body)
+        self.assertIn(b'id="usage-estimate-chart"', body)
+        self.assertIn(b'id="usage-estimate-view"', body)
 
         status, _h, js = self.request("GET", "/static/js/usage.js")
         self.assertEqual(status, 200)
         self.assertIn(b"PAGES.usage", js)
+        self.assertIn(b"paintEstimates", js)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""foreman CLI. Exposes `review`, `bundle`, `assemble`, `serve`, `roam`,
-`emu-prepare` (agent-ready TT9 emulator) and `emu-sanity` (prove it)."""
+"""foreman CLI. Exposes `review`, `bundle`, `assemble`, `serve`, `benchmark`,
+`roam`, `emu-prepare` (agent-ready TT9 emulator) and `emu-sanity` (prove it)."""
 from __future__ import annotations
 
 import argparse
@@ -294,6 +294,52 @@ def cmd_adaptive_probe(args: argparse.Namespace) -> int:
     return adaptive_probe.main(argv)
 
 
+def _split_csv(values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in values or []:
+        for part in str(raw).split(","):
+            value = part.strip()
+            if value:
+                out.append(value)
+    return out
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    """Compare models on the same real queue tasks in isolated worktrees."""
+    import benchmark
+
+    models = _split_csv(args.models)
+    tasks = _split_csv(args.tasks)
+    try:
+        weights = (benchmark.parse_weights(args.weights)
+                   if getattr(args, "weights", "") else None)
+        report = benchmark.run_benchmark(
+            repo=args.repo,
+            suite=args.suite or None,
+            model_values=models,
+            task_ids=tasks,
+            source=args.source,
+            limit=args.limit,
+            trials=args.trials,
+            base_ref=args.base,
+            keep_worktrees=args.keep_worktrees,
+            out_path=Path(args.out) if args.out else None,
+            weights=weights,
+            rank_by=getattr(args, "rank_by", "overall"),
+            max_attempts=args.max_attempts,
+            max_cost_usd=args.max_cost,
+            on_progress=lambda line: print(line, file=sys.stderr, flush=True),
+            poll_interval_s=args.poll_interval,
+            turn_timeout_s=args.turn_timeout,
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(benchmark.format_report(report))
+    print(f"\nresult: {report.get('out_path', '')}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="foreman")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -347,6 +393,44 @@ def main(argv: list[str] | None = None) -> int:
     pv.add_argument("--test-name", default="")
     pv.add_argument("--quiet", action="store_true")
     pv.set_defaults(fn=cmd_prove)
+
+    bm = sub.add_parser(
+        "benchmark",
+        help="compare models on the same real queue tasks in isolated worktrees")
+    bm.add_argument("--suite", default="",
+                    help="reproducible suite name (under config/benchmark_suites/) or JSON path")
+    bm.add_argument("--repo", default="",
+                    help="registered app name (required without --suite; filters when with --suite)")
+    bm.add_argument("--models", action="append", required=True,
+                    help="model ref(s), comma-separated or repeated")
+    bm.add_argument("--tasks", action="append", default=[],
+                    help="task/case id(s), comma-separated; default all matching")
+    bm.add_argument("--source", default="",
+                    help="limit tasks by source: review|proposal|plan|sweep")
+    bm.add_argument("--limit", type=int, default=0,
+                    help="max tasks/cases to benchmark (0 = all matching)")
+    bm.add_argument("--trials", type=int, default=1,
+                    help="trials per task/model (default 1)")
+    bm.add_argument("--max-attempts", type=int, default=1,
+                    help="max agent attempts per trial (default 1)")
+    bm.add_argument("--max-cost", type=float, default=4.0,
+                    help="stop before the next trial once spend hits this USD cap (default 4.0; 0 disables)")
+    bm.add_argument("--base", default="",
+                    help="git ref to check out for ad-hoc --repo runs (default HEAD)")
+    bm.add_argument("--out", default="",
+                    help="JSON report path (default benchmarks/<id>/result.json)")
+    bm.add_argument("--weights", default="",
+                    help="score weights, e.g. cost=0.35,correctness=0.50,speed=0.15")
+    bm.add_argument("--rank-by", default="overall",
+                    choices=("overall", "cost", "correctness", "speed"),
+                    help="rank summary by this score (default overall)")
+    bm.add_argument("--keep-worktrees", action="store_true",
+                    help="keep trial worktrees for inspection")
+    bm.add_argument("--poll-interval", type=float, default=1.0,
+                    help="session poll interval in seconds (default 1.0)")
+    bm.add_argument("--turn-timeout", type=float, default=900.0,
+                    help="seconds allowed per agent turn (default 900)")
+    bm.set_defaults(fn=cmd_benchmark)
 
     r = sub.add_parser("roam", help="drive one app and report what the walk measured")
     r.add_argument("--app", required=True)

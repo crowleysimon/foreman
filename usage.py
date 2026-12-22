@@ -382,7 +382,73 @@ def _day(rec: Usage) -> str:
     return (rec.created_at or rec.recorded_at or "")[:10]
 
 
-def report(days: int = 30, *, now: datetime | None = None) -> dict:
+def estimate_cost(tokens: dict, price: dict) -> float:
+    """Dollar cost of token buckets at a per-million-token rate dict.
+
+    `output` includes `reasoning` (the service reports them separately, and
+    reasoning bills as output). Cached input uses the model's cache-read rate
+    when it has one; a zero/missing cache-read rate means the model has no
+    caching, so those tokens fall back to the full input rate.
+    """
+    input_rate = _float(price.get("input"))
+    output_rate = _float(price.get("output"))
+    cache_read_rate = _float(price.get("cache_read")) or input_rate
+    cache_write_rate = _float(price.get("cache_write"))
+    prompt = _float(tokens.get("input"))
+    output = _float(tokens.get("output")) + _float(tokens.get("reasoning"))
+    cache_read = _float(tokens.get("cache_read"))
+    cache_write = _float(tokens.get("cache_write"))
+    return (prompt * input_rate + output * output_rate
+            + cache_read * cache_read_rate
+            + cache_write * cache_write_rate) / 1_000_000.0
+
+
+def estimate_models(records: list[Usage], prices: dict | None) -> list[dict]:
+    """Price the window's total token buckets on every model in `prices`."""
+    if not prices:
+        return []
+    bucket = _zero()
+    used_keys: set[str] = set()
+    used_ids: set[str] = set()
+    for rec in records:
+        _add(bucket, rec)
+        if rec.model:
+            base = rec.model.split("#", 1)[0]
+            used_keys.add(base)
+            if "/" in base:
+                used_ids.add(base.split("/", 1)[1])
+    out: list[dict] = []
+    for key, price in prices.items():
+        if not isinstance(price, dict):
+            continue
+        rates = price.get("rates") if isinstance(price.get("rates"), dict) else price
+        clean_rates = {
+            "input": _float(rates.get("input")),
+            "output": _float(rates.get("output")),
+            "cache_read": _float(rates.get("cache_read")),
+            "cache_write": _float(rates.get("cache_write")),
+        }
+        model_id = str(price.get("model_id") or key.split("/", 1)[-1])
+        aliases = price.get("aliases") if isinstance(price.get("aliases"), list) else []
+        used = (key in used_keys or model_id in used_ids
+                or any(str(alias) in used_ids for alias in aliases))
+        out.append({
+            "key": key,
+            "provider": str(price.get("provider") or key.split("/", 1)[0]),
+            "model_id": model_id,
+            "name": str(price.get("name") or key),
+            "cost_usd": round(estimate_cost(bucket, clean_rates), 6),
+            "rates": clean_rates,
+            "tiered": bool(price.get("tiered")),
+            "free": price.get("free") is True,
+            "used": used,
+        })
+    out.sort(key=lambda m: (-m["cost_usd"], m["key"]))
+    return out
+
+
+def report(days: int = 30, *, now: datetime | None = None,
+           prices: dict | None = None) -> dict:
     """Totals and breakdowns over the last `days` days (0/None = all time)."""
     all_records, bad = load_all()
     since = ""
@@ -403,6 +469,7 @@ def report(days: int = 30, *, now: datetime | None = None) -> dict:
         "by_repo": _group(records, lambda r: r.repo),
         "by_tier": _group(records, lambda r: r.model_tier),
         "by_source": _group(records, lambda r: r.source),
+        "model_costs": estimate_models(records, prices),
         "top_sessions": [
             {
                 "session_id": r.session_id,

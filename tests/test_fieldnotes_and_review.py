@@ -147,6 +147,7 @@ class FieldNotesAndReviewTest(unittest.TestCase):
             check_summary="ok",
         )
         self.assertIn("TailFile.kt", brief)
+        self.assertIn("Tier 2 (`testDebugUnitTest` and `lintDebug`) has", brief)
 
     def test_review_blocker_overrides_pass_and_empty_checks_fallback_to_subjects(self):
         b = _write_bundle(self.tmp / "bundle1")

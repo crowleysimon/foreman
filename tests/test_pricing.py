@@ -9,8 +9,11 @@ table. The holiday lists are the State Council's published rest days.
 """
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pricing
 
@@ -106,6 +109,122 @@ class PeakStateTest(unittest.TestCase):
         self.assertEqual(
             pricing.block(utc(2026, 10, 14, 1, 30)),
             {"state": "overtime", "until": "2026-10-14T04:00:00Z"})
+
+
+class ReferencePricesTest(unittest.TestCase):
+    def setUp(self):
+        self._old_path = pricing.REFERENCE_PATH
+        self._tmp = tempfile.TemporaryDirectory()
+        pricing.REFERENCE_PATH = Path(self._tmp.name) / "model_prices_reference.json"
+
+    def tearDown(self):
+        pricing.REFERENCE_PATH = self._old_path
+        self._tmp.cleanup()
+
+    def _write_reference(self, payload: dict) -> None:
+        pricing.REFERENCE_PATH.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_loads_curated_reference_prices_and_metadata(self):
+        self._write_reference({
+            "as_of": "2026-12-18",
+            "source": "test source",
+            "models": {
+                "open/model": {
+                    "key": "open/model",
+                    "provider": "Open",
+                    "model_id": "model",
+                    "name": "Test Model",
+                    "rates": {"input": 1.0, "output": 2.0,
+                              "cache_read": 0.1, "cache_write": 0.25},
+                    "tiered": True,
+                    "free": False,
+                    "aliases": ["model-alias"],
+                    "released": "2026-12-17",
+                },
+            },
+        })
+        prices, meta = pricing.reference_catalog(
+            now=datetime(2026, 12, 18, tzinfo=UTC))
+        self.assertEqual(meta, {
+            "as_of": "2026-12-18", "source": "test source",
+            "models": 1, "stale": False,
+        })
+        got = prices["open/model"]
+        self.assertEqual(got["rates"], {
+            "input": 1.0, "output": 2.0,
+            "cache_read": 0.1, "cache_write": 0.25,
+        })
+        self.assertEqual(got["name"], "Test Model")
+        self.assertEqual(got["aliases"], ["model-alias"])
+        self.assertTrue(got["tiered"])
+
+    def test_free_flag_is_only_boolean_true(self):
+        self._write_reference({
+            "as_of": "2026-12-18", "source": "test",
+            "models": {
+                "open/paid": {"rates": {"input": 1, "output": 2}, "free": "false"},
+                "open/gift": {"rates": {"input": 1, "output": 2}, "free": True},
+            },
+        })
+        prices, _meta = pricing.reference_catalog(now=datetime(2026, 12, 18, tzinfo=UTC))
+        self.assertFalse(prices["open/paid"]["free"])
+        self.assertTrue(prices["open/gift"]["free"])
+
+    def test_bundled_reference_catalog_has_latest_major_and_newer_models(self):
+        pricing.REFERENCE_PATH = None
+        prices, meta = pricing.reference_catalog(
+            now=datetime(2026, 12, 18, tzinfo=UTC))
+        self.assertEqual(meta["as_of"], "2026-12-18")
+        self.assertFalse(meta["stale"])
+        self.assertGreaterEqual(len(prices), 35)
+        expected = {
+            "mistral/mistral-5-flash": (0.21, 0.60, 0.025),
+            "mistral/mistral-5-nano": (0.105, 0.30, 0.0125),
+            "amazon/ergo-1.0": (1.0, 3.0, 0.03),
+            "thinkingmachines/inkling": (1.0, 4.05, 0.17),
+            "thinkingmachines/inkling-2-small": (0.3, 1.0, 0.03),
+            "thinkingmachines/inkling-2-mini": (0.15, 0.5, 0.015),
+            "openai/gpt-6.3-astra": (8.0, 40.0, 0.4),
+            "anthropic/claude-opus-5-5": (4.0, 20.0, 0.2),
+            "deepseek/deepseek-v4.1-flash": (0.15, 0.60, 0.003),
+        }
+        for key, (inp, out, cache_read) in expected.items():
+            got = prices[key]
+            self.assertEqual(got["rates"]["input"], inp, key)
+            self.assertEqual(got["rates"]["output"], out, key)
+            self.assertEqual(got["rates"]["cache_read"], cache_read, key)
+        self.assertIn("deepseek-v4.1-flash",
+                      prices["deepseek/deepseek-v4.1-flash"]["aliases"])
+        self.assertTrue(prices["openai/gpt-6.3-astra"]["tiered"])
+        for key, got in prices.items():
+            self.assertTrue(got["provider"], key)
+            self.assertTrue(got["model_id"], key)
+            self.assertTrue(got["name"], key)
+            self.assertTrue(all(v >= 0 for v in got["rates"].values()), key)
+
+    def test_missing_or_corrupt_reference_file_is_empty_not_error(self):
+        prices, meta = pricing.reference_catalog()
+        self.assertEqual(prices, {})
+        self.assertEqual(meta["models"], 0)
+        self.assertTrue(meta["stale"])
+
+        pricing.REFERENCE_PATH.write_text("{broken", encoding="utf-8")
+        prices, meta = pricing.reference_catalog()
+        self.assertEqual(prices, {})
+        self.assertTrue(meta["stale"])
+
+    def test_reference_ages_into_stale_after_limit(self):
+        self._write_reference({
+            "as_of": "2026-12-18", "source": "test",
+            "models": {"open/model": {"rates": {"input": 1, "output": 2},
+                                      "provider": "Open", "model_id": "model"}},
+        })
+        _prices, meta = pricing.reference_catalog(
+            now=datetime(2026, 12, 18, tzinfo=UTC))
+        self.assertFalse(meta["stale"])
+        _prices, meta = pricing.reference_catalog(
+            now=datetime(2027, 4, 1, tzinfo=UTC))
+        self.assertTrue(meta["stale"])
 
 
 if __name__ == "__main__":

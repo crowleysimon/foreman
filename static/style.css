@@ -1417,6 +1417,83 @@ td .task-error {
   height: 100%;
   background: var(--accent);
 }
+.usage-estimate-note {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.cost-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 480px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.cost-bar-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 30%) 1fr 76px;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 5px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+.cost-bar-row.used { background: var(--accent-weak); }
+.cost-bar-label {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.cost-bar-name {
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cost-bar-sub {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cost-used-tag,
+.cost-tier-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1.4;
+  background: var(--fill);
+  color: var(--muted);
+}
+.cost-used-tag {
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--border);
+}
+.cost-bar-track {
+  height: 8px;
+  border-radius: 99px;
+  background: var(--fill);
+  overflow: hidden;
+}
+.cost-bar-track i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+}
+.cost-bar-row.used .cost-bar-track i { background: var(--run); }
+.cost-bar-row.free .cost-bar-track i { background: var(--muted); }
+.cost-bar-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+}
 
 /* ---- utilities & side-by-side modal ----------------------------------- */
 

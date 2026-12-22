@@ -97,7 +97,10 @@ def handle_get(req, api, path):
             days = int(qs.get("days", ["30"])[0])
         except (TypeError, ValueError):
             days = 30
-        return req._json(200, api.usage.report(max(0, min(days, 3650))))
+        prices, catalog = api.pricing.reference_catalog()
+        rep = api.usage.report(max(0, min(days, 3650)), prices=prices)
+        rep["price_catalog"] = catalog
+        return req._json(200, rep)
     return False
 
 

@@ -131,6 +131,10 @@ Audit the diff and screenshots against the task specification and `family/guidel
    `FamilyPreferencesClient.observe()` in multi-collector Robolectric tests, and
    Compose flow tests that only await a screen title instead of the first loaded
    Room/Flow row before sending list keys or clicks.
+   Do NOT flag supposed compile errors, unresolved references, or missing
+   imports (e.g., `ComposeTestRule.onNode` / `onAllNodes` are member methods,
+   not extension imports): Tier 2 (`testDebugUnitTest` and `lintDebug`) has
+   already compiled and passed all unit tests on this exact branch.
 2. Set `"verdict": "significant"` ONLY if the branch cuts or contradicts explicit
    user-visible scope from the specification, changes global hardware key roles
    (`Call`, `*`, `#`), or introduces unexpected external network/privacy behaviour.
