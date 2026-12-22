@@ -16,9 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-import re
 import shutil
-import subprocess
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -177,62 +175,13 @@ def disk_free_gb(path: Path | None = None) -> float:
     return round(shutil.disk_usage(str(target)).free / (1024 ** 3), 2)
 
 
-def _pure_head_sha(path: Path) -> str:
-    """Full HEAD commit sha from normal loose/packed refs, or '' if unsure."""
-    git_dir = Path(path) / ".git"
-    try:
-        if (not git_dir.is_dir()
-                or (git_dir / "reftable").exists()
-                or (git_dir / "commondir").exists()):
-            return ""
-        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
-        if head.startswith("ref: "):
-            ref = head[5:].strip()
-            ref_file = git_dir / ref
-            if ref_file.is_file():
-                sha = ref_file.read_text(encoding="utf-8").strip()
-            else:
-                sha = ""
-                packed = git_dir / "packed-refs"
-                if packed.is_file():
-                    with packed.open("r", encoding="utf-8") as fh:
-                        for line in fh:
-                            stripped = line.strip()
-                            if not stripped or stripped[0] in "#^":
-                                continue
-                            parts = stripped.split()
-                            if len(parts) == 2 and parts[1] == ref:
-                                sha = parts[0]
-                                break
-        else:
-            sha = head
-    except OSError:
-        return ""
-    if re.fullmatch(r"[0-9a-fA-F]{40}", sha):
-        return sha.lower()
-    return ""
-
-
 def _repo_head_sha(path: Path) -> str:
-    """Short HEAD sha for a git repo, or '' if unavailable.
-
-    Normal repos answer from HEAD/refs without spawning git; unusual layouts
-    (gitfile worktrees, reftable) fall back to `git rev-parse --short HEAD`.
-    """
+    """Short HEAD identity matching install.git_head (sha, +dirty), or ''."""
     p = Path(path)
     if not (p / ".git").exists():
         return ""
-    full = _pure_head_sha(p)
-    if full:
-        return full[:7]
-    try:
-        out = subprocess.run(
-            ["git", "-C", str(p), "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, timeout=5,
-        )
-        return out.stdout.strip() if out.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    import install
+    return install.git_head(p)
 
 
 def today_usage(now: datetime | None = None) -> dict:

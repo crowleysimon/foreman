@@ -224,9 +224,8 @@ class AutopilotTest(unittest.TestCase):
             picked = autopilot.pick_hunt_candidate(reg, set(), {}, cfg, now=now)
         self.assertIn(picked, ("Clock", "Notes"))
 
-    def test_repo_head_sha_reads_loose_packed_and_detached_head_without_git(self):
+    def test_repo_head_sha_matches_git_head_for_loose_packed_detached_and_dirty(self):
         import subprocess
-        from unittest.mock import patch
         repo = self.tmp / "HeadRepo"
         repo.mkdir()
         def git(*args):
@@ -241,18 +240,62 @@ class AutopilotTest(unittest.TestCase):
         git("add", "f.txt")
         git("commit", "-qm", "init")
         expected = git("rev-parse", "--short", "HEAD")
-        with patch.object(autopilot.subprocess, "run",
-                          side_effect=AssertionError("git must not run")):
-            self.assertEqual(autopilot._repo_head_sha(repo), expected)
+        self.assertEqual(autopilot._repo_head_sha(repo), expected)
         git("pack-refs", "--all")
-        with patch.object(autopilot.subprocess, "run",
-                          side_effect=AssertionError("git must not run")):
-            self.assertEqual(autopilot._repo_head_sha(repo), expected)
+        self.assertEqual(autopilot._repo_head_sha(repo), expected)
         git("checkout", "-q", "--detach")
         expected_detached = git("rev-parse", "--short", "HEAD")
-        with patch.object(autopilot.subprocess, "run",
-                          side_effect=AssertionError("git must not run")):
-            self.assertEqual(autopilot._repo_head_sha(repo), expected_detached)
+        self.assertEqual(autopilot._repo_head_sha(repo), expected_detached)
+        (repo / "loose.txt").write_text("x")
+        self.assertEqual(autopilot._repo_head_sha(repo), expected_detached + "+dirty")
+
+    def test_repo_head_sha_honours_custom_abbrev(self):
+        import subprocess
+        repo = self.tmp / "AbbrevRepo"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        git("config", "core.abbrev", "9")
+        (repo / "f.txt").write_text("one\n")
+        git("add", "f.txt")
+        git("commit", "-qm", "init")
+        expected = git("rev-parse", "--short", "HEAD")
+        self.assertEqual(len(expected), 9)
+        self.assertEqual(autopilot._repo_head_sha(repo), expected)
+
+    def test_pick_hunt_candidate_keeps_dirty_head_identity_stable(self):
+        import subprocess
+        from unittest.mock import patch
+        repo = self.tmp / "Clock"
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        (repo / "f.txt").write_text("one\n")
+        git("add", "f.txt")
+        git("commit", "-qm", "init")
+        (repo / "dirty.txt").write_text("x")
+        cfg = autopilot.AutopilotConfig(enabled=True, hunt_enabled=True, hunt_interval_hours=24)
+        reg = registry.load()
+        now = datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc)
+        head = autopilot._repo_head_sha(repo)
+        self.assertTrue(head.endswith("+dirty"))
+        st = {"last_hunt_sha": {"Clock": head},
+              "last_hunt": {"Notes": "2026-11-26T13:00:00Z"}}
+        self.assertIsNone(autopilot.pick_hunt_candidate(reg, set(), st, cfg, now=now))
+        # Once dirt is gone the identity changes and Clock is huntable again.
+        (repo / "dirty.txt").unlink()
+        self.assertNotEqual(head, autopilot._repo_head_sha(repo))
 
     def test_pick_hunt_candidate_skips_missing_dir_and_retries_failed_probe_once_per_sha(self):
         from unittest.mock import patch

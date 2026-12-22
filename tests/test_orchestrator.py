@@ -196,5 +196,64 @@ class HttpServerErrorHandlingTest(unittest.TestCase):
             httpd.server_close()
 
 
+class BundlesCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self._runs = appstate.RUNS_DIR
+        appstate.RUNS_DIR = self.tmp / "runs"
+        appstate.RUNS_DIR.mkdir()
+
+    def tearDown(self):
+        appstate.RUNS_DIR = self._runs
+
+    def _write(self, rid, app, started="2026-01-01T00:00:00Z", **over):
+        return harness.write_bundle_at(
+            appstate.RUNS_DIR / rid, app=app, started=started, **over
+        )
+
+    def test_bundles_cache_avoids_reparsing_unchanged_runs(self):
+        self._write("run-a", "Clock")
+        self._write("run-b", "Notes")
+        orig = server.read_bundle
+        seen = []
+
+        def spy(root):
+            seen.append(Path(root).name)
+            return orig(root)
+
+        with patch.object(server, "read_bundle", new=spy):
+            first = server._bundles()
+            self.assertEqual([rid for rid, _ in first], ["run-a", "run-b"])
+            self.assertEqual(seen, ["run-a", "run-b"])
+            seen.clear()
+            second = server._bundles()
+            self.assertEqual([rid for rid, _ in second], ["run-a", "run-b"])
+            self.assertEqual(seen, [], "unchanged runs must come from cache")
+
+    def test_bundles_cache_invalidates_on_modified_added_and_corrupt_runs(self):
+        self._write("run-a", "Clock")
+        self.assertEqual(server._bundles()[0][1].meta.app, "Clock")
+
+        self._write("run-a", "Weather")
+        got = server._bundles()
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][1].meta.app, "Weather")
+
+        second = self._write("run-b", "Notes")
+        self.assertEqual([rid for rid, _ in server._bundles()],
+                         ["run-a", "run-b"])
+
+        (second / "logcat.txt").unlink()
+        self.assertEqual([rid for rid, _ in server._bundles()], ["run-a"])
+
+    def test_bundles_cache_respects_a_replaced_reader(self):
+        self._write("run-a", "Clock")
+        server._bundles()
+        sentinel = object()
+        with patch.object(server, "read_bundle", new=lambda root: sentinel):
+            got = server._bundles()
+        self.assertEqual(got, [("run-a", sentinel)])
+
+
 if __name__ == "__main__":
     unittest.main()
