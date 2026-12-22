@@ -819,3 +819,285 @@ class SessionLifecycleTest(unittest.TestCase):
         got = batch_mod.load(self.b.id)
         self.assertEqual(got.entries[0].status, "proving")
         self.assertEqual(got.entries[1].status, "failed")
+
+
+class ConcurrencyAndRollbackTest(unittest.TestCase):
+    """Regression tests for Task 5: CAS polling, lock release during HTTP I/O,
+    RepoLock across prove+gate, and resetting failed attempt commits."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self._batch_dir = batch_mod.BATCH_DIR
+        batch_mod.BATCH_DIR = self.dir / "batches"
+        self._queue_dir = sweep_state.QUEUE_DIR
+        sweep_state.QUEUE_DIR = self.dir / "queues"
+        save_queue("R", [a_task()])
+        self.repo = self.dir / "R"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "foreman/work")
+        git(self.repo, "config", "user.email", "t@t")
+        git(self.repo, "config", "user.name", "t")
+        (self.repo / "X.kt").write_text("one\n")
+        git(self.repo, "add", "X.kt")
+        git(self.repo, "commit", "-qm", "init")
+        self.fake = FakeOpenCode()
+        self.url = self.fake.start()
+        self.client = Client(ServiceInfo(url=self.url, password="test-pw"))
+        self.b = new_batch("R", ["t1"], "2026-10-04T10:00:00Z")
+        batch_mod.save(self.b)
+
+    def tearDown(self):
+        self.fake.stop()
+        batch_mod.BATCH_DIR = self._batch_dir
+        sweep_state.QUEUE_DIR = self._queue_dir
+
+    def test_abort_during_poll_once_messages_is_not_overwritten(self):
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        self.fake.turn(sid)
+        outer = self.client
+        aborted_holder = {}
+        repo = self.repo
+
+        class RacingClient:
+            def __getattr__(self, name):
+                return getattr(outer, name)
+
+            def messages(self, session_id):
+                msgs = outer.messages(session_id)
+                t = threading.Thread(
+                    target=lambda: aborted_holder.setdefault(
+                        "b", abort_entry(b.id, "t1", outer, repo)))
+                t.start()
+                t.join(5)
+                if t.is_alive():
+                    raise AssertionError("abort_entry blocked on _BATCH_LOCK during messages()")
+                return msgs
+
+        out = poll_once(self.b.id, RacingClient(), path_for=lambda r: self.repo)
+        self.assertEqual(aborted_holder["b"].entries[0].status, "aborted")
+        self.assertEqual(out.entries[0].status, "aborted")
+        self.assertEqual(batch_mod.load(self.b.id).entries[0].status, "aborted")
+
+    def test_abort_during_start_entry_create_session_wins_and_interrupts(self):
+        outer = self.client
+        repo = self.repo
+        bid = self.b.id
+        entered = threading.Event()
+        proceed = threading.Event()
+        created_sids = []
+        interrupted_sids = []
+
+        class RacingStartClient:
+            def create_session(self, directory, title, model=None, permissions=None):
+                entered.set()
+                if not proceed.wait(5):
+                    raise AssertionError("abort_entry never released test barrier")
+                sid = outer.create_session(directory, title, model=model,
+                                           permissions=permissions)
+                created_sids.append(sid)
+                return sid
+
+            def messages(self, sid):
+                return outer.messages(sid)
+
+            def prompt(self, sid, text):
+                raise AssertionError("aborted start_entry must not prompt")
+
+            def interrupt(self, sid):
+                interrupted_sids.append(sid)
+                outer.interrupt(sid)
+
+        result = {}
+        t = threading.Thread(
+            target=lambda: result.setdefault(
+                "b", start_entry(bid, "t1", RacingStartClient(), repo)))
+        t.start()
+        self.assertTrue(entered.wait(5), "start_entry never called create_session")
+        aborted = abort_entry(bid, "t1", outer, repo)
+        self.assertEqual(aborted.entries[0].status, "aborted")
+        proceed.set()
+        t.join(5)
+        self.assertFalse(t.is_alive(), "start_entry did not finish")
+        self.assertEqual(result["b"].entries[0].status, "aborted")
+        self.assertEqual(batch_mod.load(bid).entries[0].status, "aborted")
+        self.assertEqual(len(created_sids), 1)
+        self.assertEqual(interrupted_sids, created_sids)
+        self.assertNotEqual(load_queue("R")[0].status, "in_progress")
+
+    def test_concurrent_start_entry_claims_starting_once(self):
+        outer = self.client
+        repo = self.repo
+        bid = self.b.id
+        entered = threading.Event()
+        release = threading.Event()
+        created = []
+
+        class SlowCreateClient:
+            def create_session(self, directory, title, model=None, permissions=None):
+                entered.set()
+                release.wait(5)
+                sid = outer.create_session(directory, title, model=model,
+                                           permissions=permissions)
+                created.append(sid)
+                return sid
+
+            def messages(self, sid):
+                return outer.messages(sid)
+
+            def prompt(self, sid, text):
+                return outer.prompt(sid, text)
+
+            def interrupt(self, sid):
+                return outer.interrupt(sid)
+
+        t1 = threading.Thread(
+            target=lambda: start_entry(bid, "t1", SlowCreateClient(), repo))
+        t1.start()
+        self.assertTrue(entered.wait(5))
+        b2 = start_entry(bid, "t1", outer, repo)
+        self.assertEqual(b2.entries[0].status, "starting")
+        release.set()
+        t1.join(5)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(self.fake.sessions()), 1)
+        self.assertEqual(batch_mod.load(bid).entries[0].status, "running")
+
+    def test_prove_and_record_holds_repo_lock_across_prove_and_gate(self):
+        from dispatch import prove_and_record
+
+        (self.repo / "X.kt").write_text("two\n")
+        (self.repo / ".foreman-test").write_text("com.example.XTest.it\n")
+        seen = []
+
+        def lock_checking_run(cmd, path):
+            try:
+                lock = RepoLock("R", blocking=False)
+                lock.__enter__()
+            except BlockingIOError:
+                seen.append((" ".join(cmd), True))
+            else:
+                lock.__exit__(None, None, None)
+                seen.append((" ".join(cmd), False))
+            red = len(seen) == 1
+            return Step(command=" ".join(cmd), exit_code=1 if red else 0,
+                        stdout="", stderr="", test_count=4,
+                        failures=1 if red else 0)
+
+        out = prove_and_record("R", "t1", self.repo, run=lock_checking_run)
+        self.assertEqual(out.entries[0].status, "done", out.entries[0].note)
+        self.assertTrue(out.gate["passed"])
+        self.assertGreaterEqual(len(seen), 4)
+        for cmd, held in seen:
+            self.assertTrue(held, f"RepoLock was NOT held during: {cmd}")
+
+    def test_failed_proof_resets_head_to_pre_attempt_sha_before_feedback(self):
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        outer = self.client
+        repo = self.repo
+        observed_before_prompt = {}
+
+        class ObservingClient:
+            def __getattr__(self, name):
+                return getattr(outer, name)
+
+            def prompt(self, session_id, text):
+                observed_before_prompt["head"] = git(repo, "rev-parse", "HEAD").strip()
+                observed_before_prompt["status"] = git(repo, "status", "--porcelain")
+                observed_before_prompt["text"] = text
+                return outer.prompt(session_id, text)
+
+        (self.repo / "X.kt").write_text("bad attempt 1\n")
+        test_file = self.repo / "app" / "src" / "test" / "Attempt1Test.kt"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text("class Attempt1Test\n")
+        self.fake.turn(sid)
+        poll_once(self.b.id, self.client, path_for=lambda r: self.repo)
+
+        def always_vacuous(cmd, path):
+            return Step(command=" ".join(cmd), exit_code=0, stdout="",
+                        stderr="", test_count=8, failures=0)
+
+        b = prove_entry(self.b.id, "t1", ObservingClient(), always_vacuous, self.repo)
+        self.assertEqual(b.entries[0].status, "running")
+        self.assertEqual(b.entries[0].attempts, 2)
+        self.assertEqual(observed_before_prompt["head"], pre_sha,
+                         "failed attempt commit was not reset before feedback prompt")
+        self.assertEqual(observed_before_prompt["status"], "",
+                         "failed attempt left dirty/untracked files before feedback prompt")
+        self.assertFalse(test_file.exists(),
+                         "file added in failed attempt survived rollback")
+
+        # Attempt 2 commits cleanly on top of pre_sha, not on attempt 1.
+        (self.repo / "X.kt").write_text("good attempt 2\n")
+        self.fake.turn(sid)
+        poll_once(self.b.id, self.client, path_for=lambda r: self.repo)
+        calls = {"n": 0}
+
+        def red_green(cmd, path):
+            calls["n"] += 1
+            red = calls["n"] == 1
+            return Step(command=" ".join(cmd), exit_code=1 if red else 0,
+                        stdout="", stderr="", test_count=8,
+                        failures=2 if red else 0)
+
+        b = prove_entry(self.b.id, "t1", self.client, red_green, self.repo)
+        self.assertEqual(b.entries[0].status, "done", b.entries[0].note)
+        commit_count = int(git(self.repo, "rev-list", "--count", f"{pre_sha}..HEAD").strip())
+        self.assertEqual(commit_count, 1, "broken attempt 1 commit stacked on foreman/work")
+
+    def test_failed_plan_gate_resets_head_to_pre_attempt_sha_before_feedback(self):
+        task = Task(id="plan:p1", repo="R", rule_id="plan-task",
+                    severity="S3", finding_id="plan:p1",
+                    summary="Add the feature",
+                    evidence=(("plan_file", "docs/superpowers/plans/p.md", "body"),),
+                    attempts=0, status="pending")
+        save_queue("R", [task])
+        b = new_batch("R", ["plan:p1"], "2026-10-04T10:00:00Z")
+        batch_mod.save(b)
+        b = start_entry(b.id, "plan:p1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        pre_sha = git(self.repo, "rev-parse", "HEAD").strip()
+        outer = self.client
+        repo = self.repo
+        observed = {}
+
+        class ObservingClient:
+            def __getattr__(self, name):
+                return getattr(outer, name)
+
+            def prompt(self, session_id, text):
+                observed["head"] = git(repo, "rev-parse", "HEAD").strip()
+                observed["status"] = git(repo, "status", "--porcelain")
+                return outer.prompt(session_id, text)
+
+        (self.repo / "X.kt").write_text("bad plan attempt\n")
+        (self.repo / "junk.txt").write_text("untracked\n")
+        self.fake.turn(sid)
+        poll_once(b.id, self.client, path_for=lambda r: self.repo)
+
+        def fail_gate(cmd, path):
+            if ":app:testDebugUnitTest" in cmd:
+                return Step(command=" ".join(cmd), exit_code=1, stdout="",
+                            stderr="", test_count=8, failures=2)
+            return Step(command=" ".join(cmd), exit_code=0, stdout="",
+                        stderr="", test_count=None, failures=None)
+
+        out = prove_entry(b.id, "plan:p1", ObservingClient(), fail_gate, self.repo)
+        self.assertEqual(out.entries[0].status, "running")
+        self.assertEqual(observed["head"], pre_sha,
+                         "failed plan gate commit was not reset before feedback")
+        self.assertEqual(observed["status"], "")
+
+    def test_poll_once_skips_restore_when_repo_lock_is_held(self):
+        b = start_entry(self.b.id, "t1", self.client, self.repo)
+        sid = b.entries[0].session_id
+        (self.repo / "X.kt").write_text("in-flight\n")
+        self.fake.turn(sid, outcome="failed")
+        with RepoLock("R", blocking=False):
+            out = poll_once(self.b.id, self.client, path_for=lambda repo: self.repo)
+        self.assertEqual(out.entries[0].status, "failed")
+        self.assertEqual((self.repo / "X.kt").read_text(), "in-flight\n",
+                         "poll_once must not restore while RepoLock is held")
